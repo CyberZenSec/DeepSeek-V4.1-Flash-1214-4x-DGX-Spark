@@ -42,7 +42,7 @@ Measured live on the default **`PROFILE=balanced`** stack (`DEC_FP4=0` exact FP8
 | **`c=8`** | `311.8–342.3 tok/s` | `48.7–49.6 /u` | `0.248–0.298 s` | `+37%` (`3.6×` lower TTFT) |
 | **`c=16`** | `486.7–555.0 tok/s` | `35.5–39.5 /u` | `0.392–0.400 s` | `+66%` (`3.9×` lower TTFT) |
 | **`c=32`** | **`663.3–691.2 tok/s`** | **`26.6–27.5 /u`** | **`0.628–0.666 s`** | **`+47%` (`4.4×` lower TTFT)** |
-| **`c=64`** | **`840.9 tok/s`** *(Think OFF: **`882.1 tok/s`**)* | **`15.4–15.5 /u`** | **`1.937 s`** *(OFF: **`0.621 s`**)* | **`64/64 ok` (full 64-slot scale)** |
+| **`c=64`** | **`856.0 tok/s`** *(Think OFF: **`921.4 tok/s`**)* | **`15.3–16.1 /u`** | **`1.006 s`** *(OFF: **`0.928 s`**)* | **`64/64 ok` (full 64-slot scale)** |
 
 Single-user reference modes: **`429.5 tok/s`** Copy/Code Edit (`T=0`, `DSGB10_COPY=1`), **`169.7 tok/s`** Fast Non-Thinking Chat (`thinking=false`), **`126.9 tok/s`** 10-task Coding median (`effort=25`, `T=0.6`), **`108.1 tok/s`** Thinking (`T=1.0`, `0` CJK leaks).
 

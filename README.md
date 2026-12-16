@@ -3,7 +3,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1214-0f172a?style=flat-square&labelColor=000000" alt="Model">
   <img src="https://img.shields.io/badge/hardware-4x%20NVIDIA%20DGX%20Spark%20(GB10)-76b900?style=flat-square&labelColor=000000" alt="Hardware">
-  <img src="https://img.shields.io/badge/decode%20@%20c=64-841--882%20tok/s%20(exact%20FP8)-16a34a?style=flat-square&labelColor=000000" alt="Decode">
+  <img src="https://img.shields.io/badge/decode%20@%20c=64-856--921%20tok/s%20(exact%20FP8)-16a34a?style=flat-square&labelColor=000000" alt="Decode">
   <img src="https://img.shields.io/badge/prefill-16.1K%20cold%20%7C%200.25s%20warm%20@%20308K-2563eb?style=flat-square&labelColor=000000" alt="Prefill">
   <img src="https://img.shields.io/badge/KV%20pool-7.34M%20GPU%20tok%20(64%20slots)-7c3aed?style=flat-square&labelColor=000000" alt="KV Pool">
   <img src="https://img.shields.io/badge/TB4.1-60%25%20(6/10%20union%20%7C%205/10%20single%20%7C%2095.7%25%20micro)-10b981?style=flat-square&labelColor=000000" alt="Quality">
@@ -30,9 +30,9 @@ All numbers below were measured directly on our live 4× DGX Spark ring running 
 
 | Benchmark | Setup | Score | Notes |
 | :--- | :--- | :---: | :--- |
-| **Terminal-Bench 4.1** *(10-task CPU-only slice)* | Claude Code, `effort=high` (`e75`), `256K` `max_tokens` | **`60.0%`** union (`6/10`) · **`50.0%`** single clean run (`5/10`) | **`83.2%`** macro · **`287/300` (`95.7%`)** micro unit tests · `0` timeouts · `44.8m` avg wall (`-14%` vs `lossless`, `0/10` tasks regressed) · `99.05%` KV hit |
+| **Terminal-Bench 4.1** *(10-task CPU-only slice)* | Claude Code, `effort=high` (`e75`), `256K` `max_tokens` | **`60.0%`** union (`6/10`) · **`50.0%`** best single run (`5/10`) | **`83.2%`** macro · **`287/300` (`95.7%`)** micro (`0` timeouts, `44.8m` avg, `99.05%` KV hit). Post-`v1.4` + PR #24 re-validation (`T=1.0`): `3/10` (`76.3%` macro, `281/300` `93.7%` micro, `98.96%` KV hit; `vf2` `59/60` & `kv-live-surgery` `5/6`) |
 | **DeepSeek-V4.1-Flash-1214 Official** *(reference)* | Official full suite (Claude Code) | `61.1%` | Reference full-suite score (`DeepSeek-V4.1-Flash-1017`: `38.9%`) |
-| **HumanEval-164** | `c=16`, `T=0.0`, thinking OFF | **`157 / 164` (`95.73%`)** | Completed in `84.1s` at **`355.7 tok/s`** aggregate |
+| **HumanEval-164** | `c=16`, `T=0.0`, thinking OFF | **`159 / 164` (`96.95%`)** | Completed in `86.8s` at **`343.4 tok/s`** aggregate (up from `157/164` pre-`v1.4`) |
 
 ### 2. Decode Concurrency Scaling (`c=1` → `c=64`)
 
@@ -48,8 +48,8 @@ Measured across 64 dynamic buddy slots (`SLOTS=64`, `KV_UNITS=112`, coding promp
 | **`c=8`** | `312–342 tok/s` | `49–50 /u` | `0.25 s` | `+37%` (`3.6×` lower TTFT) |
 | **`c=16`** | `487–555 tok/s` | `36–40 /u` | `0.39 s` | `+66%` (`3.9×` lower TTFT) |
 | **`c=32`** | `663–691 tok/s` | `27–28 /u` | `0.63 s` | `+47%` (`4.4×` lower TTFT) |
-| **`c=64` (Think ON, `T=0.6`)** | **`840.9 tok/s`** | `15.4 /u` (`13.2` min) | `1.94 s` (`2.18 s` max) | `64/64` succeeded (`16,384` tok in `21.4s`) |
-| **`c=64` (Think OFF, `T=0.0`)** | **`882.1 tok/s`** | `15.5 /u` (`13.8` min) | **`0.62 s`** (`0.63 s` max) | `64/64` succeeded (`16,384` tok in `19.2s`) |
+| **`c=64` (Think ON, `T=0.6`)** | **`856.0 tok/s`** | `15.3 /u` (`13.4` min) | `1.01 s` (`1.17 s` max) | `64/64` succeeded (`16,384` tok in `20.1s`) |
+| **`c=64` (Think OFF, `T=0.0`)** | **`921.4 tok/s`** | `16.1 /u` (`14.4` min) | **`0.93 s`** (`0.94 s` max) | `64/64` succeeded (`16,384` tok in `18.7s`) |
 
 - **`tools/bench/bench.py`** (`T=0.0`, thinking OFF, 512 output tokens): **`146.8 tok/s`** `c=1` code median, **`77.6–79.2 tok/s`** `c=1` chat median, **`477.3 tok/s`** `distinct 16`.
 
@@ -64,7 +64,7 @@ Measured across 64 dynamic buddy slots (`SLOTS=64`, `KV_UNITS=112`, coding promp
 | **`77.0K`** | Cold (`0%` cache) | `4.78 s` | **`16.1K tok/s`** |
 | **`154K`** | Cold (`0%` cache) | `10.3 s` | `14.9K tok/s` |
 | **`308K`** | Cold (`0%` cache) | `19.4 s` | `15.9K tok/s` |
-| **`256K`** | Warm (`99.95%` cached) | **`0.186 s`** | **`1.36M eff tok/s` (`98.6×` faster)** |
+| **`256K`** | Warm (`99.95%` cached) | **`0.169 s`** | **`1.49M eff tok/s` (`93.7×` faster)** |
 | **`308K`** | Warm (`99.7%` cached) | **`0.252 s`** | **`1.22M eff tok/s` (`77×` faster)** |
 
 - **KV capacity:** `112` × `64K` dynamic buddy KV units = **`7.34M` active GPU KV tokens** shared across **`64` logical slots** (`1,048,576` max context per session) + **`32 GiB/rank` (`128 GiB` cluster) persistent NVMe spill**.

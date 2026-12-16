@@ -38,15 +38,22 @@
 
 ---
 
-## 3. Performance Regression Check (`PROFILE=balanced`)
+## 3. Performance, HumanEval-164 & Terminal-Bench 4.1 (`PROFILE=balanced`)
 
-| Benchmark | Pre-Upgrade | Post-Upgrade | Delta |
-| :--- | :---: | :---: | :---: |
+Raw artifacts: [`perf-sweep-v14-pr24.json`](perf-sweep-v14-pr24.json) · [`humaneval-164-v14-pr24-c16.json`](humaneval-164-v14-pr24-c16.json) · [`tb4-claude-balanced-v14-pr24.json`](tb4-claude-balanced-v14-pr24.json)
+
+| Benchmark | Pre-Upgrade | Post-Upgrade (`v1.4 + PR #24 + PR #21`) | Delta |
+| :--- | :---: | :---: | :--- |
 | **`bench.py` `c=1` Code (median)** | `141.0 tok/s` | **`146.8 tok/s`** | **`+5.8 tok/s`** |
 | **`bench.py` `c=1` Chat (median)** | `79.2 tok/s` | `77.6 tok/s` | `-1.6 tok/s` *(within run noise)* |
 | **`bench.py` `distinct 16` (512 out)** | `456.1 tok/s` | **`477.3 tok/s`** | **`+21.2 tok/s`** |
-| **`c=64` Think ON (`T=0.6`, 64/64 ok)** | `840.9 tok/s` (`1.94s` TTFT) | **`835.1 tok/s` (`0.937s` TTFT)** | **`2.1×` lower TTFT**, faster wall (`20.55s` vs `21.41s`) |
-| **`c=64` Think OFF (`T=0.0`, 64/64 ok)** | `882.1 tok/s` (`15.5/u`) | **`876.1 tok/s` (`15.8/u`)** | Faster wall (`19.04s` vs `19.19s`) |
-| **Cold `256K` Prefill (`256,294` tok)** | `13,742 tok/s` | **`15,246 tok/s`** (`16.81s`) | **`+1,504 tok/s`** |
-| **Warm `256K` Prefill (`99.95%` hit)** | `0.186 s` | **`0.188 s`** (`1.36M eff tok/s`) | Parity (`89.4×` faster than cold) |
+| **Decode `c=1` (`T=0.6`, Think ON)** | `114.3 tok/s` | **`124.4 tok/s`** (`0.187s` TTFT) | **`+10.1 tok/s`** |
+| **Decode `c=8` (`T=0.6`, Think ON)** | `246.1 tok/s` | **`265.8 tok/s`** (`0.316s` TTFT) | **`+19.7 tok/s`** |
+| **Decode `c=32` (`T=0.6`, Think ON)** | `594.9 tok/s` | **`615.9 tok/s`** (`0.645s` TTFT) | **`+21.0 tok/s`**, lower TTFT |
+| **Decode `c=64` (`T=0.6`, Think ON, 64/64 ok)** | `840.9 tok/s` (`1.94s` TTFT) | **`856.0 tok/s`** (`1.006s` TTFT, `15.3/u`) | **`+15.1 tok/s`**, **`1.9×` lower TTFT** |
+| **Decode `c=64` (`T=0.0`, Think OFF, 64/64 ok)** | `882.1 tok/s` (`15.5/u`) | **`921.4 tok/s`** (`16.1/u`, `0.928s` TTFT) | **`+39.3 tok/s`** (`18.70s` wall) |
+| **Cold `256K` Prefill (`252,133` tok)** | `13,742 tok/s` | **`15,915 tok/s`** (`15.84s`) | **`+2,173 tok/s`** |
+| **Warm `256K` Prefill (`99.95%` hit)** | `0.186 s` | **`0.169 s`** (`1.49M eff tok/s`) | **`93.7×` faster than cold** |
+| **HumanEval-164 (`c=16`, `T=0`, Think OFF)** | `157 / 164` (`95.73%`) | **`159 / 164` (`96.95%`)** @ `343.4 tok/s` | **`+2` tasks (`+1.22 pts`)** |
+| **Terminal-Bench 4.1 (`10`-task slice, `T=1.0`, Claude Code `e75`)** | `5/10` (`83.2%` macro, `287/300` `95.7%` micro) | **`3/10` (`76.3%` macro, `281/300` `93.7%` micro)** | `98.96%` KV hit (`92.1M` in / `1.30M` out, `0` engine errors; `vf2` `59/60` & `kv-live-surgery` `5/6` at `120m` timeout); best-of-runs union remains **`6/10` (`60.0%`)** |
 | **Rank 0 `MemAvailable` (idle post-test)** | `4.4 GiB` | **`9.5 GiB`** | **`+5.1 GiB` headroom** |
