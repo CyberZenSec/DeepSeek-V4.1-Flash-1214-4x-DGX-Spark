@@ -40,7 +40,7 @@ Measured live on the default **`PROFILE=balanced`** stack (`DEC_FP4=0` exact FP8
 | **`c=8`** | `311.8–342.3 tok/s` | `48.7–49.6 /u` | `0.248–0.298 s` | `+37%` (`3.6×` lower TTFT) |
 | **`c=16`** | `486.7–555.0 tok/s` | `35.5–39.5 /u` | `0.392–0.400 s` | `+66%` (`3.9×` lower TTFT) |
 | **`c=32`** | **`663.3–691.2 tok/s`** | **`26.6–27.5 /u`** | **`0.628–0.666 s`** | **`+47%` (`4.4×` lower TTFT)** |
-| **`c=64`** | **`856.0 tok/s`** *(Think OFF: **`921.4 tok/s`**)* | **`15.3–16.1 /u`** | **`1.006 s`** *(OFF: **`0.928 s`**)* | **`64/64 ok` (full 64-slot scale)** |
+| **`c=64`** | **`856.3 tok/s`** *(Think OFF: **`916–921 tok/s`**)* | **`15.6–16.4 /u`** | **`0.98 s`** *(OFF: **`0.88 s`**)* | **`64/64 ok` (sub-1s TTFT both modes)** |
 
 Single-user reference modes: **`429.5 tok/s`** Copy/Code Edit (`T=0`, `DSGB10_COPY=1`), **`169.7 tok/s`** Fast Non-Thinking Chat (`thinking=false`), **`126.9 tok/s`** 10-task Coding median (`effort=25`, `T=0.6`), **`108.1 tok/s`** Thinking (`T=1.0`, `0` CJK leaks).
 
@@ -108,7 +108,7 @@ Key takeaways:
 
 ### Frontend (`dsfront`) & Vision
 - **PR #19 (Prompt/stream disconnect cancel):** Aborts in-flight prefill/decode immediately on client disconnect (`42,176`-token cold prompt cancelled in `555 ms` / `0` decode tokens).
-- **1214 `_Prompt` special-span protection & `StreamParser` control-token marking (`62063ea`):** Literal `<think>`, `</think>`, `<｜DSML｜...>` in code/diffs round-trip untouched via plain BPE (`64/64` `cargo test --lib` passing).
+- **1214 `_Prompt` special-span protection & `StreamParser` control-token marking (`62063ea`):** Literal `<think>`, `</think>`, `<｜DSML｜...>` in code/diffs round-trip untouched via plain BPE (`67/67` `cargo test --lib` passing).
 - **Monotonic `EFFORT_LEVELS` (`13dfb9b`):** `none=0, minimal=1, low=25, medium=50, high=75, xhigh=90, ultra=95, max=100`.
 - **PR #11** (incremental DSML tool streaming) · **PR #2** (dual Prometheus `/metrics`) · **PR #21** (`LoopGuard` 512 threshold) · **PR #34** (`--max-tokens 0` follows full 1M context) · **Vision sidecar** (`kMaxImages=200`, `80K` image rows, `dsgx10-vision:v2` on `1214`, PR #18 startup warm-up, `1,024 MiB` host-RAM LRU span cache `--cache-mb 1024`, EXIF orientation `15a6170`, PR #13 truncated-JPEG recovery, `19/19` unit tests + `4/4` live E2E PASS).
 
@@ -122,7 +122,7 @@ Key takeaways:
 ### Simultaneous Dual-Model Serving (`DeepSeek-V4.1-Flash-1214` + `DeepSeek-V4.1-Flash-1214-a4.0`)
 
 Instead of choosing only one checkpoint, this repo supports serving **both** official `DeepSeek-V4.1-Flash-1214` and Blackfrost `a4.0` **concurrently inside a single `dsgb10_rank` ring**:
-- **How it works (`DSGB10_ABLIT_OVERLAY` + `dsfront --ablit-alias a4.0`):** Each rank loads the `26` `L14..L39` `attn.wo_b` + `.scale` overlay tensors into L1-tiled host-RAM banks alongside the official `wo_b` bank (`520.5 MiB` host RAM/rank, **`0` extra steady-state GPU VRAM**). On a variant transition, `Model::set_ablit()` swaps those `26` matrices in-place inside the existing writable weight arena, refreshes `wob_4`/`sob_4` and `prefill` shards (`prefill_refresh_wob`), and leaves all captured CUDA graphs, `DSpark` drafting, `COPY=1`, and `WIDE_FP4=15` untouched.
+- **How it works (`DSGB10_ABLIT_OVERLAY` + `dsfront --ablit-alias a4.0`):** Each rank loads the `26` `L14..L39` `attn.wo_b` + `.scale` overlay tensors into L1-tiled host-RAM banks alongside the official `wo_b` bank (`520.5 MiB` host RAM/rank, **`0` extra steady-state GPU VRAM**). On a variant transition, `Model::set_ablit()` swaps those `26` matrices in-place inside the existing writable weight arena, refreshes `wob_4`/`sob_4` and `prefill` shards (`prefill_refresh_wob`), and leaves all captured CUDA graphs, `DSpark` drafting, `COPY=1`, and `WIDE_FP4=0/15` untouched.
 - **Strict batch & KV isolation:** `dsfront` tags sessions by `ablit` mode (preventing cross-model KV prefix sharing and skipping `ablit` entries in disk session persistence), and `serve.cpp` isolates `official` vs `a4.0` flights (`kCmdAblit` / `kFlagAblit = 256`).
 - **Live verified telemetry (4× DGX Spark ring, `2026-12-15`):**
   - **Byte-exact round-trip (`T=0.0`):** `official → a4.0 → official` produces byte-identical official outputs (`r1 == r3`), deterministic `a4.0` outputs (`r2 == r4`), identical coding accuracy, and verified divergence on refusal/policy prompts.
