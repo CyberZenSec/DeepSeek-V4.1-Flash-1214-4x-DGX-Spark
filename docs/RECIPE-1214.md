@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash-1214 Production Recipe (4× NVIDIA DGX Spark)
 
-This repository packages the validated **DeepSeek-V4.1-Flash-1214** stack on a 4× NVIDIA DGX Spark (GB10 `sm_121a`, 128 GiB unified each, TP=4, switchless 2×200G ConnectX-7 hairpin) ring, built first on **Patrick Moorhead's [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) (Pico v2)** (over Andy Shu's `blaesus/dsgx10`), together with `bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark` Wave 12 (`3448989`) and `MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks` `v1.3` upgrades.
+This repository packages the validated **DeepSeek-V4.1-Flash-1214** stack on a 4× NVIDIA DGX Spark (GB10 `sm_121a`, 128 GiB unified each, TP=4, switchless 2×200G ConnectX-7 hairpin) ring, built first on **Patrick Moorhead's [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) (Pico v2)** (over Andy Shu's `blaesus/dsgx10`), together with `bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark` Wave 12 (`3448989`), `MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks` `v1.4` + PR #24 / PR #21 / PR #18 / PR #19 upgrades, and live `bertholomus/spark-attic v0.1.9` (`+8.0 GiB` cluster VMM).
 
 ![Architecture & Specs Overview](assets/01-overview-specs.png)
 
@@ -23,7 +23,7 @@ MS_SET="HOST_WFE=7 PREFILL_INTERLEAVE=2"
 
 ### Model, Quantization & Memory Footprint
 - **Checkpoint:** `deepseek-ai/DeepSeek-V4.1-Flash-1214` (40 layers, 384 routed MoE experts + 1 shared, top-6 active, 64 attention heads, 4 KV-source layers `[2, 8, 14, 20]` with 2× compression + 128-tok SWA + TopK-512 sparse indexer, 2 Engram layers `[1, 14]`, 3-layer DSpark MTP block drafter, 32-layer Vision encoder).
-- **Quants & Weights:** Native **FP4 MoE** (`32×32` `ue8m0` scales) + **FP8** (`ue8m0`) attention/dense + **BF16** norms/router/LM-head — **`72.38 GiB/rank` (`289.5 GiB` cluster)**, with `DEC_FP4=15`, `WIDE_FP4=15`, `DRAFT_FP4=79` (100% lossless), and `CERT=2` bit-exact LM-head. **Zero MoE expert pruning** and **exact draft verification** at all temperatures.
+- **Quants & Weights (`PROFILE=balanced`):** Native **FP4 MoE** (`32×32` `ue8m0` scales) + **FP8** (`ue8m0`) attention/dense + **BF16** norms/router/LM-head — **`72.38 GiB/rank` (`289.5 GiB` cluster)**, running exact FP8 decode (`DEC_FP4=0`, `DEC_GATE=0`) and exact FP8 wide (`WIDE_FP4=0`), `DRAFT_FP4=79` (100% lossless verify), `CERT=2` bit-exact LM-head, exact-FP8 `--spec-row-ms` (`19.94..44.84`), `--top-p 0.95`, and gentle `OEA=4,12,9` (`FQ_RENORM=0`, `THINK_EXACT=3`, `THINK_OEA=4,12`, inactive at `c≤8`). **Zero solo MoE pruning** and **exact draft verification** at all temperatures.
 - **Context, Dynamic Buddy KV Pool (PR #15) & `spark-attic v0.1.9`:** `1,048,576` (**1M**) max context/session (YaRN 16×); **`112` × 64K dynamic buddy KV units = `7.34M` active GPU tokens** shared across `64` logical slots + **`12.00 GiB/rank` (`11.25 GiB/rank` kept between requests, `+21.4%` via `+2,044 MiB/rank` / `+8.0 GiB` cluster `spark-attic v0.1.9` CUDA VMM)** + **`32 GiB/rank` (`128 GiB` cluster) persistent NVMe spill**.
 
 ## Live Concurrency Decode Scaling (`c=1` → `c=64`)
@@ -59,26 +59,15 @@ Raw end-to-end `prompt_tokens / TTFT` (no overhead subtraction, 0% cache hit on 
 | **`~300K` (cold)** | **`308,048`** | **`19.413 s`** | **`15,868 tok/s`** |
 | **`~300K` (warm 99.7% hit)** | **`308,051` (`307,200` cached)** | **`0.252 s`** | **`77× faster` (`1.22M eff`)** |
 
-## Quality, Effort Pareto Curve & Controlled A/B Results
+## Quality, Effort Pareto Curve & Calibration A/B Results
 
 ![Quality, Effort U-Curve & Before/After A/B](assets/04-quality-effort-ab.png)
 
-Why this **hybrid Wave 12** configuration won our controlled 3-axis A/B benchmark (raw artifacts in [`results/1214/`](../results/1214/)):
-- **Unpruned Wave 12 quality (`PROFILE=max-speed`):** No MoE expert pruning and exact draft verification lifted 10-task executable coding `pass@1` from **`8/10` → `9/10`** while keeping **`0`** Han/CJK leaks.
-- **Default `--effort 25` (measured Pareto sweet spot):** Sweeping `chat/0`, `10`, `15`, `25`, `35`, `50` showed a trained-anchor U-curve where `effort=25` cuts thinking tokens by **40.4%** (`1,925 → 1,146`) and mean coding wall time by **29.0%** (`19.60s → 13.91s`, **1.41× faster**) while holding **9/10 coding pass@1** and **4/4 agentic** (untrained values `10`/`15` backfire to `1,519–2,025` think tokens). Non-thinking `chat` mode (`thinking=false`) runs **5.3× faster** (`3.68s`, **169.7 tok/s**) with **4/4 agentic** and **7/10 coding**.
-- **Monotonic `EFFORT_LEVELS` in `dsfront` (`13dfb9b`):** Patched `server.rs` to strictly monotonic DeepSeek-V4.1 anchors: `none=0`, `minimal=1`, **`low=25`**, **`medium=50`**, **`high=75`**, **`xhigh=90`**, `ultra=95`, `max=100` (omitted effort uses `--effort 25`).
-- **4-bit wide concurrent decode (`WIDE_FP4=15`) + PR #17 + PR #9:** Lifted `8u@18K + cold 22K` aggregate throughput by **+29.4%** (`177.8 → 230.1 tok/s`, `28.8 tok/s/u`), cut warm TTFT `p95` by **5.1×** (`964 ms → 190 ms`, `99.8%` cache hit), and cut cold `22K` arrival TTFT by **2.25×** (`4.97s → 2.21s`).
-
-| Metric | Baseline (`fast-quality`, pre-patch) | **Winner (`max-speed` + `WIDE_FP4=15` + PR `#9/#15/#17/#19` + `_Prompt`)** |
-|---|---:|---:|
-| Coding `pass@1` (10 tasks) | `8/10` | **`9/10`** |
-| Agentic `pass@1` (tools, JSON, literal tags) | `3/4` | **`4/4` (100%)** |
-| Coding mean wall (`effort=25` vs baseline) | `21.38 s` | **`13.91 s` (1.54× faster)** |
-| `think_low` `T=1.0` decode | `89.2 tok/s` | **`108.1 tok/s` (+21.2%)** |
-| `33.8K` cold / warm cached TTFT | `7.76 s` / `0.155 s` | **`2.30 s` / `0.121 s` (3.4× cold)** |
-| `8u@18K + cold 22K` agg (per-user) | `177.8 tok/s` (`22.2/u`) | **`230.1 tok/s` (`28.8/u`, +29.4%)** |
-| `8u@18K` warm TTFT `p95` | `964 ms` | **`190 ms` (5.1× faster)** |
-| Han / CJK leaks | `0` | **`0`** |
+Summary of our verified quality & calibration passes (raw artifacts in [`results/1214/`](../results/1214/) and [`results/1214/acceptance-and-perf-v14-pr24.md`](../results/1214/acceptance-and-perf-v14-pr24.md)):
+- **Exact-FP8 `PROFILE=balanced` (`DEC_FP4=0`, `WIDE_FP4=0`, `OEA=4,12,9`, `FQ_RENORM=0`, `THINK_OEA=4,12`):** Matches strict lossless quality across **298 paired `c=16` tasks** — **`159/164` (`96.95%`) HumanEval-164** (`343.4–358.6 tok/s`) and **`131/134` (`97.76%` strict `math_verify` / `132/134` `98.51%` exact) MATH-500 Level 5** (`358.2 tok/s`, `0/134` length cuts) — while holding **`0`** Han/CJK leaks and **`0`** DSML leaks.
+- **Exact-FP8 `--spec-row-ms` (`#1b`) + `--top-p 0.95` (`#2`):** Recalibrating `--spec-row-ms` to `19.94,22.97,26.20,29.49,34.34,37.73,42.51,44.84` (from `250K+` live `DEC_FP4=0` GPU steps) and switching `dsfront` default `--top-p` from `1.0 → 0.95` lifted live Claude Code agentic decode (`rank.0.log`, `prompt ≥ 10K`) by **`+8.2%`** (`57.0 → 61.7 tok/s`), `c=1..16` Think ON by `+6%`, and the 4-task Terminal-Bench 4.1 swing A/B from `0/4` (`75.4%` macro) → **`1/4` (`kv-live-surgery` `6/6`, `88.2%` macro, `+12.8 pts`)**.
+- **Default `--effort 25` for OpenAI chat + monotonic `EFFORT_LEVELS` (`13dfb9b`):** Sweeping `chat/0`, `10`, `15`, `25`, `35`, `50` showed a trained-anchor U-curve where `effort=25` cuts thinking tokens by **40.4%** (`1,925 → 1,146`) and mean coding wall time by **29.0%** (`19.60s → 13.91s`) while preserving coding pass@1. `server.rs` maps strictly monotonic anchors: `none=0`, `minimal=1`, **`low=25`**, **`medium=50`**, **`high=75`**, **`xhigh=90`**, `ultra=95`, `max=100` (Claude Code passes explicit `high` = `75`).
+- **`cfmlp_1214` empirical audit:** Testing a bespoke `1214` gate on `9,847` live exact-FP8 anchors confirmed shipped `cfmlp_wave12.bin` already beats it on sampled `T>0, p=0.95` (`0.3795` vs `0.3824` BCE, `99.01` vs `98.85 tok/s`) and trails by only `0.5%` on greedy, so `cfmlp_wave12.bin` stays the default.
 
 ## Terminal-Bench 4.1 Agentic Validation (63 Trials: Lossless vs Max-Speed & Claude Code vs OpenCode)
 
@@ -98,7 +87,7 @@ Key takeaways:
 - **Exact FP8 (`PROFILE=lossless`) + `256K` output limit beats `max-speed` on both quality AND wall-clock time:** **`+16.7 pts` macro sub-tests** (`74.1%` vs `57.4%`), **`0` timeouts** (fixed `biped-contact-dynamics` 90m timeout → `100%` PASS in `76.5m`), **`0` thinking-reserve cutoffs** (vs `10` at `32K`), `116–149 tok/s` decode at `138K` ctx, and **`99.3%` KV cache hit** (`117.1M` input tokens).
 - **Controlled 3-task lossless A/B (`nextjs-performance`, `log-pipeline`, `cpp-to-rust`):** Flipped `nextjs-performance` from `5/7` FAIL → **`7/7` PASS** in **`9.4m` vs `16.3m`** (`-42%` wall time, `-38%` output tokens).
 - **Claude Code union across runs on the 10-task slice:** **`6/10` (`60.0%`)** full pass (`biped-contact-dynamics`, `formal-crypto`, `kv-live-surgery`, `react-lead-form`, `vf2-speedup-networkx`, `nextjs-performance`) — right at DeepSeek's `61.1%` full-suite reference — and **`87.1%`** best-of-runs macro sub-tests. Raw `PROFILE=balanced` artifacts: [`results/1214/tb4-claude-balanced-256k.json`](../results/1214/tb4-claude-balanced-256k.json) and [`results/1214/humaneval-164-balanced-c16.json`](../results/1214/humaneval-164-balanced-c16.json).
-- **Official model-card recommendation for agentic harnesses:** `PROFILE=lossless`, `T=1.0`, `top_p=1.0`, `context=1M`, `max_tokens=262144` (`256K`), `effort=high (75)` with Claude Code (`effort=25` for OpenCode).
+- **Recommended production config for agentic harnesses:** `PROFILE=balanced`, `T=1.0`, `top_p=0.95`, `context=1M`, `max_tokens=262144` (`256K`), `effort=high (75)` with Claude Code (`effort=25` for OpenCode). Set `PROFILE=lossless` if strict `0.0000` KL bit-exactness at `c≥9` is required.
 
 ## Included Patches & Community PRs
 
@@ -109,11 +98,13 @@ Key takeaways:
 - **PR #26 (`fast-quality` profile + `guard_seed` + exact JSON)** · **PR #32** (OEA PDL race fix) · **PR #16** (fork collision fix) · **PR #14** (Engram pad alignment) · **PR #25** (race-free `compressor_emit`) · **PR #18** (`1024`/`2048` early KV snapshots) · **PR #13** (`HOST_WFE=7` ~2% idle CPU).
 - **16 KB CUDA `__constant__` CJK Logit Bitmask (`engine/model/cjk_ban_mask.h`):** Masks `36,008` Han/CJK/mojibake tokens across `sample.cu`, `CERT=2`, and `dspark.cu` (auto-enabled on non-Han prompts, auto-unlocked on Han prompts, overridable via `allow_cjk`).
 - **NAS-safe `evict_cache.py` (`0b2d8d9`):** Removes global `os.sync()` so `systemctl restart` never blocks on unrelated NAS writeback.
-- **MiaAI-Lab `v1.3` / `Picom-code` upgrades integrated (`PROFILE=balanced`):**
-  - **PR #37 (`IORING_REGISTER_IOWQ_AFF`):** Pins Engram's `io-wq` kernel workers off CPU 9 and other pinned engine CPUs (`{5, 6, 12, 15}`), cutting concurrent `c=8..32` TTFT by **3.6–4.4×** (`c=8` `0.89s → 0.25s`, `c=16` `1.51s → 0.39s`, `c=32` `2.77s → 0.63s`).
-  - **Commit `537b29f` (`serve.cpp`):** Replaces the `rot_` 100%-CPU spin-wait when flights wait on slots with a 2 ms sleep + 10 s rate-limited diagnostic log.
-  - **Gentler `OEA=4,12,9` + `THINK_OEA=4,12` + `FQ_RENORM=0`:** Keeps top-4 experts exact in wide batches (`c≥9` rows) while leaving `c=1..2` strictly exact FP8.
-  - **Nested `function.namespace` fix (`frontend/src/server.rs`):** Preserves `function.namespace` alongside top-level `tool.namespace`.
+- **MiaAI-Lab `v1.4` & community PR upgrades integrated (`PROFILE=balanced`):**
+  - **PR #24 (`@reopenpilot`):** Defers `pdl_trigger()` past the grid spin barrier in `engine/attn/indexer.cu` (`index_dense_kernel`), eliminating a GB10 PDL deadlock.
+  - **Native `spark-attic` VMM (`@bertholomus` / `f0702f0`):** Fail-closed display-carveout lender (`ATTIC=auto`) adding `+2,044 MiB/rank` (`+8.0 GiB` cluster) warm GPU KV on headless Sparks.
+  - **PR #37 (`@cawilliamson`, `IORING_REGISTER_IOWQ_AFF`):** Pins Engram's `io-wq` kernel workers off pinned engine CPUs, cutting concurrent `c=8..32` TTFT by **3.6–4.4×** (`c=8` `0.89s → 0.25s`, `c=16` `1.51s → 0.39s`, `c=32` `2.77s → 0.63s`).
+  - **Streaming smoothness (`35d0b77` / `d5c3add` / `99a8e88` / PR #21 `@Muwahhidun`):** Adaptive `PREFILL_INTERLEAVE_ROWS=1088`, cached-image continuation interleaving (`!clear_imgs`), `Frame::Submit` outside mutex, `TCP_NODELAY`, Round 3 adaptive SSE jitter buffer, DSML truncation hardening, and `SESSION_MARGIN_GIB=6` with Vision.
+  - **PR #18 & PR #19 (`@habituallyidle`):** Startup Vision warm-up (`0.317s` warm image E2E) and `SessionTable::unplan()` / `PlanGuard` disconnect cleanup.
+  - **Commit `537b29f` (`@njs-io`), gentle `OEA=4,12,9` + `FQ_RENORM=0` + `THINK_OEA=4,12`, and nested `function.namespace` fix.**
 
 ### Frontend (`dsfront`) & Vision
 - **PR #19 (Prompt/stream disconnect cancel):** Aborts in-flight prefill/decode immediately on client disconnect (`42,176`-token cold prompt cancelled in `555 ms` / `0` decode tokens).

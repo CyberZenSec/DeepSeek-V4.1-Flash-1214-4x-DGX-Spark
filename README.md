@@ -146,16 +146,37 @@ sudo bash ~/dsgb10/setup-nic-hairpin.sh status
 
 *(Prefer CPU-relay without NIC changes? Set `USE_HAIRPIN=0` in `.env`.)*
 
-### 5. Start & Verify
+### 5. Optional: Reclaim +8.0 GiB Display Carveout with `spark-attic` (Headless Sparks)
+
+On headless DGX Sparks (driver `580.178.04`+, kernel `7.0.0-1025-nvidia`+), [`bertholomus/spark-attic`](https://github.com/bertholomus/spark-attic) (`v0.1.9`) lends `+2,044 MiB/rank` (`+8.0 GiB` cluster-wide) via CUDA VMM directly into `dsgb10_rank`'s warm KV session store (`9.27 → 11.25 GiB/rank` kept between requests, `12.00 GiB/rank` total):
 
 ```bash
+# On each of the 4 Sparks (download + verify the release tarball from bertholomus/spark-attic):
+sudo bash install.sh --from spark-attic-0.1.9-aarch64.tar.gz
+
+# Allow your non-root serving user (e.g. $USER) to connect to /run/spark-attic/attic.sock:
+sudo mkdir -p /etc/systemd/system/attic.service.d
+printf '[Service]\nExecStart=\nExecStart=/usr/local/sbin/atticd --socket-group %s\n' "$USER" | \
+  sudo tee /etc/systemd/system/attic.service.d/group.conf >/dev/null
+sudo chgrp "$USER" /etc/spark-attic /etc/spark-attic/key
+sudo chmod 0750 /etc/spark-attic && sudo chmod 0640 /etc/spark-attic/key
+sudo systemctl daemon-reload && sudo systemctl restart attic
+```
+
+`start.sh` ships with `ATTIC=auto` (fail-closed when `atticd` is not installed).
+
+### 6. Start & Verify
+
+```bash
+# Enable multimodal Vision (optional — requires ./build.sh --with-vision):
+#   set ENABLE_VISION=1 in .env (auto-reserves SESSION_MARGIN_GIB=6 and warms up dsgx10-vision on port 18950)
 ./start.sh
 ./status.sh
 ./smoke.sh
 ```
 
 - **OpenAI endpoint:** `http://<RANK0_IP>:8888/v1` (Bearer token in `$HOME/api-key`)
-- **Served models:** `DeepSeek-V4.1-Flash-1214` (and `DeepSeek-V4.1-Flash-1214-a4.0` when the Blackfrost overlay is present)
+- **Served models:** `DeepSeek-V4.1-Flash-1214` (and `DeepSeek-V4.1-Flash-1214-a4.0` when the Blackfrost overlay is present on all 4 ranks)
 - **Controls:** `./status.sh`, `./stop.sh` (`./stop.sh --forget` to clear kept KV sessions)
 
 ---
@@ -195,14 +216,17 @@ claude --effort high
 
 ---
 
-## Acknowledgments & Upstream Sources
+## Acknowledgments & Who Built What
 
-First and foremost, huge thanks to **Patrick Moorhead (`@Picom-code`)** for **[`pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) (Pico v2)** — and to all the open-source authors and DGX Spark community contributors who built the components this stack combines (full attribution in **[`CREDITS.md`](CREDITS.md)** and **[`NOTICE`](NOTICE)**, MIT License):
+First and foremost, huge thanks to **Patrick Moorhead (`@Picom-code`)** for **[`pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) (Pico v2)** — and to every open-source author and DGX Spark community contributor whose work makes this stack possible (full lineage & commit-level attribution in **[`CREDITS.md`](CREDITS.md)** and **[`NOTICE`](NOTICE)**, MIT License):
 
-- **[Patrick Moorhead (`@Picom-code`) — `Picom-code/pico-dgx-ds4` (Pico v2)](https://github.com/Picom-code/pico-dgx-ds4)** — engineered Pico v2 on top of `dsgx10`: 1M context, multi-user batching, copy drafts, `DSGB10_OEA`, `DSGB10_CF_MLP`, `DSGB10_CERT`, Gumbel-coupled drafts, multimodal vision/video integration, and the community PR ecosystem (`#2`, `#9`, `#11`, `#13`–`#19`, `#21`, `#25`, `#26`, `#32`, `#34`, `#37`).
-- **[Andy Shu (`@blaesus`) — `blaesus/dsgx10`](https://github.com/blaesus/dsgx10)** — original C++/CUDA/Rust GB10 inference engine, RoCE ring, Engram store, and `dsfront` that Pico builds on.
-- **[DeepSeek AI](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)** — `DeepSeek-V4.1-Flash-1214` weights, DSpark MTP drafter, and chat encoding.
-- **[Michael De Blok (`@michaeldeblok`) / Bonelli Systems — `bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark`](https://github.com/bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark)** — Wave 12 prefill/LM-head kernels, `CERT=2` Cauchy-Schwarz pruning, `FQ_RENORM=0` / `fast-quality`, and the ConnectX-7 hardware ASIC hairpin kit.
-- **[Mia's AI Lab — `MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks)** — `OEA=4,12,9` validation, PR #37 Engram `IORING_REGISTER_IOWQ_AFF` wiring (`3.6–4.4×` lower concurrent TTFT), `serve.cpp` spin-wait fix (`537b29f`), nested `function.namespace` fix, `v1.4` streaming smoothness (`Frame::Submit` outside mutex, `TCP_NODELAY`, adaptive SSE jitter buffer, DSML truncation hardening, `SESSION_MARGIN_GIB=6`), native `spark-attic` integration, PR #18 vision warm-up, PR #19 `SessionTable::unplan()` / `PlanGuard`, and the `tools/validate/` suite.
-- **[Blackfrost AI — `Blackfrost-AI/Ablagent`](https://github.com/Blackfrost-AI/Ablagent/tree/main/recipes/deepseek-v4.1-flash-1214-a4.0)** — `deepseek-v4.1-flash-1214-a4.0` native FP8 `wo_b` L14–39 overlay.
-- **Community PR & tooling authors:** `@reopenpilot` (PR #24 `index_dense_kernel` PDL deadlock fix), `@bertholomus` (`spark-attic` display-carveout lender), `@Muwahhidun` (PR #21 cached-image continuation interleaving), `@cawilliamson`, `@njs-io`, `@habituallyidle`, `@imadcat`, `@thkempka`, `@grisetio`, `@ajclark`, `@meanaverage`, `@piresbruno`, `@nickharris808`, and `drowzeys` ("Keys").
+| Contributor / Project | Layer & Key Contributions |
+| :--- | :--- |
+| **[Patrick Moorhead (`@Picom-code`) — `Picom-code/pico-dgx-ds4` (Pico v2)](https://github.com/Picom-code/pico-dgx-ds4)** | **Primary engine foundation (Pico v2):** 1M context, multi-user batching, copy drafts, `DSGB10_OEA`, `DSGB10_CF_MLP`, `DSGB10_CERT`, `DSGB10_END_EARLY`, Gumbel-coupled drafts, multimodal vision/video integration, and the community PR ecosystem (`#2`, `#9`, `#11`, `#13`–`#19`, `#21`, `#25`, `#26`, `#32`, `#34`, `#37`). |
+| **[Andy Shu (`@blaesus`) — `blaesus/dsgx10`](https://github.com/blaesus/dsgx10)** | **Original GB10 engine:** From-scratch C++/CUDA/Rust inference engine (`dsgb10_rank` + `dsfront`), 4× ConnectX-7 RoCEv2 ring runtime, `sm_121a` MXFP4/FP8 kernels, Engram NVMe tables, and DSpark speculative decoding core. |
+| **[DeepSeek AI](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)** | **Model & drafter:** `DeepSeek-V4.1-Flash-1214` native FP8/FP4 weights, 3-block DSpark MTP drafter, Engram tables, and `1214` `_Prompt` chat encoding. |
+| **[Michael De Blok (`@michaeldeblok`) / Bonelli Systems — `DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark`](https://github.com/bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark)** | **Wave 12 prefill/LM-head & hardware hairpin:** `16K tok/s` DP=4 FP4/FP8 prefill kernels (`ATTN32=3`, `WOA_FP8=1`), `CERT=2` Cauchy-Schwarz pruning, `FQ_RENORM=0` / `fast-quality` OEA work, rank-0 page-cache eviction, and the ConnectX-7 hardware ASIC hairpin kit (`networking/`, `DSGB10_RING_DIRECT=3`). |
+| **[Mia's AI Lab — `MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks)** | **`1214` reliability, smoothness & validation (`v1.3`–`v1.4`):** Gentle `OEA=4,12,9` validation, PR #37 Engram `IORING_REGISTER_IOWQ_AFF` wiring (`3.6–4.4×` lower concurrent TTFT), `serve.cpp` spin-wait fix (`537b29f`), nested `function.namespace` fix, `v1.4` streaming smoothness (`Frame::Submit` outside mutex, `TCP_NODELAY`, adaptive SSE jitter buffer, DSML truncation hardening, `SESSION_MARGIN_GIB=6`), native `spark-attic` VMM engine integration, PR #18 vision warm-up, PR #19 `PlanGuard` disconnect cleanup, and `tools/validate/` (`smoothness.py`, `validate.py`, `anthropiccheck.py`). |
+| **[Blackfrost AI — `Blackfrost-AI/Ablagent`](https://github.com/Blackfrost-AI/Ablagent/tree/main/recipes/deepseek-v4.1-flash-1214-a4.0)** | **Optional abliterated overlay:** `deepseek-v4.1-flash-1214-a4.0` native FP8 DWM `wo_b` L14–39 sparse overlay (`0` extra VRAM in dual-model mode). |
+| **Community PR & Tooling Authors** | **`@reopenpilot`** (PR #24 `index_dense_kernel` PDL deadlock fix), **`@bertholomus`** ([`spark-attic`](https://github.com/bertholomus/spark-attic) `+2 GiB/rank` CUDA VMM lender), **`@Muwahhidun`** (PR #21 cached-image continuation interleaving), **`@cawilliamson`** (PR #37 `io-wq` affinity), **`@njs-io`** (`537b29f` spin-wait fix), **`@habituallyidle`** (PR #18/#19), **`@imadcat`**, **`@thkempka`**, **`@grisetio`**, **`@ajclark`**, **`@meanaverage`**, **`@piresbruno`**, **`@nickharris808`** (`certhead`), and **`drowzeys`** ("Keys"). |
+| **This Repo (`@CyberZenSec`)** | **Integration, `PROFILE=balanced` tuning & agentic verification:** `PROFILE=balanced` default (`DEC_FP4=0` + `WIDE_FP4=0` + `OEA=4,12,9` / `FQ_RENORM=0` + `THINK_OEA=4,12` + Wave 12 prefill + exact-FP8 `--spec-row-ms` + `--top-p 0.95`), simultaneous dual-model `1214` + `a4.0` serving, 16 KB CUDA CJK logit mask (`0` Han leaks), `1214` `_Prompt` protection & monotonic `EFFORT_LEVELS`, `200`-image Vision scaling, standalone [`tools/anthropic_bridge.py`](tools/anthropic_bridge.py) (interleaved thinking `<system-reminder>` fix), and full Terminal-Bench 4.1 + HumanEval-164 + MATH-500 Level 5 + `c=1..64` validation. |

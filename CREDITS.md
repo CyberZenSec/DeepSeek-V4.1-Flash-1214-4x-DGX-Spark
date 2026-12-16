@@ -35,9 +35,10 @@ This repository combines and builds directly on several open-source projects and
 ### NVIDIA
 - NVIDIA DGX Spark (GB10 `sm_121a` Blackwell unified-memory workstation), CUDA 13 native NVFP4/FP8 MMA instructions, ConnectX-7 `mlx5dv` RDMA-TX flow steering & `tc flower skip_sw` hardware ASIC hairpin offloads, and `nvcr.io/nvidia/pytorch:26.07-py3`.
 
-## `spark-max` Contributions (This Repository)
+## Wave 12 Prefill/LM-Head & Hairpin Kit (`spark-max`)
 
 ### Michael De Blok (`@michaeldeblok`) / Bonelli Systems (`bonellisystems`)
+- Repository: https://github.com/bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark (MIT)
 - **11 `spark-max` engine commits (`7734aab`..`2d77627`):**
   - Rank-0 page-cache eviction restoring the full `12.00 GiB`/rank RAM session store (`262fccd`)
   - DP=4 row-sharded prefill attention, L2 GEMM swizzle, and prefill profiler (`dcf7804`)
@@ -59,9 +60,9 @@ This repository combines and builds directly on several open-source projects and
 - Model: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214 (MIT)
 - Updated `1214` checkpoint weights, DSpark MTP drafter, and `1214` `_Prompt` control-token & grounding encoding.
 
-### Mia's AI Lab (`MiaAI-Lab`) — `DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks` (`v1.3`)
+### Mia's AI Lab (`MiaAI-Lab`) — `DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks` (`v1.3`–`v1.4`)
 - Repository: https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (MIT)
-- Validated gentle `OEA=4,12,9` (zero measured accuracy drop across 298 paired `c=16` tasks), surfaced & integrated upstream **PR #37** (`IORING_REGISTER_IOWQ_AFF` Engram `io-wq` affinity — cutting concurrent `c=8..32` TTFT by `3.6–4.4×` here), `serve.cpp` `rot_` spin-wait fix (`537b29f`), nested `function.namespace` fix, and the `tools/validate/` conformance suite (`validate.py`, `toolcheck.py`, `prompt_reuse.py`, `end_of_turn.py`, `anthropiccheck.py`).
+- Validated gentle `OEA=4,12,9` across 298 paired `c=16` tasks, surfaced & integrated upstream **PR #37** (`IORING_REGISTER_IOWQ_AFF` Engram `io-wq` affinity — cutting concurrent `c=8..32` TTFT by `3.6–4.4×` here), `serve.cpp` `rot_` spin-wait fix (`537b29f`), nested `function.namespace` fix, `v1.4` streaming smoothness (`Frame::Submit` outside mutex, `TCP_NODELAY`, adaptive SSE jitter buffer, DSML truncation hardening, `PREFILL_INTERLEAVE_ROWS=1088`, `SESSION_MARGIN_GIB=6`), native `spark-attic` CUDA VMM integration (`f0702f0`), PR #18 vision startup warm-up, PR #19 `PlanGuard` disconnect cleanup, and the `tools/validate/` suite (`smoothness.py`, `validate.py`, `toolcheck.py`, `prompt_reuse.py`, `end_of_turn.py`, `anthropiccheck.py`).
 
 ### Blackfrost AI — `Ablagent` (`deepseek-v4.1-flash-1214-a4.0`)
 - Repository: https://github.com/Blackfrost-AI/Ablagent
@@ -73,7 +74,7 @@ This repository combines and builds directly on several open-source projects and
 
 ### CyberZenSec (`@CyberZenSec`) — Standalone `1214` `PROFILE=balanced` Recipe
 - Repository: https://github.com/CyberZenSec/DeepSeek-V4.1-Flash-1214-4x-DGX-Spark (MIT)
-- **`PROFILE=balanced` default** (exact FP8 decode `DEC_FP4=0` + exact FP8 wide `WIDE_FP4=0` + `OEA=4,12,9` / `FQ_RENORM=0` + Wave 12 `15.6–15.9K` prefill + 100%-lossless ratio draft gate + PR #37), simultaneous dual-model `1214` + `a4.0` engine serving (`0` extra VRAM, isolated KV), 16 KB CUDA CJK logit mask (`0` Chinese leaks), `1214` `_Prompt` special-span protection, monotonic `EFFORT_LEVELS`, `200`-image Vision scaling, and 73-trial Terminal-Bench 4.1 (`5/10` / `83.2%` macro / `95.7%` micro) + HumanEval-164 (`c=16`) validation.
+- **`PROFILE=balanced` default** (exact FP8 decode `DEC_FP4=0` + exact FP8 wide `WIDE_FP4=0` + `OEA=4,12,9` / `FQ_RENORM=0` / `THINK_OEA=4,12` + Wave 12 `15.9–16.1K` prefill + calibrated exact-FP8 `--spec-row-ms` ratio draft gate + `--top-p 0.95` + PR #37 + `v1.4` + PR #24 / PR #21 + live `spark-attic v0.1.9` `+8.0 GiB` VMM), simultaneous dual-model `1214` + `a4.0` engine serving (`0` extra VRAM, isolated KV), 16 KB CUDA CJK logit mask (`0` Han leaks), `1214` `_Prompt` special-span protection, monotonic `EFFORT_LEVELS`, `200`-image Vision scaling, standalone `tools/anthropic_bridge.py` (`<system-reminder>` interleaved thinking fix, submitted upstream as PR #22; opt-in `DSGB10_FQ_RENORM` submitted upstream as PR #23), and end-to-end validation across Terminal-Bench 4.1 (`60%` union / `50%` single / `83.2%` macro / `95.7%` micro), HumanEval-164 (`159/164` @ `343–358.6 tok/s`), MATH-500 Level 5 (`131/134` strict / `132/134` exact @ `358.2 tok/s`), and `c=1..64` (`856–921 tok/s`).
 
 ## Licenses
 
