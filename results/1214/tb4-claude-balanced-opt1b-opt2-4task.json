@@ -1,0 +1,60 @@
+{
+  "job": "tb4-claude-balanced-opt1b-opt2-4task",
+  "full_pass": 1,
+  "n_tasks": 4,
+  "macro_pct": 88.2,
+  "micro_passed": 76,
+  "micro_total": 86,
+  "avg_wall_m": 56.2,
+  "cache_hit_pct": 99.22,
+  "tasks": [
+    {
+      "task": "foodstuff-beta-activity",
+      "reward": 0.0,
+      "passed": 10,
+      "total": 13,
+      "pct": 76.9,
+      "wall_m": 31.4,
+      "in_tok": 1867667,
+      "cache_tok": 1740888,
+      "out_tok": 90953,
+      "exc": null
+    },
+    {
+      "task": "kv-live-surgery",
+      "reward": 1.0,
+      "passed": 6,
+      "total": 6,
+      "pct": 100.0,
+      "wall_m": 120.0,
+      "in_tok": 28688389,
+      "cache_tok": 28581159,
+      "out_tok": 269939,
+      "exc": "AgentTimeoutError"
+    },
+    {
+      "task": "nextjs-performance",
+      "reward": 0.0,
+      "passed": 6,
+      "total": 7,
+      "pct": 85.7,
+      "wall_m": 20.9,
+      "in_tok": 2478744,
+      "cache_tok": 2437013,
+      "out_tok": 53339,
+      "exc": null
+    },
+    {
+      "task": "vf2-speedup-networkx",
+      "reward": 0.0,
+      "passed": 54,
+      "total": 60,
+      "pct": 90.0,
+      "wall_m": 52.5,
+      "in_tok": 8714695,
+      "cache_tok": 8665506,
+      "out_tok": 178736,
+      "exc": null
+    }
+  ]
+}

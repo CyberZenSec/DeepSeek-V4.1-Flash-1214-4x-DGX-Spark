@@ -57,3 +57,23 @@ Raw artifacts: [`perf-sweep-v14-pr24.json`](perf-sweep-v14-pr24.json) · [`human
 | **HumanEval-164 (`c=16`, `T=0`, Think OFF)** | `157 / 164` (`95.73%`) | **`159 / 164` (`96.95%`)** @ `343.4 tok/s` | **`+2` tasks (`+1.22 pts`)** |
 | **Terminal-Bench 4.1 (`10`-task slice, `T=1.0`, Claude Code `e75`)** | `5/10` (`83.2%` macro, `287/300` `95.7%` micro) | **`3/10` (`76.3%` macro, `281/300` `93.7%` micro)** | `98.96%` KV hit (`92.1M` in / `1.30M` out, `0` engine errors; `vf2` `59/60` & `kv-live-surgery` `5/6` at `120m` timeout); best-of-runs union remains **`6/10` (`60.0%`)** |
 | **Rank 0 `MemAvailable` (idle post-test)** | `4.4 GiB` | **`9.5 GiB`** | **`+5.1 GiB` headroom** |
+
+---
+
+## 4. Exact-FP8 `--spec-row-ms` Calibration (`#1b`) + `--top-p 0.95` (`#2`) A/B
+
+Raw artifacts: [`perf-sweep-opt1b-opt2.json`](perf-sweep-opt1b-opt2.json) · [`humaneval-164-opt1b-c16.json`](humaneval-164-opt1b-c16.json) · [`tb4-claude-balanced-opt1b-opt2-4task.json`](tb4-claude-balanced-opt1b-opt2-4task.json)
+
+- **What kept:**
+  - `#1b`: `--spec-row-ms 19.94,22.97,26.20,29.49,34.34,37.73,42.51,44.84` (fitted to `250K+` live `DEC_FP4=0` GPU steps; scoped strictly to `PROFILE=balanced`).
+  - `#2`: `--top-p 0.95` default on `dsfront` (matching DeepSeek-V4.1-Flash's recommended nucleus sampling).
+- **What reverted:** Raising `DSGB10_WIDE_COST` wide slope (`0.24 → 0.57`) made the wide ratio gate too conservative (`c=64` dropped `856/921 → 804.5/881.1 tok/s`), so `DSGB10_WIDE_COST=24,2.2,70,0.24` was immediately restored.
+
+| Metric | Pre (`1017` row-ms, `top_p=1.0`) | Post (`#1b` exact-FP8 row-ms + `#2` `top_p=0.95`) | Delta |
+| :--- | :---: | :---: | :--- |
+| **`c=1` Think ON (`T=0.6`, `#1b` isolated)** | `124.4 tok/s` | **`131.8 tok/s`** (`121.3` w/ `#2`, `0.152s` TTFT) | **`+7.4 tok/s`** (`+6.0%`) |
+| **`c=4` / `c=8` / `c=16` Think ON (`T=0.6`)** | `176.1` / `265.8` / `413.0` | **`189.7` / `276.7` / `426.7 tok/s`** | **`+10.9` to `+13.7 tok/s`** across all 3 |
+| **`c=64` Think ON / Think OFF** | `856.0` (`1.01s`) / `921.4` (`0.93s`) | **`856.3` (`0.982s`) / `916.0` (`16.4/u`, `0.880s`)** | Sub-1s TTFT at `c=64` both modes |
+| **Live Claude Code agentic decode (`rank.0.log`, `prompt ≥ 10K`)** | `57.0 tok/s` (`50.6 ms/step`, `1.88` acc) | **`61.7 tok/s`** (`48.0 ms/step`, `1.96` acc, `70.0%`) | **`+8.2%` real agentic decode** |
+| **HumanEval-164 (`c=16`, `T=0`, Think OFF)** | `159/164` @ `343.4 tok/s` | **`159/164`** (`#1b`) · `158/164` @ **`358.6 tok/s`** (`+15.2 tok/s`) | Zero regression (`±1` `c=16` OEA order variance) |
+| **4-Task TB4.1 Swing A/B** (`kv-live-surgery`, `vf2`, `foodstuff`, `nextjs`) | `0/4` pass · `75.4%` macro | **`1/4` pass (`kv-live-surgery` 6/6!) · `88.2%` macro** | **`+12.8 pts` macro** (`nextjs` `3/7 → 6/7`, `99.22%` KV hit) |

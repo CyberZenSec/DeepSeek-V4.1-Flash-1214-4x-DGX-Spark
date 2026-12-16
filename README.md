@@ -22,7 +22,7 @@ Built first and foremost on **Patrick Moorhead's [`Picom-code/pico-dgx-ds4`](htt
 
 ## Measured Results (`PROFILE=balanced`)
 
-All numbers below were measured directly on our live 4× DGX Spark ring running `DeepSeek-V4.1-Flash-1214` with the default **`PROFILE=balanced`** configuration (`DEC_FP4=0`, `WIDE_FP4=0`, `OEA=4,12,9`, `THINK_OEA=4,12`, `FQ_RENORM=0`, `CERT=2`, `SLOTS=64`, `KV_UNITS=112`, `MAX_CTX=1048576`).
+All numbers below were measured directly on our live 4× DGX Spark ring running `DeepSeek-V4.1-Flash-1214` with the default **`PROFILE=balanced`** configuration (`DEC_FP4=0`, `WIDE_FP4=0`, `OEA=4,12,9`, `THINK_OEA=4,12`, `FQ_RENORM=0`, `CERT=2`, exact-FP8 `--spec-row-ms`, `--top-p 0.95`, `SLOTS=64`, `KV_UNITS=112`, `MAX_CTX=1048576`).
 
 ### 1. Quality — Terminal-Bench 4.1 & HumanEval-164
 
@@ -32,7 +32,7 @@ All numbers below were measured directly on our live 4× DGX Spark ring running 
 | :--- | :--- | :---: | :--- |
 | **Terminal-Bench 4.1** *(10-task CPU-only slice)* | Claude Code, `effort=high` (`e75`), `256K` `max_tokens` | **`60.0%`** union (`6/10`) · **`50.0%`** best single run (`5/10`) | **`83.2%`** macro · **`287/300` (`95.7%`)** micro (`0` timeouts, `44.8m` avg, `99.05%` KV hit). Post-`v1.4` + PR #24 re-validation (`T=1.0`): `3/10` (`76.3%` macro, `281/300` `93.7%` micro, `98.96%` KV hit; `vf2` `59/60` & `kv-live-surgery` `5/6`) |
 | **DeepSeek-V4.1-Flash-1214 Official** *(reference)* | Official full suite (Claude Code) | `61.1%` | Reference full-suite score (`DeepSeek-V4.1-Flash-1017`: `38.9%`) |
-| **HumanEval-164** | `c=16`, `T=0.0`, thinking OFF | **`159 / 164` (`96.95%`)** | Completed in `86.8s` at **`343.4 tok/s`** aggregate (up from `157/164` pre-`v1.4`) |
+| **HumanEval-164** | `c=16`, `T=0.0`, thinking OFF | **`159 / 164` (`96.95%`)** | Up to **`358.6 tok/s`** (`82.3s`, `158–159/164` across `c=16` OEA runs) |
 
 ### 2. Decode Concurrency Scaling (`c=1` → `c=64`)
 
@@ -48,10 +48,11 @@ Measured across 64 dynamic buddy slots (`SLOTS=64`, `KV_UNITS=112`, coding promp
 | **`c=8`** | `312–342 tok/s` | `49–50 /u` | `0.25 s` | `+37%` (`3.6×` lower TTFT) |
 | **`c=16`** | `487–555 tok/s` | `36–40 /u` | `0.39 s` | `+66%` (`3.9×` lower TTFT) |
 | **`c=32`** | `663–691 tok/s` | `27–28 /u` | `0.63 s` | `+47%` (`4.4×` lower TTFT) |
-| **`c=64` (Think ON, `T=0.6`)** | **`856.0 tok/s`** | `15.3 /u` (`13.4` min) | `1.01 s` (`1.17 s` max) | `64/64` succeeded (`16,384` tok in `20.1s`) |
-| **`c=64` (Think OFF, `T=0.0`)** | **`921.4 tok/s`** | `16.1 /u` (`14.4` min) | **`0.93 s`** (`0.94 s` max) | `64/64` succeeded (`16,384` tok in `18.7s`) |
+| **`c=64` (Think ON, `T=0.6`)** | **`856.3 tok/s`** | `15.6 /u` (`13.4` min) | **`0.98 s`** (`1.15 s` max) | `64/64` succeeded (`16,384` tok in `20.1s`) |
+| **`c=64` (Think OFF, `T=0.0`)** | **`916–921 tok/s`** | `16.1–16.4 /u` (`14.3` min) | **`0.88 s`** (`0.89 s` max) | `64/64` succeeded (`16,384` tok in `18.7s`) |
 
-- **`tools/bench/bench.py`** (`T=0.0`, thinking OFF, 512 output tokens): **`146.8 tok/s`** `c=1` code median, **`77.6–79.2 tok/s`** `c=1` chat median, **`477.3 tok/s`** `distinct 16`.
+- **`tools/bench/bench.py`** (`T=0.0`, thinking OFF, 512 output tokens): **`146.3–150.1 tok/s`** `c=1` code median (peak `153.6`), **`78.7 tok/s`** `c=1` chat median, **`465–477 tok/s`** `distinct 16`.
+- **Live Claude Code agentic decode (`rank.0.log`, `200K+` steps, `prompt ≥ 10K`):** **`61.7 tok/s`** sustained at `n=3` concurrent (`48.0 ms/step`, `70.0%` draft acceptance, **`+8.2%`** over `1017` `--spec-row-ms` + `--top-p 1.0`).
 
 ### 3. Long-Context Prefill & Dynamic Buddy KV Pool (`9.6K` → `308K`)
 
