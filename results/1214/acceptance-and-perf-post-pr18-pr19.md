@@ -44,6 +44,8 @@
 | **`c=8`** | **`246.1 tok/s`** | `236.8 tok/s` | `33.6 tok/s` | `0.327s` | `8.65s` |
 | **`c=16`** | **`410.9 tok/s`** | `391.3 tok/s` | `29.2 tok/s` | `0.501s` | `10.47s` |
 | **`c=32`** | **`594.9 tok/s`** | `562.9 tok/s` | `21.6 tok/s` | `0.787s` | `14.55s` |
+| **`c=64` (Think ON, `T=0.6`)** | **`840.9 tok/s`** | `765.2 tok/s` | `15.4 tok/s` (`13.2` min) | `1.937s` (`2.182s` max) | `21.41s` (`64/64 ok`) |
+| **`c=64` (Think OFF, `T=0.0`)** | **`882.1 tok/s`** | `853.9 tok/s` | `15.5 tok/s` (`13.8` min) | **`0.621s`** (`0.630s` max) | `19.19s` (`64/64 ok`) |
 
 *(Under `PROFILE=balanced`, thinking-ON multi-session steps use `DSGB10_THINK_EXACT=3` + exact FP8 wide; thinking-OFF `distinct 16` hits `456.1 tok/s`.)*
 

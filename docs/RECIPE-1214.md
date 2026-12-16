@@ -28,9 +28,9 @@ MS_SET="HOST_WFE=7 PREFILL_INTERLEAVE=2"
 - **Quants & Weights:** Native **FP4 MoE** (`32×32` `ue8m0` scales) + **FP8** (`ue8m0`) attention/dense + **BF16** norms/router/LM-head — **`72.38 GiB/rank` (`289.5 GiB` cluster)**, with `DEC_FP4=15`, `WIDE_FP4=15`, `DRAFT_FP4=79` (100% lossless), and `CERT=2` bit-exact LM-head. **Zero MoE expert pruning** and **exact draft verification** at all temperatures.
 - **Context & Dynamic Buddy KV Pool (PR #15):** `1,048,576` (**1M**) max context/session (YaRN 16×); **`112` × 64K dynamic buddy KV units = `7.34M` active GPU tokens** shared across `64` logical slots + **`32 GiB/rank` (`128 GiB` cluster) persistent NVMe spill**.
 
-## Live Concurrency Decode Scaling (`c=1` → `c=32`)
+## Live Concurrency Decode Scaling (`c=1` → `c=64`)
 
-![Decode Scaling c=1 to c=32](assets/02-decode-c1-to-c32.png)
+![Decode Scaling c=1 to c=64](assets/02-decode-c1-to-c32.png)
 
 Measured live on the default **`PROFILE=balanced`** stack (`DEC_FP4=0` exact FP8 decode, `WIDE_FP4=0` exact FP8 wide, `OEA=4,12,9`, `FQ_RENORM=0`, PR #37 Engram `iowq_affinity`, `thinking=ON`, `T=0.6`, `effort=low`):
 
@@ -42,6 +42,7 @@ Measured live on the default **`PROFILE=balanced`** stack (`DEC_FP4=0` exact FP8
 | **`c=8`** | `311.8–342.3 tok/s` | `48.7–49.6 /u` | `0.248–0.298 s` | `+37%` (`3.6×` lower TTFT) |
 | **`c=16`** | `486.7–555.0 tok/s` | `35.5–39.5 /u` | `0.392–0.400 s` | `+66%` (`3.9×` lower TTFT) |
 | **`c=32`** | **`663.3–691.2 tok/s`** | **`26.6–27.5 /u`** | **`0.628–0.666 s`** | **`+47%` (`4.4×` lower TTFT)** |
+| **`c=64`** | **`840.9 tok/s`** *(Think OFF: **`882.1 tok/s`**)* | **`15.4–15.5 /u`** | **`1.937 s`** *(OFF: **`0.621 s`**)* | **`64/64 ok` (full 64-slot scale)** |
 
 Single-user reference modes: **`429.5 tok/s`** Copy/Code Edit (`T=0`, `DSGB10_COPY=1`), **`169.7 tok/s`** Fast Non-Thinking Chat (`thinking=false`), **`126.9 tok/s`** 10-task Coding median (`effort=25`, `T=0.6`), **`108.1 tok/s`** Thinking (`T=1.0`, `0` CJK leaks).
 
