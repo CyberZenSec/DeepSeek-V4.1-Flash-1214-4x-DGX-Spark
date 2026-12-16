@@ -32,16 +32,16 @@ MS_SET="HOST_WFE=7 PREFILL_INTERLEAVE=2"
 
 ![Decode Scaling c=1 to c=32](assets/02-decode-c1-to-c32.png)
 
-Both series measured live on the production `DeepSeek-V4.1-Flash-1214` stack (`thinking=ON`, unpruned Wave 12, `WIDE_FP4=15`, exact verify; raw data in [`results/1214/twitter-sweep-1214.json`](../results/1214/twitter-sweep-1214.json)):
+Measured live on the default **`PROFILE=balanced`** stack (`DEC_FP4=0` exact FP8 decode, `WIDE_FP4=0` exact FP8 wide, `OEA=4,12,9`, `FQ_RENORM=0`, PR #37 Engram `iowq_affinity`, `thinking=ON`, `T=0.6`, `effort=low`):
 
-| Concurrency | Coding + Think (`T=0.6`, eff=25) | Coding / User | Structured / JSON (`T=0.7`, SparkDash) | Structured / User |
+| Concurrency | Aggregate (`PROFILE=balanced`) | Per User | Median TTFT | vs `PROFILE=lossless` |
 |---:|---:|---:|---:|---:|
-| `c=1` | `131.6 tok/s` | `131.6 /u` | `183.2 tok/s` | `183.2 /u` |
-| `c=2` | `149.7 tok/s` | `82.6 /u` | — | — |
-| `c=4` | `188.8 tok/s` | `50.1 /u` | `374.2 tok/s` | `95.1 /u` |
-| `c=8` | `332.4 tok/s` | `45.8 /u` | `626.7 tok/s` | `84.8 /u` |
-| `c=16` | `507.0 tok/s` | `36.1 /u` | `921.9 tok/s` | `65.5 /u` |
-| **`c=32`** | **`730.0 tok/s`** | **`26.8 /u`** | **`1,257.7 tok/s`** | **`44.4 /u`** |
+| **`c=1`** | `104.0–119.0 tok/s` | `108.5–124.7 /u` *(Claude Code: `110–169`, `265` on `COPY=1`)* | `0.153–0.159 s` | `+19%` |
+| **`c=2`** | `138.8 tok/s` | `77.7 /u` | `0.332 s` | — |
+| **`c=4`** | `214.6–217.1 tok/s` | `58.9–60.3 /u` | `0.390–0.460 s` | `+22%` |
+| **`c=8`** | `311.8–342.3 tok/s` | `48.7–49.6 /u` | `0.248–0.298 s` | `+37%` (`3.6×` lower TTFT) |
+| **`c=16`** | `486.7–555.0 tok/s` | `35.5–39.5 /u` | `0.392–0.400 s` | `+66%` (`3.9×` lower TTFT) |
+| **`c=32`** | **`663.3–691.2 tok/s`** | **`26.6–27.5 /u`** | **`0.628–0.666 s`** | **`+47%` (`4.4×` lower TTFT)** |
 
 Single-user reference modes: **`429.5 tok/s`** Copy/Code Edit (`T=0`, `DSGB10_COPY=1`), **`169.7 tok/s`** Fast Non-Thinking Chat (`thinking=false`), **`126.9 tok/s`** 10-task Coding median (`effort=25`, `T=0.6`), **`108.1 tok/s`** Thinking (`T=1.0`, `0` CJK leaks).
 
@@ -53,12 +53,12 @@ Raw end-to-end `prompt_tokens / TTFT` (no overhead subtraction, 0% cache hit on 
 
 | Target Context | Actual Prompt Tokens | Cold TTFT | Raw Cold Prefill Speed |
 |---:|---:|---:|---:|
-| `8K` | `7,896` | `0.747 s` | `10,568 tok/s` |
-| `32K` | `31,542` | `2.226 s` | `14,171 tok/s` |
-| `64K` | `62,960` | `4.116 s` | `15,298 tok/s` |
-| `128K` | `126,138` | `8.222 s` | `15,342 tok/s` |
-| **`256K` (cold)** | **`252,168`** | **`16.277 s`** | **`15,493 tok/s`** |
-| **`256K` (warm 99.95% hit)** | **`252,170` (`252,042` cached)** | **`0.168 s`** | **`97× faster` (`1.50M eff`)** |
+| `~8K` | `9,608` | `0.738 s` | `13,013 tok/s` |
+| `~32K` | `38,488` | `2.476 s` | `15,545 tok/s` |
+| `~64K` | `77,008` | `4.784 s` | **`16,097 tok/s`** |
+| `~128K` | `154,008` | `10.319 s` | `14,924 tok/s` |
+| **`~300K` (cold)** | **`308,048`** | **`19.413 s`** | **`15,868 tok/s`** |
+| **`~300K` (warm 99.7% hit)** | **`308,051` (`307,200` cached)** | **`0.252 s`** | **`77× faster` (`1.22M eff`)** |
 
 ## Quality, Effort Pareto Curve & Controlled A/B Results
 

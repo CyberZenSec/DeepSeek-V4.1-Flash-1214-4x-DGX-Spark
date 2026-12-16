@@ -3,10 +3,10 @@
 <p align="center">
   <img src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1214-0f172a?style=flat-square&labelColor=000000" alt="Model">
   <img src="https://img.shields.io/badge/hardware-4x%20NVIDIA%20DGX%20Spark%20(GB10)-76b900?style=flat-square&labelColor=000000" alt="Hardware">
-  <img src="https://img.shields.io/badge/decode%20@%20c=32-730%20code%20%7C%201,258%20struct%20tok/s-16a34a?style=flat-square&labelColor=000000" alt="Decode">
-  <img src="https://img.shields.io/badge/prefill-15.5K%20cold%20@%20256K%20%7C%200.17s%20warm-2563eb?style=flat-square&labelColor=000000" alt="Prefill">
+  <img src="https://img.shields.io/badge/decode%20@%20c=32-663--691%20tok/s%20(exact%20FP8)-16a34a?style=flat-square&labelColor=000000" alt="Decode">
+  <img src="https://img.shields.io/badge/prefill-16.1K%20cold%20%7C%200.25s%20warm%20@%20308K-2563eb?style=flat-square&labelColor=000000" alt="Prefill">
   <img src="https://img.shields.io/badge/KV%20pool-7.34M%20GPU%20tok%20(1M%20ctx)-7c3aed?style=flat-square&labelColor=000000" alt="KV Pool">
-  <img src="https://img.shields.io/badge/quality-9/10%20code%20%7C%204/4%20agentic%20%7C%200%20CJK-10b981?style=flat-square&labelColor=000000" alt="Quality">
+  <img src="https://img.shields.io/badge/TB4.1-5/10%20(83.2%25%20macro%20%7C%2095.7%25%20micro)-10b981?style=flat-square&labelColor=000000" alt="Quality">
   <img src="https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square&labelColor=000000" alt="License">
 </p>
 
@@ -25,6 +25,18 @@ Production **4× NVIDIA DGX Spark (GB10, TP=4, switchless 2×200G ConnectX-7 hai
 
 </details>
 
+
+## Using with Claude Code (Anthropic `/v1/messages` Bridge)
+
+A standalone Anthropic Messages API bridge is included in **[`tools/anthropic_bridge.py`](tools/anthropic_bridge.py)** (supports streaming `thinking_delta`, parallel `tool_use`, `[Tool Error]` + interleaved thinking preservation, `256K` `max_tokens` lifting, Vision images, `cache_read_input_tokens`, and automatic dual-model routing between `DeepSeek-V4.1-Flash-1214` and `a4.0`):
+
+```bash
+pip install fastapi uvicorn httpx
+UPSTREAM_URL=http://127.0.0.1:8888/v1/chat/completions UPSTREAM_KEY="$(cat ~/api-key)"   python3 tools/anthropic_bridge.py
+
+# Launch Claude Code pointed at the bridge:
+ANTHROPIC_BASE_URL=http://127.0.0.1:18899 ANTHROPIC_AUTH_TOKEN=local ANTHROPIC_API_KEY="" ANTHROPIC_MODEL=DeepSeek-V4.1-Flash-1214 CLAUDE_CODE_MAX_OUTPUT_TOKENS=262144 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude --effort high
+```
 
 ## Acknowledgments & Upstream Sources
 
