@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Pico v2 Nighttime Dreaming every night at 02:30
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=600
+Persistent=true
+
+[Install]
+WantedBy=timers.target

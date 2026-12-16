@@ -1,0 +1,68 @@
+# Pico v2 Nighttime Dreaming Configuration (`pico-dream`)
+#
+# Tiers:
+#   Tier 1: Sleep-time memory & context consolidation + KV prefix pre-warming
+#           (ZERO downtime, 0% model weight risk)
+#   Tier 2: [DEFAULT] Includes Tier 1 + lossless nightly drafter / CF-MLP specialization
+#           (ZERO downtime, 0% model weight risk, 100% output-lossless)
+#   Tier 3: [OPT-IN ONLY] Includes Tier 1 + Tier 2 + gated nightly weight-space LoRA
+#           WARNING: Tier 3 PAUSES live LLM serving on spark1..4 during the nightly
+#           maintenance window for training, then gates promotion on API + KL + IQ Canary
+#           with automatic rollback on any regression.
+
+[general]
+# Default is Tier 2 (Memory Consolidation + Lossless Drafter Specialization).
+# To opt into Tier 3, set tier = 3 AND tier3_opt_in = true below (or pass
+# --tier 3 --accept-downtime-window on the CLI).
+tier = 2
+tier3_opt_in = false
+schedule_time = "02:30"
+idle_min_seconds = 300
+
+[paths]
+state_dir = "~/dsgb10/dreaming"
+traces_dir = "~/dsgb10/dreaming/traces"
+memory_dir = "~/dsgb10/dreaming/memory"
+reports_dir = "~/dsgb10/dreaming/reports"
+adapters_dir = "~/dsgb10/dreaming/adapters"
+cfmlp_active = "~/cfmlp_wave12.bin"
+service_script = "~/pico-v2/ds41f-4xgx10-switchless/engine/server/service.sh"
+start_script = "~/dsgb10/start-v2.sh"
+api_key_file = "~/api-key"
+
+[endpoint]
+url = "http://127.0.0.1:8888"
+model = "DeepSeek-V4.1-Flash-1017"
+workers = ["spark2", "spark3", "spark4"]
+
+[tier1_memory]
+enabled = true
+max_daily_traces = 500
+max_consolidated_facts = 200
+prewarm_top_prefixes = 8
+
+[tier2_drafter]
+enabled = true
+min_traces = 10
+min_val_bce_improvement = 0.002
+step_log_path = "~/dspark-train/step_log_w12.jsonl"
+train_epochs = 40
+with_dspark_distill = false
+
+[tier3_lora]
+# OPT-IN ONLY: pauses LLM serving during maintenance window!
+maintenance_window_minutes = 45
+min_verified_traces = 25
+replay_anchor_ratio = 0.50
+lora_rank = 16
+lora_alpha = 32.0
+lora_layers = "24..39"
+docker_image = "dsgx10-vision:v2"
+
+[tier3_canary_gate]
+# Hard zero-regression promotion gates (automatic rollback if ANY check fails)
+require_api_conformance_pass = 20
+max_cjk_leaks = 0
+max_kl_nats = 0.030
+max_ppl_delta = 0.03
+min_canary_pass_pct = 95.0

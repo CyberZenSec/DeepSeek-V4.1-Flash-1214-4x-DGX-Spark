@@ -1,0 +1,8 @@
+[Unit]
+Description=Pico v2 Nighttime Dreaming (Default: Tier 2 Zero-Downtime Memory + Lossless Drafter)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/pico-v2/ds41f-4xgx10-switchless/dreaming/pico_dream.py run
+Nice=15

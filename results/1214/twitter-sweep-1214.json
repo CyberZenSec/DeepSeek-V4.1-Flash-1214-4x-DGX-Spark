@@ -1,0 +1,103 @@
+{
+  "timestamp": "2026-12-14T19:29:38",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "decode_c1_32": [
+    {
+      "c": 1,
+      "tot_comp_tok": 256,
+      "wall_s": 2.117,
+      "med_ttft_s": 0.171,
+      "agg_decode_tps": 131.6,
+      "agg_wall_tps": 120.9,
+      "per_user_tps": 131.6
+    },
+    {
+      "c": 2,
+      "tot_comp_tok": 512,
+      "wall_s": 3.592,
+      "med_ttft_s": 0.344,
+      "agg_decode_tps": 149.7,
+      "agg_wall_tps": 142.5,
+      "per_user_tps": 82.6
+    },
+    {
+      "c": 4,
+      "tot_comp_tok": 1024,
+      "wall_s": 5.978,
+      "med_ttft_s": 0.554,
+      "agg_decode_tps": 188.8,
+      "agg_wall_tps": 171.3,
+      "per_user_tps": 50.1
+    },
+    {
+      "c": 8,
+      "tot_comp_tok": 2048,
+      "wall_s": 6.46,
+      "med_ttft_s": 0.3,
+      "agg_decode_tps": 332.4,
+      "agg_wall_tps": 317.0,
+      "per_user_tps": 45.8
+    },
+    {
+      "c": 16,
+      "tot_comp_tok": 4096,
+      "wall_s": 8.51,
+      "med_ttft_s": 0.433,
+      "agg_decode_tps": 507.0,
+      "agg_wall_tps": 481.3,
+      "per_user_tps": 36.1
+    },
+    {
+      "c": 32,
+      "tot_comp_tok": 8192,
+      "wall_s": 11.941,
+      "med_ttft_s": 0.723,
+      "agg_decode_tps": 730.0,
+      "agg_wall_tps": 686.1,
+      "per_user_tps": 26.8
+    }
+  ],
+  "prefill_8k_256k": [
+    {
+      "target_k": 8,
+      "prompt_tokens": 7896,
+      "cached_tokens": 0,
+      "ttft_s": 0.747,
+      "prefill_tps": 10567.9
+    },
+    {
+      "target_k": 32,
+      "prompt_tokens": 31542,
+      "cached_tokens": 0,
+      "ttft_s": 2.226,
+      "prefill_tps": 14170.6
+    },
+    {
+      "target_k": 64,
+      "prompt_tokens": 62960,
+      "cached_tokens": 0,
+      "ttft_s": 4.116,
+      "prefill_tps": 15298.0
+    },
+    {
+      "target_k": 128,
+      "prompt_tokens": 126138,
+      "cached_tokens": 0,
+      "ttft_s": 8.222,
+      "prefill_tps": 15341.6
+    },
+    {
+      "target_k": 256,
+      "prompt_tokens": 252168,
+      "cached_tokens": 0,
+      "ttft_s": 16.277,
+      "prefill_tps": 15492.6
+    }
+  ],
+  "warm_256k_cache": {
+    "prompt_tokens": 252170,
+    "cached_tokens": 252042,
+    "cache_hit_pct": 99.95,
+    "warm_ttft_s": 0.168
+  }
+}

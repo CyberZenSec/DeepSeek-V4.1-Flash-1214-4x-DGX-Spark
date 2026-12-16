@@ -1,0 +1,242 @@
+{
+  "label": "baseline-1214-fast-quality",
+  "timestamp": "2026-12-14T23:18:23Z",
+  "url": "http://<spark-rank0>:8888/v1",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "temp": 0.6,
+  "effort": "low",
+  "coding": {
+    "passed": 8,
+    "total": 10,
+    "pass_rate": 0.8,
+    "med_decode_tps": 117.0,
+    "med_tpot_ms": 8.55,
+    "med_ttft_s": 0.212,
+    "mean_comp_tok": 2524.3,
+    "mean_wall_s": 21.38,
+    "total_han": 0,
+    "tasks": [
+      {
+        "id": "interval_merge_subtract",
+        "passed": false,
+        "err": "a/antigravity-tmp/ac0a3dfd6ddd/run-PDW17J/tmpmt5doo34.py\", line 47, in <module>\n    assert apply_ops([('add', 0, 10), ('remove', 2, 4), ('remove', 6, 8), ('add', 3, 7)]) == [(0, 10)]\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError",
+        "ttft_s": 0.21,
+        "total_s": 10.781,
+        "comp_tok": 1208,
+        "reas_tok": 952,
+        "decode_tps": 114.2,
+        "tpot_ms": 8.76,
+        "finish": "stop",
+        "han": 0
+      },
+      {
+        "id": "lru_ttl_cache",
+        "passed": true,
+        "err": "",
+        "ttft_s": 0.205,
+        "total_s": 6.88,
+        "comp_tok": 1052,
+        "reas_tok": 717,
+        "decode_tps": 157.4,
+        "tpot_ms": 6.35,
+        "finish": "stop",
+        "han": 0
+      },
+      {
+        "id": "cron_next_match",
+        "passed": false,
+        "err": " == (2027, 1, 1, 0, 0)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/bench/tmp4cknslux.py\", line 49, in parse_and_next\n    if len(fields != 5):\n       ^^^^^^^^^^^^^^^^\nTypeError: object of type 'bool' has no len()",
+        "ttft_s": 0.22,
+        "total_s": 37.842,
+        "comp_tok": 4021,
+        "reas_tok": 3022,
+        "decode_tps": 106.9,
+        "tpot_ms": 9.36,
+        "finish": "stop",
+        "han": 0
+      },
+      {
+        "id": "topo_cycle_lex",
+        "passed": true,
+        "err": "",
+        "ttft_s": 0.201,
+        "total_s": 19.968,
+        "comp_tok": 1887,
+        "reas_tok": 1647,
+        "decode_tps": 95.4,
+        "tpot_ms": 10.48,
+        "finish": "stop",
+        "han": 0
+      },
+      {
+        "id": "expr_eval_precedence",
+        "passed": true,
+        "err": "",
+        "ttft_s": 0.329,
+        "total_s": 26.061,
+        "comp_tok": 3085,
+        "reas_tok": 2503,
+        "decode_tps": 119.8,
+        "tpot_ms": 8.34,
+        "finish": "stop",
+        "han": 0
+      },
+      {
+        "id": "unified_diff_apply",
+        "passed": true,
+        "err": "",
+        "ttft_s": 0.207,
+        "total_s": 31.284,
+        "comp_tok": 4105,
+        "reas_tok": 3022,
+        "decode_tps": 132.1,
+        "tpot_ms": 7.57,
+        "finish": "stop",
+        "han": 0
+      },
+      {
+        "id": "rate_limiter_token_bucket",
+        "passed": true,
+        "err": "",
+        "ttft_s": 0.214,
+        "total_s": 18.181,
+        "comp_tok": 1778,
+        "reas_tok": 1503,
+        "decode_tps": 98.9,
+        "tpot_ms": 10.11,
+        "finish": "stop",
+        "han": 0
+      },
+      {
+        "id": "json_path_patch",
+        "passed": true,
+        "err": "",
+        "ttft_s": 0.199,
+        "total_s": 32.775,
+        "comp_tok": 4676,
+        "reas_tok": 3022,
+        "decode_tps": 143.5,
+        "tpot_ms": 6.97,
+        "finish": "stop",
+        "han": 0
+      },
+      {
+        "id": "lock_free_ring_bugfix",
+        "passed": true,
+        "err": "",
+        "ttft_s": 0.224,
+        "total_s": 8.228,
+        "comp_tok": 1009,
+        "reas_tok": 803,
+        "decode_tps": 125.9,
+        "tpot_ms": 7.94,
+        "finish": "stop",
+        "han": 0
+      },
+      {
+        "id": "dag_scheduler_budget",
+        "passed": true,
+        "err": "",
+        "ttft_s": 0.216,
+        "total_s": 21.792,
+        "comp_tok": 2422,
+        "reas_tok": 1918,
+        "decode_tps": 112.2,
+        "tpot_ms": 8.91,
+        "finish": "stop",
+        "han": 0
+      }
+    ]
+  },
+  "agentic": {
+    "passed": 2,
+    "total": 4,
+    "checks": [
+      {
+        "id": "parallel_tools",
+        "passed": true,
+        "n_calls": 2,
+        "names": [
+          "read_file",
+          "grep_search"
+        ],
+        "total_s": 1.96,
+        "han": 0
+      },
+      {
+        "id": "multi_turn_3step",
+        "passed": false,
+        "steps": [
+          true,
+          false,
+          false
+        ],
+        "total_s": 2.0
+      },
+      {
+        "id": "literal_control_tokens",
+        "passed": false,
+        "err": "Traceback (most recent call last):\n  File \"/tmp/bench/tmpymu92t8u.py\", line 5, in <module>\n    assert strip_tags(\"a<think>b</think>c<\uff5cDSML\uff5cinvoke>d\") == \"abcd\"\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError",
+        "total_s": 1.81
+      },
+      {
+        "id": "strict_json_object",
+        "passed": true,
+        "total_s": 1.36
+      }
+    ]
+  },
+  "latency": {
+    "copy_edit_T0": {
+      "comp_tok": 1200,
+      "ttft_s": 0.286,
+      "total_s": 2.92,
+      "decode_tps": 455.4,
+      "tpot_ms": 2.2
+    },
+    "think_low_T0.0": {
+      "comp_tok": 600,
+      "ttft_s": 0.163,
+      "total_s": 6.62,
+      "decode_tps": 92.8,
+      "tpot_ms": 10.77
+    },
+    "think_low_T0.6": {
+      "comp_tok": 600,
+      "ttft_s": 0.155,
+      "total_s": 5.84,
+      "decode_tps": 105.5,
+      "tpot_ms": 9.48
+    },
+    "think_low_T1.0": {
+      "comp_tok": 600,
+      "ttft_s": 0.156,
+      "total_s": 6.87,
+      "decode_tps": 89.2,
+      "tpot_ms": 11.21
+    },
+    "prefix_cache_24k": {
+      "cold_prompt_tok": 33831,
+      "cold_ttft_s": 7.763,
+      "warm_prompt_tok": 33863,
+      "warm_cached_tok": 33840,
+      "warm_ttft_s": 0.155,
+      "ttft_speedup": 50.2
+    }
+  },
+  "concurrent_load": {
+    "n_workers": 8,
+    "avg_ctx_tok": 18482,
+    "cold_interrupter_tok": 22041,
+    "cold_interrupter_ttft_s": 4.974,
+    "wall_s": 11.7,
+    "tot_comp_tok": 2080,
+    "agg_tps": 177.8,
+    "per_user_tps": 22.2,
+    "warm_ttft_p50_s": 0.612,
+    "warm_ttft_p95_s": 0.964,
+    "turn_p95_s": 11.7,
+    "cache_hit_pct": 99.8
+  },
+  "total_bench_s": 274.2
+}

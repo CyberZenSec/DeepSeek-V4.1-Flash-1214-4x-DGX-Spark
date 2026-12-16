@@ -1,0 +1,22 @@
+# Build artifacts
+ds41f-4xgx10-switchless/engine/build/
+ds41f-4xgx10-switchless/frontend/target/
+altar1-4xgx10-switchless/engine/build/
+altar1-4xgx10-switchless/frontend/target/
+networking/cx7_tx_tag
+
+# Local cluster configs & secrets (never commit)
+.env
+fleet.conf
+networking/hairpin.conf
+api-key
+*.env
+!.env.example
+
+# Python / OS / Editor
+__pycache__/
+*.pyc
+.DS_Store
+*.log
+
+.env.bak*

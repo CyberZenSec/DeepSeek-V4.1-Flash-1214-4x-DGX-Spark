@@ -1,0 +1,83 @@
+# Credits & Lineage
+
+This repository combines and builds directly on several open-source projects and community breakthroughs for **DeepSeek-V4.1-Flash** on **NVIDIA DGX Spark (GB10)**. Please credit the upstream authors when reusing this fork, scripts, patches, or benchmark numbers.
+
+## Core Inference Engine Lineage
+
+### Andy Shu (`blaesus`) — `dsgx10` (Original Engine)
+- Repository: https://github.com/blaesus/dsgx10 (MIT)
+- Built the from-scratch C++/CUDA/Rust inference engine (`dsgb10_rank` + `dsfront`), switchless 4× ConnectX-7 RoCEv2 ring runtime, GB10 `sm_121a` MXFP4/FP8 kernels, Engram NVMe tables, and DSpark speculative decoding engine.
+
+### Patrick Moorhead (`@Picom-code`) — `pico-dgx-ds4` (Pico v2)
+- Repository: https://github.com/Picom-code/pico-dgx-ds4 (MIT)
+- Forked `blaesus/dsgx10` and engineered Pico v2: 1M context window, 16-user multi-stream batching, copy drafts, `DSGB10_OEA`, `DSGB10_CF_MLP`, `DSGB10_CERT`, `DSGB10_END_EARLY`, Gumbel-coupled drafts, L2 prefetch planning, and multimodal image/video encoder integration.
+- This repository is forked directly from `Picom-code/pico-dgx-ds4` at commit `922dddb1` with full upstream git history preserved.
+
+## Model & Checkpoint Authors
+
+### DeepSeek AI — `DeepSeek-V4.1-Flash-1017`
+- Model: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017 (MIT)
+- Model weights, architecture, top-512 sparse attention, Engram tables, 3-block DSpark MTP speculative drafter, and reference encoding (`encoding-1017`).
+
+### drowzeys ("Keys") — Abliterated `wo_b` L10–35 Overlay
+- Model overlay: https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated
+- GitHub: https://github.com/drowzeys/
+- Created the `wo_b_l10_35_1017.safetensors` overlay supported by `./prepare-weights.sh --abliterated` and pioneered DSpark concurrency/abliteration tooling across the DGX Spark community.
+
+## DGX Spark Recipe & Community Inspiration
+
+### MiaAI-Lab
+- Repository: https://github.com/MiaAI-Lab/DeepSeek-v4-Flash-DSpark-2x-DGX-Spark (MIT)
+- Inspired this repository's clean operator recipe layout, reproducible scripts, and transparent benchmark reporting, plus `sparkDash` tooling for DGX Spark.
+- Thanks also to the broader DGX Spark DeepSeek-V4 community contributors credited in MiaAI-Lab's lineage: **Tony D (`tonyd2wild`)**, **Rafael Caricio**, **Fraser Price**, **@u1tra_instinct**, and **Anemll**.
+
+## Hardware & Systems Tooling
+
+### NVIDIA
+- NVIDIA DGX Spark (GB10 `sm_121a` Blackwell unified-memory workstation), CUDA 13 native NVFP4/FP8 MMA instructions, ConnectX-7 `mlx5dv` RDMA-TX flow steering & `tc flower skip_sw` hardware ASIC hairpin offloads, and `nvcr.io/nvidia/pytorch:26.07-py3`.
+
+## `spark-max` Contributions (This Repository)
+
+### Michael De Blok (`@michaeldeblok`) / Bonelli Systems (`bonellisystems`)
+- **11 `spark-max` engine commits (`7734aab`..`2d77627`):**
+  - Rank-0 page-cache eviction restoring the full `12.00 GiB`/rank RAM session store (`262fccd`)
+  - DP=4 row-sharded prefill attention, L2 GEMM swizzle, and prefill profiler (`dcf7804`)
+  - Overlapped DP shared expert, L2-resident BF16/FP32 atomic MoE strip combine, BF16 reduce-scatter (`904ba7b`)
+  - Zero-spill 32-head fused DP sparse attention (`8a290d5`)
+  - `CERT` + `RELAX_P` coexistence and low-temp `RELAX_MAXT` (`968bfc2`)
+  - `DSGB10_RING_DIRECT=3` direct opposite-rank RDMA for hardware-hairpinned rings (`5791985`)
+  - `RELAX_TGAP`, 1-part mHC boundary, and dynamic decode MoE tail pruning (`309c79f`)
+  - Blackwell 488-TFLOPS NVFP4 sparse prefill QK (`ATTN32=3`) & wide core-only MoE pruning (`5e69b38`)
+  - Fused MXFP8 attention output + 244-TFLOPS FP8 `wo_a` (`WOA_FP8=1`), singleton-aware solo MoE pruning, and `kMaxP=24` OEA (`ebbf1bc`)
+  - Device-side 2,048-token trigram + 32-token bigram anti-repetition guard (`DSGB10_RELAX_NOREP=2048`) in `k_sample` (`2d77627`)
+- **ConnectX-7 Hardware ASIC Hairpin Kit (`networking/`):** `cx7_tx_tag.c` RDMA-TX `0x88b5` tagger, auto-discovering `generate-hairpin-conf.sh`, `setup-nic-hairpin.sh`, and `cx7-hairpin.service`.
+- **4-Spark DSpark Self-Distillation & Gate Recalibration (`training/`, `cfmlp_wave3.bin`):** Parallel FP8-STE input-bridge drafter distillation pipeline and Wave-3 confidence MLP (`Val BCE 0.592 → 0.371`).
+- **5-Section 0K–1M Benchmark Suite (`bench/`, `results/`):** End-to-end speed/goodput, 0K–1M prefill/decode, Thinking ON/OFF, RULER 16K–256K, exact GPU LM-head KL/perplexity, JSON/tool adherence, and 8K+ degeneration verification.
+
+## DeepSeek-V4.1-Flash-1214 & `PROFILE=balanced` Credits
+
+### DeepSeek AI — `DeepSeek-V4.1-Flash-1214`
+- Model: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214 (MIT)
+- Updated `1214` checkpoint weights, DSpark MTP drafter, and `1214` `_Prompt` control-token & grounding encoding.
+
+### Mia's AI Lab (`MiaAI-Lab`) — `DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks` (`v1.3`)
+- Repository: https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (MIT)
+- Validated gentle `OEA=4,12,9` (zero measured accuracy drop across 298 paired `c=16` tasks), surfaced & integrated upstream **PR #37** (`IORING_REGISTER_IOWQ_AFF` Engram `io-wq` affinity — cutting concurrent `c=8..32` TTFT by `3.6–4.4×` here), `serve.cpp` `rot_` spin-wait fix (`537b29f`), nested `function.namespace` fix, and the `tools/validate/` conformance suite (`validate.py`, `toolcheck.py`, `prompt_reuse.py`, `end_of_turn.py`, `anthropiccheck.py`).
+
+### Blackfrost AI — `Ablagent` (`deepseek-v4.1-flash-1214-a4.0`)
+- Repository: https://github.com/Blackfrost-AI/Ablagent
+- Recipe: https://github.com/Blackfrost-AI/Ablagent/tree/main/recipes/deepseek-v4.1-flash-1214-a4.0
+- Native FP8 DWM (`α = 4.0`, zero SFT) `layers.14..39.attn.wo_b` sparse overlay & `hard32` direction bank used by `./prepare-weights.sh --abliterated` and simultaneous dual-model serving (`DeepSeek-V4.1-Flash-1214` + `DeepSeek-V4.1-Flash-1214-a4.0`).
+
+### Upstream Community PR Contributors (`Picom-code/pico-dgx-ds4` & `MiaAI-Lab`)
+- Thank you to **`@cawilliamson`** (PR #37 Engram `io-wq` affinity), **`@njs-io`** (`serve.cpp` spin-wait fix `537b29f`), **`@habituallyidle`**, **`@imadcat`**, **`@thkempka`**, **`@grisetio`**, **`@ajclark`**, **`@meanaverage`**, **`@piresbruno`**, **`@nickharris808`** (`certhead`), and all `pico-dgx-ds4` PR authors (`#2`, `#9`, `#11`, `#13`, `#14`, `#15`, `#16`, `#17`, `#18`, `#19`, `#21`, `#25`, `#26`, `#32`, `#34`).
+
+### CyberZenSec (`@CyberZenSec`) — Standalone `1214` `PROFILE=balanced` Recipe
+- Repository: https://github.com/CyberZenSec/DeepSeek-V4.1-Flash-1214-4x-DGX-Spark (MIT)
+- **`PROFILE=balanced` default** (exact FP8 decode `DEC_FP4=0` + exact FP8 wide `WIDE_FP4=0` + `OEA=4,12,9` / `FQ_RENORM=0` + Wave 12 `15.6–15.9K` prefill + 100%-lossless ratio draft gate + PR #37), simultaneous dual-model `1214` + `a4.0` engine serving (`0` extra VRAM, isolated KV), 16 KB CUDA CJK logit mask (`0` Chinese leaks), `1214` `_Prompt` special-span protection, monotonic `EFFORT_LEVELS`, `200`-image Vision scaling, and 73-trial Terminal-Bench 4.1 (`5/10` / `83.2%` macro / `95.7%` micro) + HumanEval-164 (`c=16`) validation.
+
+## Licenses
+
+- All upstream `dsgx10` / `pico-dgx-ds4` code and all `spark-max` engine additions, recipe scripts, networking tools, training scripts, and docs in this repository are **MIT licensed** ([LICENSE](LICENSE)).
+- Third-party material inherited from `dsgx10` is detailed in [NOTICE](NOTICE).
+- Model weights, Docker base images, and CUDA toolkits remain governed by their respective upstream licenses.
