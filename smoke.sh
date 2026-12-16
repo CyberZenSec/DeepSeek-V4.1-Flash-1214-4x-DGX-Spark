@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 [ -f "$ROOT/.env" ] && source "$ROOT/.env"
 
 URL="${DSGB10_URL:-http://127.0.0.1:${LISTEN_PORT:-8888}/v1/chat/completions}"
-MODEL="${MODEL_NAME:-DeepSeek-V4.1-Flash-1017}"
+MODEL="${MODEL_NAME:-DeepSeek-V4.1-Flash-1214}"
 KEY="$(cat "${API_KEY_FILE:-$HOME/api-key}")"
 
 python3 - "$URL" "$MODEL" "$KEY" <<'PY'
