@@ -197,6 +197,10 @@ fn serve(args: &[String]) {
             let shutdown = async move {
                 let _ = stop.wait_for(|s| *s).await;
             };
+            use axum::serve::ListenerExt;
+            let l = l.tap_io(|socket| {
+                let _ = socket.set_nodelay(true);
+            });
             servers.spawn(std::future::IntoFuture::into_future(axum::serve(l, routes.clone()).with_graceful_shutdown(shutdown)));
         }
         while let Some(r) = servers.join_next().await {

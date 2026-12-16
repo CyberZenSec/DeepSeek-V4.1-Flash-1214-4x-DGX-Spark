@@ -40,6 +40,13 @@ KV_UNITS="${KV_UNITS:-0}"
 WIDE_ROWS="${WIDE_ROWS:-640}"
 ENABLE_VISION="${ENABLE_VISION:-0}"
 VISION_PORT="${VISION_PORT:-18950}"
+SESSION_MARGIN_GIB="${SESSION_MARGIN_GIB:-}"
+if [ -z "$SESSION_MARGIN_GIB" ]; then
+  if [ "$ENABLE_VISION" = "1" ]; then SESSION_MARGIN_GIB=6; else SESSION_MARGIN_GIB=4; fi
+fi
+ATTIC="${ATTIC:-auto}"
+SPARK_ATTIC_SOCK="${SPARK_ATTIC_SOCK:-/run/spark-attic/attic.sock}"
+SPARK_ATTIC_KEY_FILE="${SPARK_ATTIC_KEY_FILE:-/etc/spark-attic/key}"
 # Local additions (.env): the chat encoding (1017, or v41 for the first DeepSeek-V4.1-Flash release),
 # another tokenizer file, and more dsfront arguments (e.g. --thinking --effort 25).
 ENCODING="${ENCODING:-1017}"
@@ -65,7 +72,7 @@ if [ "${KV_UNITS:-0}" -gt 0 ]; then
   SLOT_ARGS=("--kv-units" "$KV_UNITS")
 fi
 ARGS=(
-  "--max-ctx" "$MAX_CTX" "--slots" "$SLOTS" "${SLOT_ARGS[@]}"
+  "--max-ctx" "$MAX_CTX" "--slots" "$SLOTS" "${SLOT_ARGS[@]}" "--session-margin-gib" "$SESSION_MARGIN_GIB"
   "--setenv" "DSGB10_BUDGET=1" "--setenv" "DSGB10_DRAFT1=6" "--setenv" "DSGB10_WIDE=$WIDE_ROWS"
   "--setenv" "DSGB10_BATCH_PREFILL=1024,4" "--setenv" "DSGB10_BATCH_PREFILL_WAIT_MS=6,5,35"
   "--draft-head4" "--draft-markov8" "--setenv" "DSGB10_HEAD4_C1=1"
@@ -229,6 +236,8 @@ case "$PROFILE" in
       "--setenv" "DSGB10_THINK_EXACT_WIDE_MAXR=0"
       "--setenv" "DSGB10_OEA=4,12,9"
       "--setenv" "DSGB10_FQ_RENORM=0"
+      "--setenv" "DSGB10_PREFILL_INTERLEAVE=2"
+      "--setenv" "DSGB10_PREFILL_INTERLEAVE_ROWS=1088"
     )
     ;;
   lossless)
@@ -248,6 +257,12 @@ case "$PROFILE" in
     exit 2
     ;;
 esac
+
+if [ "$ATTIC" = "0" ] || [ "$ATTIC" = "off" ] || [ "$ATTIC" = "false" ]; then
+  ARGS+=("--setenv" "SPARK_ATTIC=0")
+else
+  ARGS+=("--setenv" "SPARK_ATTIC=1" "--setenv" "SPARK_ATTIC_SOCK=$SPARK_ATTIC_SOCK" "--setenv" "SPARK_ATTIC_KEY_FILE=$SPARK_ATTIC_KEY_FILE")
+fi
 
 # Local addition: MS_SET="NAME=VALUE ..." (from .env or the environment) sets more engine variables after the
 # profile's own; the engine takes the last value of a variable. Example: MS_SET="THINK_EXACT=7".

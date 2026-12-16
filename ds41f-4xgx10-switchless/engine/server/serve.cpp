@@ -1910,7 +1910,8 @@ class Server {
       return r > 0 && r <= o_.small_rows ? r : 0;
     }();
     // the rows of the chunk at `at`: prefill_rows, or il.rows while a paused request could decode in the gaps
-    const bool adapt = gaps_on && il.rows > 0 && il.rows < o_.prefill_rows && f.rq.spans.empty();
+    // PR #21: allow adaptive chunking when all image spans are already covered by the restored KV prefix (!clear_imgs).
+    const bool adapt = gaps_on && il.rows > 0 && il.rows < o_.prefill_rows && !clear_imgs;
     auto chunk_rows = [&](int at) {
       const int rem = n - tail - at;
       if (rem <= 0) return n - at;

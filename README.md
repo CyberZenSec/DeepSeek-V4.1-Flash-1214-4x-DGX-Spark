@@ -14,7 +14,7 @@ Production recipe for running **[`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https:/
 
 Built first and foremost on **Patrick Moorhead's [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) (Pico v2)** (forked from Andy Shu's [`blaesus/dsgx10`](https://github.com/blaesus/dsgx10)), integrating exact-FP8 decode, Wave 12 prefill/LM-head kernels, `MiaAI-Lab` concurrency & reliability upgrades (`OEA=4,12,9`, PR #37 Engram `iowq_affinity`, PR #18 vision warm-up, PR #19 `PlanGuard` disconnect cleanup), simultaneous dual-model serving (`1214` + Blackfrost `a4.0`), `200`-image Vision support, and a standalone Anthropic `/v1/messages` bridge for Claude Code.
 
-> **Deep dive:** [`docs/RECIPE-1214.md`](docs/RECIPE-1214.md) · **Live verification report:** [`results/1214/acceptance-and-perf-post-pr18-pr19.md`](results/1214/acceptance-and-perf-post-pr18-pr19.md) · **Raw artifacts:** [`results/1214/`](results/1214/)
+> **Deep dive:** [`docs/RECIPE-1214.md`](docs/RECIPE-1214.md) · **Latest live verification:** [`results/1214/acceptance-and-perf-v14-pr24.md`](results/1214/acceptance-and-perf-v14-pr24.md) · **Raw artifacts:** [`results/1214/`](results/1214/)
 
 ![DeepSeek-V4.1-Flash-1214 Architecture & Specs](docs/assets/01-overview-specs.png)
 
@@ -51,7 +51,7 @@ Measured across 64 dynamic buddy slots (`SLOTS=64`, `KV_UNITS=112`, coding promp
 | **`c=64` (Think ON, `T=0.6`)** | **`840.9 tok/s`** | `15.4 /u` (`13.2` min) | `1.94 s` (`2.18 s` max) | `64/64` succeeded (`16,384` tok in `21.4s`) |
 | **`c=64` (Think OFF, `T=0.0`)** | **`882.1 tok/s`** | `15.5 /u` (`13.8` min) | **`0.62 s`** (`0.63 s` max) | `64/64` succeeded (`16,384` tok in `19.2s`) |
 
-- **`tools/bench/bench.py`** (`T=0.0`, thinking OFF, 512 output tokens): **`141.0 tok/s`** `c=1` code median, **`79.2 tok/s`** `c=1` chat median, **`456.1 tok/s`** `distinct 16`.
+- **`tools/bench/bench.py`** (`T=0.0`, thinking OFF, 512 output tokens): **`146.8 tok/s`** `c=1` code median, **`77.6–79.2 tok/s`** `c=1` chat median, **`477.3 tok/s`** `distinct 16`.
 
 ### 3. Long-Context Prefill & Dynamic Buddy KV Pool (`9.6K` → `308K`)
 
@@ -71,12 +71,14 @@ Measured across 64 dynamic buddy slots (`SLOTS=64`, `KV_UNITS=112`, coding promp
 
 ### 4. Live Acceptance Verification
 
-Full log in [`results/1214/acceptance-and-perf-post-pr18-pr19.md`](results/1214/acceptance-and-perf-post-pr18-pr19.md):
+Full log in [`results/1214/acceptance-and-perf-v14-pr24.md`](results/1214/acceptance-and-perf-v14-pr24.md):
 
-- **`smoke.sh`** (`DeepSeek-V4.1-Flash-1214` & dual `DeepSeek-V4.1-Flash-1214-a4.0`): **3/3 PASS** each (`131 eff tok/s` Thinking OFF, Thinking ON, tool calling).
+- **`smoke.sh`** (`DeepSeek-V4.1-Flash-1214` & dual `DeepSeek-V4.1-Flash-1214-a4.0`): **3/3 PASS** each (`132–134 eff tok/s` Thinking OFF, Thinking ON, tool calling).
 - **`wave12_gate.py`**: **6/6 PASS** (models endpoint, `0` CJK leaks across `3,674` chars at `T=1.0, p=1.0`, `CERT=2` bit-exact fixed-seed determinism, non-empty thinking reserve, parallel tool calling with `0` DSML leaks, strict JSON schema).
 - **Protocol & prefix reuse**: `validate.py` (text, thinking, tools, image, `21.9K` needle in `1.7s`), `toolcheck.py`, `end_of_turn.py` (`0/48` cut), `prompt_reuse.py` (`33K` prompt `2.8s` cold → `0.4s` at `99%` hit).
-- **Vision warm-up (PR #18)**: `dsgx10-vision` warms up at startup (`11.0s`); warm image request completes in **`0.343s`** end-to-end (`200` images / `80K` rows max).
+- **Concurrent streaming smoothness (`smoothness.py`)**: steady `C=4` **`24.4 ms` p50 / `41.7 ms` p95 / `55.2 ms` max** gap (`0` gaps `>100ms`); `C=4` during `20K` + `3×3.5K` cold prefills **`0` gaps `>500ms`** (`438.8 ms` max, `20K` TTFT `6.21s`); `257` incremental tool-call deltas (first tool delta in `335 ms`).
+- **GPU deadlock & stability fixes**: PR #24 (`indexer.cu` deferred `pdl_trigger()` past grid barrier), native `spark-attic` VMM (`ATTIC=auto`, fail-closed), and `SESSION_MARGIN_GIB=6` with Vision (`9.5–10.1 GiB` rank-0 `MemAvailable`).
+- **Vision warm-up (PR #18)**: `dsgx10-vision` warms up at startup (`11.0s`); warm image request completes in **`0.317s`** end-to-end (`200` images / `80K` rows max).
 - **Disconnect cleanup (PR #19)**: `67/67` Rust `cargo test --lib` passing + 4 abrupt mid-stream socket drops → `requests_running=0`, `requests_waiting=0`, `0` leaked sessions.
 - **Anthropic bridge**: `anthropiccheck.py` + chunked POST **7/7 PASS** (`message`, `count_tokens`, streaming `tool_use`, `tool_result`, `stop_sequences`, `400 invalid_request_error`, `Transfer-Encoding: chunked`) + live Claude Code CLI smoke.
 
@@ -199,6 +201,6 @@ First and foremost, huge thanks to **Patrick Moorhead (`@Picom-code`)** for **[`
 - **[Andy Shu (`@blaesus`) — `blaesus/dsgx10`](https://github.com/blaesus/dsgx10)** — original C++/CUDA/Rust GB10 inference engine, RoCE ring, Engram store, and `dsfront` that Pico builds on.
 - **[DeepSeek AI](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)** — `DeepSeek-V4.1-Flash-1214` weights, DSpark MTP drafter, and chat encoding.
 - **[Michael De Blok (`@michaeldeblok`) / Bonelli Systems — `bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark`](https://github.com/bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark)** — Wave 12 prefill/LM-head kernels, `CERT=2` Cauchy-Schwarz pruning, `FQ_RENORM=0` / `fast-quality`, and the ConnectX-7 hardware ASIC hairpin kit.
-- **[Mia's AI Lab — `MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks)** — `OEA=4,12,9` validation, PR #37 Engram `IORING_REGISTER_IOWQ_AFF` wiring (`3.6–4.4×` lower concurrent TTFT), `serve.cpp` spin-wait fix (`537b29f`), nested `function.namespace` fix, PR #18 vision warm-up, PR #19 `SessionTable::unplan()` / `PlanGuard`, and the `tools/validate/` suite.
+- **[Mia's AI Lab — `MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks)** — `OEA=4,12,9` validation, PR #37 Engram `IORING_REGISTER_IOWQ_AFF` wiring (`3.6–4.4×` lower concurrent TTFT), `serve.cpp` spin-wait fix (`537b29f`), nested `function.namespace` fix, `v1.4` streaming smoothness (`Frame::Submit` outside mutex, `TCP_NODELAY`, adaptive SSE jitter buffer, DSML truncation hardening, `SESSION_MARGIN_GIB=6`), native `spark-attic` integration, PR #18 vision warm-up, PR #19 `SessionTable::unplan()` / `PlanGuard`, and the `tools/validate/` suite.
 - **[Blackfrost AI — `Blackfrost-AI/Ablagent`](https://github.com/Blackfrost-AI/Ablagent/tree/main/recipes/deepseek-v4.1-flash-1214-a4.0)** — `deepseek-v4.1-flash-1214-a4.0` native FP8 `wo_b` L14–39 overlay.
-- **Community PR authors:** `@cawilliamson`, `@njs-io`, `@habituallyidle`, `@imadcat`, `@thkempka`, `@grisetio`, `@ajclark`, `@meanaverage`, `@piresbruno`, `@nickharris808`, and `drowzeys` ("Keys").
+- **Community PR & tooling authors:** `@reopenpilot` (PR #24 `index_dense_kernel` PDL deadlock fix), `@bertholomus` (`spark-attic` display-carveout lender), `@Muwahhidun` (PR #21 cached-image continuation interleaving), `@cawilliamson`, `@njs-io`, `@habituallyidle`, `@imadcat`, `@thkempka`, `@grisetio`, `@ajclark`, `@meanaverage`, `@piresbruno`, `@nickharris808`, and `drowzeys` ("Keys").

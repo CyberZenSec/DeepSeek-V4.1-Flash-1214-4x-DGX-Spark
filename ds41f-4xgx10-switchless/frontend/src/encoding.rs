@@ -1777,22 +1777,14 @@ impl StreamParser {
     pub fn finish(&mut self, out: &mut Vec<Delta>) {
         self.advance(out, true);
         if let Some(idx) = self.streaming_call.take() {
+            // Round 2 DSML hardening: truncated mid-invocation (e.g. max_tokens) — flush any
+            // un-emitted string tail without fabricating a closing `"` / `}` or incrementing
+            // `self.calls`, so `finish_reason` stays `"length"` instead of claiming a completed call.
             let rest = std::mem::take(&mut self.buf);
-            if self.phase == Phase::ParamStreamStr {
-                if !rest.is_empty() {
-                    out.push(Delta::ToolCallArgs(idx, escape_json_str_inner(&rest)));
-                }
-                out.push(Delta::ToolCallArgs(idx, "\"}".into()));
-            } else if self.phase == Phase::ParamBufRaw {
-                let val = sanitize_dsml_param_value(&rest, &self.cur_param_flag);
-                let comma = if self.streamed_params.is_empty() { "" } else { ", " };
-                let pname = std::mem::take(&mut self.cur_param_name);
-                out.push(Delta::ToolCallArgs(idx, format!("{comma}{}: {val}}}", to_json(&Value::String(pname)))));
-            } else {
-                out.push(Delta::ToolCallArgs(idx, "}".into()));
+            if self.phase == Phase::ParamStreamStr && !rest.is_empty() {
+                out.push(Delta::ToolCallArgs(idx, escape_json_str_inner(&rest)));
             }
             self.streamed_params.clear();
-            self.calls += 1;
             self.phase = Phase::Done;
             return;
         }

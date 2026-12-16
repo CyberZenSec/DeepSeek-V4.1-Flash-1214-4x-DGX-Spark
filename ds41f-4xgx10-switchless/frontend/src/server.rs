@@ -2197,21 +2197,58 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
         if send(chunk(json!({"role": "assistant", "content": ""}), Value::Null, None)).await.is_err() {
             return;
         }
+        let pace_cap_ms: f64 = std::env::var("DSGB10_SSE_PACE_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(24)
+            .min(40) as f64;
+        let max_hold = Duration::from_millis(35);
+        let mut pending: std::collections::VecDeque<(Event, tokio::time::Instant)> = std::collections::VecDeque::new();
+        let mut last_send: Option<tokio::time::Instant> = None;
+        let mut last_step_at: Option<tokio::time::Instant> = None;
+        let mut cur_burst: f64 = 0.0;
+        let mut step_ema_ms: f64 = 38.0;
+        let mut burst_ema: f64 = 2.0;
+        let mut next_send: tokio::time::Instant = tokio::time::Instant::now();
         let mut out = Vec::new();
         let mut out_lp = Vec::new();
         let mut jfilter = JsonFenceFilter::new(p.json_mode);
         let mut emitted_calls = 0usize;
-        loop {
-            let end = tokio::select! {
-                e = gen.next(&mut out, &mut out_lp) => e,
-                _ = tx.closed() => return,
+        let mut finished: Option<Result<(Finish, Usage), String>> = None;
+        let compute_deadline = |front_ts: tokio::time::Instant,
+                                queue_len: usize,
+                                prev_send: Option<tokio::time::Instant>,
+                                s_ema: f64,
+                                b_ema: f64| -> tokio::time::Instant {
+            let now = tokio::time::Instant::now();
+            let hard = front_ts + max_hold;
+            let Some(prev) = prev_send else {
+                return now;
             };
+            let target_ms = if queue_len > 8 {
+                2.0
+            } else {
+                (s_ema / b_ema.max(1.0)).clamp(6.0, pace_cap_ms)
+            };
+            let desired = if queue_len == 1 && s_ema > 28.0 {
+                prev + Duration::from_secs_f64((target_ms * 1.15).min(pace_cap_ms) / 1e3)
+            } else {
+                prev + Duration::from_secs_f64(target_ms / 1e3)
+            };
+            desired.min(hard)
+        };
+        let mut push_deltas = |out: &mut Vec<Delta>,
+                               out_lp: &mut Vec<Value>,
+                               now: tokio::time::Instant,
+                               pending: &mut std::collections::VecDeque<(Event, tokio::time::Instant)>| -> (usize, bool) {
             let mut step_lp = if p.logprobs && !out_lp.is_empty() {
-                Some(json!({"content": std::mem::take(&mut out_lp)}))
+                Some(json!({"content": std::mem::take(out_lp)}))
             } else {
                 out_lp.clear();
                 None
             };
+            let mut urgent = false;
+            let mut added = 0usize;
             for d in out.drain(..) {
                 let delta = match d {
                     Delta::Reasoning(s) => json!({"reasoning_content": s}),
@@ -2227,6 +2264,7 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                             continue;
                         }
                         emitted_calls += 1;
+                        urgent = true;
                         json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, args)]})
                     }
                     Delta::ToolCallStart(i, name) => {
@@ -2234,6 +2272,7 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                             continue;
                         }
                         emitted_calls += 1;
+                        urgent = true;
                         json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, "{".into())]})
                     }
                     Delta::ToolCallArgs(i, frag) => {
@@ -2247,35 +2286,121 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                     }
                 };
                 let lp = step_lp.take().unwrap_or(Value::Null);
-                if send(chunk(delta, lp, None)).await.is_err() {
-                    return; // client gone; dropping gen cancels the request
-                }
+                pending.push_back((Event::default().data(chunk(delta, lp, None).to_string()), now));
+                added += 1;
             }
             if let Some(lp) = step_lp.take() {
-                if send(chunk(json!({}), lp, None)).await.is_err() {
-                    return;
-                }
+                pending.push_back((Event::default().data(chunk(json!({}), lp, None).to_string()), now));
+                added += 1;
             }
-            match end {
-                None => continue,
-                Some(Ok((finish, usage))) => {
-                    let tail = jfilter.finish();
-                    if !tail.is_empty() {
-                        if send(chunk(json!({"content": tail}), Value::Null, None)).await.is_err() {
-                            return;
+            (added, urgent)
+        };
+        loop {
+            if let Some(end) = finished.take() {
+                while let Some((ev, _)) = pending.pop_front() {
+                    if tx.send(ev).await.is_err() {
+                        return;
+                    }
+                }
+                match end {
+                    Ok((finish, usage)) => {
+                        let tail = jfilter.finish();
+                        if !tail.is_empty() {
+                            if send(chunk(json!({"content": tail}), Value::Null, None)).await.is_err() {
+                                return;
+                            }
+                        }
+                        let _ = send(chunk(json!({}), Value::Null, Some(finish.as_str()))).await;
+                        if p.include_usage {
+                            let _ = send(json!({"id": id, "object": "chat.completion.chunk", "created": created,
+                                                "model": model, "choices": [], "usage": usage.json()}))
+                            .await;
                         }
                     }
-                    let _ = send(chunk(json!({}), Value::Null, Some(finish.as_str()))).await;
-                    if p.include_usage {
-                        let _ = send(json!({"id": id, "object": "chat.completion.chunk", "created": created,
-                                            "model": model, "choices": [], "usage": usage.json()}))
-                        .await;
+                    Err(e) => {
+                        let _ = send(json!({"error": {"message": e, "type": "server_error", "param": null, "code": 500}})).await;
                     }
-                    break;
                 }
-                Some(Err(e)) => {
-                    let _ = send(json!({"error": {"message": e, "type": "server_error", "param": null, "code": 500}})).await;
-                    break;
+                break;
+            }
+            if pace_cap_ms <= 0.0 {
+                let end = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    e = gen.next(&mut out, &mut out_lp) => e,
+                };
+                let now = tokio::time::Instant::now();
+                push_deltas(&mut out, &mut out_lp, now, &mut pending);
+                while let Some((ev, _)) = pending.pop_front() {
+                    if tx.send(ev).await.is_err() {
+                        return;
+                    }
+                }
+                if end.is_some() {
+                    finished = end;
+                }
+                continue;
+            }
+            if !pending.is_empty() && tokio::time::Instant::now() >= next_send {
+                if let Some((ev, _)) = pending.pop_front() {
+                    if tx.send(ev).await.is_err() {
+                        return;
+                    }
+                    last_send = Some(tokio::time::Instant::now());
+                    if let Some((_, front_ts)) = pending.front() {
+                        next_send = compute_deadline(*front_ts, pending.len(), last_send, step_ema_ms, burst_ema);
+                    }
+                    continue;
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep_until(next_send), if !pending.is_empty() => {
+                    if let Some((ev, _)) = pending.pop_front() {
+                        if tx.send(ev).await.is_err() {
+                            return;
+                        }
+                        last_send = Some(tokio::time::Instant::now());
+                        if let Some((_, front_ts)) = pending.front() {
+                            next_send = compute_deadline(*front_ts, pending.len(), last_send, step_ema_ms, burst_ema);
+                        }
+                    }
+                }
+                end = gen.next(&mut out, &mut out_lp) => {
+                    let now = tokio::time::Instant::now();
+                    let (added, urgent) = push_deltas(&mut out, &mut out_lp, now, &mut pending);
+                    if added > 0 {
+                        match last_step_at {
+                            Some(prev) => {
+                                let dt_ms = now.saturating_duration_since(prev).as_secs_f64() * 1e3;
+                                if dt_ms > 8.0 {
+                                    if dt_ms <= 120.0 {
+                                        step_ema_ms = 0.8 * step_ema_ms + 0.2 * dt_ms;
+                                        if cur_burst > 0.0 {
+                                            burst_ema = 0.8 * burst_ema + 0.2 * cur_burst;
+                                        }
+                                    }
+                                    cur_burst = added as f64;
+                                    last_step_at = Some(now);
+                                } else {
+                                    cur_burst += added as f64;
+                                }
+                            }
+                            None => {
+                                last_step_at = Some(now);
+                                cur_burst = added as f64;
+                            }
+                        }
+                        if last_send.is_none() || urgent {
+                            next_send = now;
+                        } else if let Some((_, front_ts)) = pending.front() {
+                            next_send = compute_deadline(*front_ts, pending.len(), last_send, step_ema_ms, burst_ema);
+                        }
+                    }
+                    if end.is_some() {
+                        finished = end;
+                    }
                 }
             }
         }

@@ -125,6 +125,7 @@
 #include "common/keepfile.h"
 #include "dspark/dspark.h"
 #include "engram/engram.h"
+#include "model/attic.h"
 #include "model/model.h"
 #include "server/cmd.h"
 #include "server/golden.h"
@@ -747,16 +748,29 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
     const size_t avail = mem_available(), margin = (size_t)(a.session_margin_gib * gib);
     const size_t cache = a.no_engram ? 0 : (size_t)a.engram_cache_mib << 20;
-    const uint64_t mine[3] = {dfree, avail,
-                              std::min(dfree > margin ? dfree - margin : 0, avail > margin + cache ? avail - margin - cache : 0)};
-    uint64_t all[4][3];
+    std::string attic_why;
+    const uint64_t attic_avail = model::attic::probe_largest(&attic_why);
+    const uint64_t mine[4] = {
+        dfree, avail,
+        std::min(dfree > margin ? dfree - margin : 0, avail > margin + cache ? avail - margin - cache : 0),
+        attic_avail};
+    uint64_t all[4][4];
     ring.allgather_host(mine, all, sizeof mine);
-    uint64_t pool = (uint64_t)(a.session_gib * gib);
-    for (const auto& r : all) pool = std::min(pool, r[2]);
-    m.state_reserve(pool);
+    uint64_t sys_min = UINT64_MAX, attic_min = UINT64_MAX;
+    for (const auto& r : all) {
+      sys_min = std::min(sys_min, r[2]);
+      attic_min = std::min(attic_min, r[3]);
+    }
+    attic_min = attic_min / model::attic::kSlice * model::attic::kSlice;
+    uint64_t pool = std::min((uint64_t)(a.session_gib * gib), sys_min + attic_min);
+    uint64_t attic_use = std::min(attic_min, pool) / model::attic::kSlice * model::attic::kSlice;
+    if (attic_use > 0) pool = pool / model::attic::kSlice * model::attic::kSlice;
+    m.state_reserve(pool, attic_use);
     if (a.rank == 0) {
-      std::printf("session store: %.2f GiB on every rank (at most %.1f; free device / available host memory before "
-                  "it, ranks 0-3:", m.state_capacity() / gib, a.session_gib);
+      std::printf("session store: %.2f GiB on every rank (at most %.1f", m.state_capacity() / gib, a.session_gib);
+      if (m.state_attic_capacity() > 0)
+        std::printf(", including %.2f GiB from spark-attic display carveout", m.state_attic_capacity() / gib);
+      std::printf("; free device / available host memory before it, ranks 0-3:");
       for (const auto& r : all) std::printf(" %.2f / %.2f", r[0] / gib, r[1] / gib);
       std::printf(" GiB, less a margin of %.1f and the Engram cache's %.1f)\n", margin / gib, cache / gib);
     }
