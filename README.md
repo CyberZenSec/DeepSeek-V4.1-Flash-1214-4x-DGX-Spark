@@ -68,7 +68,7 @@ Measured across 64 dynamic buddy slots (`SLOTS=64`, `KV_UNITS=112`, coding promp
 | **`256K`** | Warm (`99.95%` cached) | **`0.169 s`** | **`1.49M eff tok/s` (`93.7×` faster)** |
 | **`308K`** | Warm (`99.7%` cached) | **`0.252 s`** | **`1.22M eff tok/s` (`77×` faster)** |
 
-- **KV capacity:** `112` × `64K` dynamic buddy KV units = **`7.34M` active GPU KV tokens** shared across **`64` logical slots** (`1,048,576` max context per session) + **`32 GiB/rank` (`128 GiB` cluster) persistent NVMe spill**.
+- **KV capacity:** `112` × `64K` dynamic buddy KV units = **`7.34M` active GPU KV tokens** shared across **`64` logical slots** (`1,048,576` max context per session) + **`12.00 GiB/rank` (`48.0 GiB` cluster, `11.25 GiB/rank` kept between requests) warm GPU session store** (including **`+2.00 GiB/rank` / `+8.0 GiB` cluster** via `spark-attic v0.1.9` VMM) + **`32 GiB/rank` (`128 GiB` cluster) persistent NVMe spill**.
 
 ### 4. Live Acceptance Verification
 
@@ -78,7 +78,7 @@ Full log in [`results/1214/acceptance-and-perf-v14-pr24.md`](results/1214/accept
 - **`wave12_gate.py`**: **6/6 PASS** (models endpoint, `0` CJK leaks across `3,674` chars at `T=1.0, p=1.0`, `CERT=2` bit-exact fixed-seed determinism, non-empty thinking reserve, parallel tool calling with `0` DSML leaks, strict JSON schema).
 - **Protocol & prefix reuse**: `validate.py` (text, thinking, tools, image, `21.9K` needle in `1.7s`), `toolcheck.py`, `end_of_turn.py` (`0/48` cut), `prompt_reuse.py` (`33K` prompt `2.8s` cold → `0.4s` at `99%` hit).
 - **Concurrent streaming smoothness (`smoothness.py`)**: steady `C=4` **`24.4 ms` p50 / `41.7 ms` p95 / `55.2 ms` max** gap (`0` gaps `>100ms`); `C=4` during `20K` + `3×3.5K` cold prefills **`0` gaps `>500ms`** (`438.8 ms` max, `20K` TTFT `6.21s`); `257` incremental tool-call deltas (first tool delta in `335 ms`).
-- **GPU deadlock & stability fixes**: PR #24 (`indexer.cu` deferred `pdl_trigger()` past grid barrier), native `spark-attic` VMM (`ATTIC=auto`, fail-closed), and `SESSION_MARGIN_GIB=6` with Vision (`9.5–10.1 GiB` rank-0 `MemAvailable`).
+- **GPU deadlock & `spark-attic` VMM:** PR #24 (`indexer.cu` deferred `pdl_trigger()` past grid barrier), `SESSION_MARGIN_GIB=6` with Vision, and live **`spark-attic v0.1.9`** across all 4 headless Sparks lending **`2,044 MiB/rank` (`+8.0 GiB` cluster-wide)** into `dsgb10_rank` (`12.00 GiB/rank` session store, `11.25 GiB/rank` kept between requests — **`+21.4%` warm GPU KV** while maintaining `9–12 GiB` idle `MemAvailable`).
 - **Vision warm-up (PR #18)**: `dsgx10-vision` warms up at startup (`11.0s`); warm image request completes in **`0.317s`** end-to-end (`200` images / `80K` rows max).
 - **Disconnect cleanup (PR #19)**: `67/67` Rust `cargo test --lib` passing + 4 abrupt mid-stream socket drops → `requests_running=0`, `requests_waiting=0`, `0` leaked sessions.
 - **Anthropic bridge**: `anthropiccheck.py` + chunked POST **7/7 PASS** (`message`, `count_tokens`, streaming `tool_use`, `tool_result`, `stop_sequences`, `400 invalid_request_error`, `Transfer-Encoding: chunked`) + live Claude Code CLI smoke.

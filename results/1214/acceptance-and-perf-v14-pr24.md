@@ -77,3 +77,32 @@ Raw artifacts: [`perf-sweep-opt1b-opt2.json`](perf-sweep-opt1b-opt2.json) · [`h
 | **Live Claude Code agentic decode (`rank.0.log`, `prompt ≥ 10K`)** | `57.0 tok/s` (`50.6 ms/step`, `1.88` acc) | **`61.7 tok/s`** (`48.0 ms/step`, `1.96` acc, `70.0%`) | **`+8.2%` real agentic decode** |
 | **HumanEval-164 (`c=16`, `T=0`, Think OFF)** | `159/164` @ `343.4 tok/s` | **`159/164`** (`#1b`) · `158/164` @ **`358.6 tok/s`** (`+15.2 tok/s`) | Zero regression (`±1` `c=16` OEA order variance) |
 | **4-Task TB4.1 Swing A/B** (`kv-live-surgery`, `vf2`, `foodstuff`, `nextjs`) | `0/4` pass · `75.4%` macro | **`1/4` pass (`kv-live-surgery` 6/6!) · `88.2%` macro** | **`+12.8 pts` macro** (`nextjs` `3/7 → 6/7`, `99.22%` KV hit) |
+
+---
+
+## 5. `spark-attic v0.1.9` (+8.0 GiB Cluster VMM) & `cfmlp_1214` Empirical Audit
+
+### 5a. Live `spark-attic v0.1.9` Deployment (All 4 Headless Sparks)
+Installed `bertholomus/spark-attic v0.1.9` (`atticd` with `--socket-group` systemd drop-in so non-root `dsgb10_rank` connects cleanly; full CUDA `2,044 MiB` heap validation passed on driver `580.178.04` / kernel `7.0.0-1025-nvidia` on all 4 nodes):
+
+| Metric | Pre-`spark-attic` (`v1.4`, Vision ON) | Post-`spark-attic v0.1.9` (All 4 Sparks) | Delta |
+| :--- | :---: | :---: | :--- |
+| **Display-carveout heap lent (`atticd`)** | `0 MiB` | **`2,044 MiB / rank` (`+8.0 GiB` cluster)** | **`4/4` ranks active (`1` client each)** |
+| **GPU session store (`rank.0.log`)** | `9.89 GiB / rank` (`39.6 GiB` cluster) | **`12.00 GiB / rank` (`48.0 GiB` cluster)** | **`+2.11 GiB / rank` (`+21.3%`)** |
+| **Kept between requests (warm GPU KV)** | `9.27 GiB / rank` (`37.1 GiB` cluster) | **`11.25 GiB / rank` (`45.0 GiB` cluster)** | **`+1.98 GiB / rank` (`+21.4%`)** |
+| **Idle `MemAvailable` (ranks 0 / 1–3)** | `9.5 / 12 GiB` | **`9 / 12 GiB`** | Zero host RAM pressure |
+| **`smoke.sh` (`1214` / `a4.0`)** | `3/3` / `3/3` | **`3/3` (`132.6 tok/s`) / `3/3` (`133.3 tok/s`)** | Dual-model verified |
+| **`wave12_gate.py`** | `6/6` | **`6/6` PASS** | `0` CJK, `0` DSML, bit-exact `CERT=2` |
+| **`bench.py` (`c1` code / chat / `distinct 16`)** | `146.8` / `77.6` / `477.3 tok/s` | **`143.2` / `77.6` / `464.5 tok/s`** | Within run-to-run variance |
+
+### 5b. `cfmlp_1214.bin` Confidence-Gate Recalibration Audit (Kept `cfmlp_wave12.bin`)
+Collected `10,020` un-gated (`--spec-gate thresh --spec-thresh 0`) live exact-FP8 `DeepSeek-V4.1-Flash-1214` steps (`7,654` greedy anchors / `22,214` labelled depth rows across 62 prompts + `2,193` sampled `T=0.6/1.0, top_p=0.95` anchors / `6,352` rows across 18 prompts) and evaluated a freshly trained `15→64→5` residual MLP (`cfmlp_1214.bin`) against `cfmlp_wave12.bin` and `cfmlp_cml.bin` using our exact `--spec-row-ms` ratio-gate simulator:
+
+| Gate Weights | Greedy Val BCE (5-depth) | Greedy Sim (`tok/s`) | Sampled `T>0, p=0.95` BCE | Sampled Sim (`tok/s`) |
+| :--- | :---: | :---: | :---: | :---: |
+| `raw_shipped_head` | `0.4449` | `92.03` | — | — |
+| **`cfmlp_wave12.bin` (kept default)** | `0.3984` | `93.28` | **`0.3795`** | **`99.01`** |
+| `cfmlp_cml.bin` | `0.3936` | `93.48` | `0.3811` | `98.95` |
+| `cfmlp_1214.bin` (bespoke fit) | `0.3939` | `93.74` (`+0.50%`) | `0.3824` | `98.85` (`-0.16%`) |
+
+**Verdict:** `cfmlp_wave12.bin` is already at the exact Pareto frontier — it beats the bespoke fit on sampled (`T>0, top_p=0.95`) agentic traffic and trails by only `0.46 tok/s` (`0.5%`) on greedy. Keeping `cfmlp_wave12.bin` avoids shipping a smaller-corpus custom binary. (Similarly, multi-hour `train_dspark.py` self-distillation was skipped because official `1214` ships native `1214` MTP weights and `training/README.md` caps its gain at `+0.0109` accept length / `+0.5%`.)

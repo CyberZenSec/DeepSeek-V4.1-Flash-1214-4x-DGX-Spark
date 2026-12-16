@@ -12,10 +12,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 SRC="$ROOT/ds41f-4xgx10-switchless"
 
-# A profile named in the environment (PROFILE=lossless ./start.sh) wins over the one in .env.
+# A profile or PICO_EXTRA named in the environment (PROFILE=lossless ./start.sh) wins over .env.
 ENV_PROFILE="${PROFILE:-}"
+ENV_PICO_EXTRA="${PICO_EXTRA:-}"
+ENV_CF_MLP_FILE="${CF_MLP_FILE:-}"
 [ -f "$ROOT/.env" ] && source "$ROOT/.env"
 [ -n "$ENV_PROFILE" ] && PROFILE="$ENV_PROFILE"
+[ -n "$ENV_PICO_EXTRA" ] && PICO_EXTRA="$ENV_PICO_EXTRA"
+[ -n "$ENV_CF_MLP_FILE" ] && CF_MLP_FILE="$ENV_CF_MLP_FILE"
 
 PROFILE="${PROFILE:-balanced}"
 MS_DROP="${MS_DROP:-}"   # fast-quality: groups of approximations to leave out (see the profile below)
