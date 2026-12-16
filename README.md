@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/decode%20@%20c=32-663--691%20tok/s%20(exact%20FP8)-16a34a?style=flat-square&labelColor=000000" alt="Decode">
   <img src="https://img.shields.io/badge/prefill-16.1K%20cold%20%7C%200.25s%20warm%20@%20308K-2563eb?style=flat-square&labelColor=000000" alt="Prefill">
   <img src="https://img.shields.io/badge/KV%20pool-7.34M%20GPU%20tok%20(1M%20ctx)-7c3aed?style=flat-square&labelColor=000000" alt="KV Pool">
-  <img src="https://img.shields.io/badge/TB4.1-5/10%20(83.2%25%20macro%20%7C%2095.7%25%20micro)-10b981?style=flat-square&labelColor=000000" alt="Quality">
+  <img src="https://img.shields.io/badge/TB4.1-60%25%20(6/10%20union%20%7C%205/10%20single%20%7C%2095.7%25%20micro)-10b981?style=flat-square&labelColor=000000" alt="Quality">
   <img src="https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square&labelColor=000000" alt="License">
 </p>
 
