@@ -110,7 +110,7 @@ Key takeaways:
 - **PR #19 (Prompt/stream disconnect cancel):** Aborts in-flight prefill/decode immediately on client disconnect (`42,176`-token cold prompt cancelled in `555 ms` / `0` decode tokens).
 - **1214 `_Prompt` special-span protection & `StreamParser` control-token marking (`62063ea`):** Literal `<think>`, `</think>`, `<｜DSML｜...>` in code/diffs round-trip untouched via plain BPE (`64/64` `cargo test --lib` passing).
 - **Monotonic `EFFORT_LEVELS` (`13dfb9b`):** `none=0, minimal=1, low=25, medium=50, high=75, xhigh=90, ultra=95, max=100`.
-- **PR #11** (incremental DSML tool streaming) · **PR #2** (dual Prometheus `/metrics`) · **PR #21** (`LoopGuard` 512 threshold) · **PR #34** (`--max-tokens 0` follows full 1M context) · **Vision scaling** (`kMaxImages=200`, `80K` image rows, `dsgx10-vision:v2` pointed at `1214`).
+- **PR #11** (incremental DSML tool streaming) · **PR #2** (dual Prometheus `/metrics`) · **PR #21** (`LoopGuard` 512 threshold) · **PR #34** (`--max-tokens 0` follows full 1M context) · **Vision sidecar** (`kMaxImages=200`, `80K` image rows, `dsgx10-vision:v2` on `1214`, PR #18 startup warm-up, `1,024 MiB` host-RAM LRU span cache `--cache-mb 1024`, EXIF orientation `15a6170`, PR #13 truncated-JPEG recovery, `19/19` unit tests + `4/4` live E2E PASS).
 
 ## Optional Abliterated Variant (`Blackfrost-AI/Ablagent` `deepseek-v4.1-flash-1214-a4.0`)
 
