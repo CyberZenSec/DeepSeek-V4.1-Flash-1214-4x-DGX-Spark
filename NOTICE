@@ -44,8 +44,8 @@ Michael De Blok / Bonelli Systems under the same MIT License.
 ## This standalone recipe (CyberZenSec/DeepSeek-V4.1-Flash-1214-4x-DGX-Spark)
 
 Built directly on:
-- blaesus/dsgx10 (MIT, Andy Shu)
-- Picom-code/pico-dgx-ds4 (MIT, Patrick Moorhead and community PR authors)
+- Picom-code/pico-dgx-ds4 (MIT, Patrick Moorhead — Pico v2 and community PR authors)
+- blaesus/dsgx10 (MIT, Andy Shu — original engine)
 - bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark (MIT, Michael De Blok / Bonelli Systems)
 - MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (MIT, Mia's AI Lab)
 - Blackfrost-AI/Ablagent deepseek-v4.1-flash-1214-a4.0 overlay recipe (Blackfrost AI)

@@ -4,14 +4,13 @@ This repository combines and builds directly on several open-source projects and
 
 ## Core Inference Engine Lineage
 
-### Andy Shu (`blaesus`) — `dsgx10` (Original Engine)
-- Repository: https://github.com/blaesus/dsgx10 (MIT)
-- Built the from-scratch C++/CUDA/Rust inference engine (`dsgb10_rank` + `dsfront`), switchless 4× ConnectX-7 RoCEv2 ring runtime, GB10 `sm_121a` MXFP4/FP8 kernels, Engram NVMe tables, and DSpark speculative decoding engine.
-
 ### Patrick Moorhead (`@Picom-code`) — `pico-dgx-ds4` (Pico v2)
 - Repository: https://github.com/Picom-code/pico-dgx-ds4 (MIT)
-- Forked `blaesus/dsgx10` and engineered Pico v2: 1M context window, 16-user multi-stream batching, copy drafts, `DSGB10_OEA`, `DSGB10_CF_MLP`, `DSGB10_CERT`, `DSGB10_END_EARLY`, Gumbel-coupled drafts, L2 prefetch planning, and multimodal image/video encoder integration.
-- This repository is forked directly from `Picom-code/pico-dgx-ds4` at commit `922dddb1` with full upstream git history preserved.
+- **Primary foundation of this stack.** Forked `blaesus/dsgx10` and engineered Pico v2: 1M context window, 16-user multi-stream batching, copy drafts, `DSGB10_OEA`, `DSGB10_CF_MLP`, `DSGB10_CERT`, `DSGB10_END_EARLY`, Gumbel-coupled drafts, L2 prefetch planning, multimodal image/video encoder integration, and the community PR ecosystem.
+
+### Andy Shu (`blaesus`) — `dsgx10` (Original Engine)
+- Repository: https://github.com/blaesus/dsgx10 (MIT)
+- Built the from-scratch C++/CUDA/Rust inference engine (`dsgb10_rank` + `dsfront`), switchless 4× ConnectX-7 RoCEv2 ring runtime, GB10 `sm_121a` MXFP4/FP8 kernels, Engram NVMe tables, and DSpark speculative decoding engine that Pico builds upon.
 
 ## Model & Checkpoint Authors
 
