@@ -28,7 +28,7 @@ This repository combines and builds directly on several open-source projects and
 ### MiaAI-Lab
 - Repository: https://github.com/MiaAI-Lab/DeepSeek-v4-Flash-DSpark-2x-DGX-Spark (MIT)
 - Inspired this repository's clean operator recipe layout, reproducible scripts, and transparent benchmark reporting, plus `sparkDash` tooling for DGX Spark.
-- **Thanks also to the broader DGX Spark DeepSeek-V4 community contributors:** `@reopenpilot` (PR #24 `index_dense_kernel` PDL deadlock fix), `@bertholomus` ([`bertholomus/spark-attic`](https://github.com/bertholomus/spark-attic) display-carveout CUDA VMM lender), `@Muwahhidun` (PR #21 cached-image continuation interleaving), **Tony D (`tonyd2wild`)**, **Rafael Caricio**, **Fraser Price**, **@u1tra_instinct**, and **Anemll**.
+- **Thanks also to the broader DGX Spark DeepSeek-V4 community contributors:** `@reopenpilot` (PR #24 `index_dense_kernel` PDL deadlock fix), `@bertholomus` ([`bertholomus/spark-attic`](https://github.com/bertholomus/spark-attic) display-carveout CUDA VMM lender), `@Muwahhidun` (PR #21 cached-image continuation interleaving), `@luciusbono` (Vision EXIF orientation normalization `15a6170`), `@Suoriks` (PR #13 truncated-JPEG recovery), **Tony D (`tonyd2wild`)**, **Rafael Caricio**, **Fraser Price**, **@u1tra_instinct**, and **Anemll**.
 
 ## Hardware & Systems Tooling
 

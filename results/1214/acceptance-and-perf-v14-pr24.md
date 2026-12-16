@@ -95,6 +95,7 @@ Installed `bertholomus/spark-attic v0.1.9` (`atticd` with `--socket-group` syste
 | **`wave12_gate.py`** | `6/6` | **`6/6` PASS** | `0` CJK, `0` DSML, bit-exact `CERT=2` |
 | **`bench.py` (`c1` code / chat / `distinct 16`)** | `146.8` / `77.6` / `477.3 tok/s` | **`143.2` / `77.6` / `464.5 tok/s`** | Within run-to-run variance |
 | **MATH-500 Level 5 (`134` tasks, `c=16`, `T=0`, Think ON, `8K`)** | — | **`131 / 134` (`97.76%`)** strict · **`132 / 134` (`98.51%`)** exact\* | **`358.2 tok/s`** (`192,381` tok in `537.1s`, `0/134` length cuts; [`math500-l5-balanced-c16.json`](math500-l5-balanced-c16.json)) |
+| **Vision sidecar upgrades (`1024 MiB` span cache, EXIF `15a6170`, PR #13 JPEG recovery, PR #18 warm-up)** | Cold ViT every turn; no EXIF/JPEG recovery | **`19/19` unit tests PASS + `4/4` live E2E PASS** | Warm PNG `0.342s` cold / `0.259s` cached, EXIF tag-6 `320×160 → 19×10` portrait `'top=green, bottom=red'`, truncated JPEG recovered `'Yellow'` (zero engine restart) |
 
 ### 5b. `cfmlp_1214.bin` Confidence-Gate Recalibration Audit (Kept `cfmlp_wave12.bin`)
 Collected `10,020` un-gated (`--spec-gate thresh --spec-thresh 0`) live exact-FP8 `DeepSeek-V4.1-Flash-1214` steps (`7,654` greedy anchors / `22,214` labelled depth rows across 62 prompts + `2,193` sampled `T=0.6/1.0, top_p=0.95` anchors / `6,352` rows across 18 prompts) and evaluated a freshly trained `15→64→5` residual MLP (`cfmlp_1214.bin`) against `cfmlp_wave12.bin` and `cfmlp_cml.bin` using our exact `--spec-row-ms` ratio-gate simulator:
