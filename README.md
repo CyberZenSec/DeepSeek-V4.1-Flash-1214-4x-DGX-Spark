@@ -24,7 +24,7 @@ Built first and foremost on **Patrick Moorhead's [`Picom-code/pico-dgx-ds4`](htt
 
 All numbers below were measured directly on our live 4× DGX Spark ring running `DeepSeek-V4.1-Flash-1214` with the default **`PROFILE=balanced`** configuration (`DEC_FP4=0`, `WIDE_FP4=0`, `OEA=4,12,9`, `THINK_OEA=4,12`, `FQ_RENORM=0`, `CERT=2`, exact-FP8 `--spec-row-ms`, `--top-p 0.95`, `SLOTS=64`, `KV_UNITS=112`, `MAX_CTX=1048576`).
 
-### 1. Quality — Terminal-Bench 4.1 & HumanEval-164
+### 1. Quality — Terminal-Bench 4.1, HumanEval-164 & MATH-500 Level 5
 
 ![Quality, Terminal-Bench 4.1 & Performance Summary](docs/assets/04-quality-effort-ab.png)
 
@@ -33,6 +33,7 @@ All numbers below were measured directly on our live 4× DGX Spark ring running 
 | **Terminal-Bench 4.1** *(10-task CPU-only slice)* | Claude Code, `effort=high` (`e75`), `256K` `max_tokens` | **`60.0%`** union (`6/10`) · **`50.0%`** best single run (`5/10`) | **`83.2%`** macro · **`287/300` (`95.7%`)** micro (`0` timeouts, `44.8m` avg, `99.05%` KV hit). Post-`v1.4` + PR #24 re-validation (`T=1.0`): `3/10` (`76.3%` macro, `281/300` `93.7%` micro, `98.96%` KV hit; `vf2` `59/60` & `kv-live-surgery` `5/6`) |
 | **DeepSeek-V4.1-Flash-1214 Official** *(reference)* | Official full suite (Claude Code) | `61.1%` | Reference full-suite score (`DeepSeek-V4.1-Flash-1017`: `38.9%`) |
 | **HumanEval-164** | `c=16`, `T=0.0`, thinking OFF | **`159 / 164` (`96.95%`)** | Up to **`358.6 tok/s`** (`82.3s`, `158–159/164` across `c=16` OEA runs) |
+| **MATH-500 Level 5** | `c=16`, `T=0.0`, thinking ON (`effort=high`, `8K` max) | **`131 / 134` (`97.76%`)** *(**`132 / 134` `98.51%`** exact\*)* | **`358.2 tok/s`** (`192,381` tok in `537.1s`, `0/134` length cuts; \*`precalculus/398` `\\[4pt]` LaTeX spacing false negative in `math_verify`) |
 
 ### 2. Decode Concurrency Scaling (`c=1` → `c=64`)
 
