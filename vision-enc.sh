@@ -35,8 +35,8 @@ docker run -d --name dsgx10-vision --restart unless-stopped --gpus all --net=hos
   /app/vision_encoder.py --host 127.0.0.1 --port "$VISION_PORT" --model "$CONTAINER_MODEL" --max-images 200 --max-rows 80000
 
 for _ in $(seq 1 90); do
-  if docker logs dsgx10-vision 2>&1 | grep -q "loaded "; then
-    docker logs dsgx10-vision 2>&1 | grep "loaded "
+  if docker logs dsgx10-vision 2>&1 | grep -q "listening on "; then
+    docker logs dsgx10-vision 2>&1 | grep -E "loaded |warm-up:|listening on "
     echo "dsgx10-vision ready on 127.0.0.1:$VISION_PORT"
     exit 0
   fi

@@ -583,6 +583,18 @@ impl SessionTable {
         self.sessions.remove(&session_id);
     }
 
+    /// PR #19 (@habituallyidle / MiaAI-Lab): a plan dropped before SUBMIT leaves an existing
+    /// session intact and idle; a brand-new session (empty ids) is removed cleanly.
+    pub fn unplan(&mut self, session_id: u64) {
+        if let Some(s) = self.sessions.get_mut(&session_id) {
+            if s.ids.is_empty() {
+                self.sessions.remove(&session_id);
+            } else {
+                s.busy = false;
+            }
+        }
+    }
+
     /// Drop least recently used idle sessions over the limits; returns their ids.
     fn evict(&mut self, keep: u64) -> Vec<u64> {
         let mut out = Vec::new();
@@ -854,6 +866,53 @@ mod tests {
         assert!(plan2.reused >= plan1.ids.len(), "Turn 2 must reuse at least all Turn 1 prompt tokens");
         assert_eq!(tok.decode(&plan2.ids), ep2.text);
         assert_eq!(plan2.ids.iter().filter(|&&id| id == dsml_id).count(), 0);
+    }
+
+    #[test]
+    fn a_plan_dropped_before_submit_keeps_the_session_it_continued() {
+        let mut t = SessionTable::new(8, 1 << 20);
+        t.next_id = 100;
+        let held: Vec<u32> = (0..100).collect();
+        t.sessions.insert(
+            7,
+            Session {
+                text: "x".repeat(100),
+                ids: held.clone(),
+                ends: (1..=100).collect(),
+                img_sigs: Vec::new(),
+                prompt_len: 90,
+                prompt_ids_len: 90,
+                special_spans: Vec::new(),
+                busy: false,
+                last_used: 1,
+                t_used: 0,
+                ablit: false,
+            },
+        );
+        // Simulate continuing session 7 (busy=true) and then dropping before SUBMIT:
+        t.sessions.get_mut(&7).unwrap().busy = true;
+        t.unplan(7);
+        assert!(!t.sessions[&7].busy && t.sessions[&7].ids == held);
+        // Brand-new empty session is removed on unplan:
+        t.sessions.insert(
+            8,
+            Session {
+                text: String::new(),
+                ids: Vec::new(),
+                ends: Vec::new(),
+                img_sigs: Vec::new(),
+                prompt_len: 0,
+                prompt_ids_len: 0,
+                special_spans: Vec::new(),
+                busy: true,
+                last_used: 2,
+                t_used: 0,
+                ablit: false,
+            },
+        );
+        t.unplan(8);
+        assert!(!t.sessions.contains_key(&8));
+        assert_eq!(t.sessions.len(), 1);
     }
 
     #[test]

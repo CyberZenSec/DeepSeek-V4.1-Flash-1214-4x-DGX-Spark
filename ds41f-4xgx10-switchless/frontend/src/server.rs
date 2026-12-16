@@ -1600,6 +1600,22 @@ impl Drop for Gen {
     }
 }
 
+/// PR #19 (@habituallyidle / MiaAI-Lab): keeps a planned session clean if `start()` is cancelled
+/// or errors before SUBMIT — unplans instead of leaking `busy=true` or destroying kept KV.
+struct PlanGuard {
+    app: Arc<App>,
+    session_id: u64,
+    active: bool,
+}
+
+impl Drop for PlanGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.app.sessions.lock().unwrap().unplan(self.session_id);
+        }
+    }
+}
+
 async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError> {
     let unavailable = |msg: String| ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), msg);
     let Some(info) = app.engine.info() else {
@@ -1608,7 +1624,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     if !p.images.is_empty() {
         return start_images(app, p, pass, info).await;
     }
-    let (plan, released, prediction) = {
+    let (plan, prediction, mut guard) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
         let spans = p.special_spans.clone();
@@ -1629,23 +1645,27 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
                 pred.extend(app2.tok.encode_plain_parallel(part, app2.cfg.tokenize_threads));
             }
             pred.truncate(app2.cfg.prediction_max);
-            let mut t = app2.sessions.lock().unwrap();
-            let (plan, released) = if p_loop {
-                t.plan_fresh_with_spans_for(&text, &spans, &app2.tok, app2.cfg.tokenize_threads, p_ablit)
-            } else {
-                t.plan_with_spans_for(&text, &spans, &app2.tok, app2.cfg.tokenize_threads, p_ablit)
+            let (plan, released) = {
+                let mut t = app2.sessions.lock().unwrap();
+                if p_loop {
+                    t.plan_fresh_with_spans_for(&text, &spans, &app2.tok, app2.cfg.tokenize_threads, p_ablit)
+                } else {
+                    t.plan_with_spans_for(&text, &spans, &app2.tok, app2.cfg.tokenize_threads, p_ablit)
+                }
             };
-            (plan, released, pred)
+            // Released inside spawn_blocking so a cancelled caller never leaks evicted engine sessions.
+            for s in released {
+                app2.engine.release(s);
+            }
+            let guard = PlanGuard { app: app2, session_id: plan.session_id, active: true };
+            (plan, pred, guard)
         })
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
     };
-    for s in released {
-        app.engine.release(s);
-    }
     let ctx = info.max_context as usize;
     if plan.ids.len() >= ctx {
-        app.sessions.lock().unwrap().abandon(plan.session_id);
+        drop(guard);
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "invalid_request_error".into(),
@@ -1691,9 +1711,12 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         prediction,
     };
     let (req_id, rx) = match app.engine.submit(submit) {
-        Ok(x) => x,
+        Ok(x) => {
+            guard.active = false;
+            x
+        }
         Err(e) => {
-            app.sessions.lock().unwrap().abandon(plan.session_id);
+            drop(guard);
             return Err(unavailable(e));
         }
     };
@@ -1905,7 +1928,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     let (req_id, rx) = match app.engine.submit(submit) {
         Ok(x) => x,
         Err(e) => {
-            app.sessions.lock().unwrap().abandon(plan.session_id);
+            app.sessions.lock().unwrap().unplan(plan.session_id);
             return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e));
         }
     };

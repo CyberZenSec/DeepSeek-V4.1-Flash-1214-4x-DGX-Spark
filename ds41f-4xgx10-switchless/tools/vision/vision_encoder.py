@@ -19,7 +19,9 @@ Over it the reply is {"ok": false, "code": "too_many_rows", "error"} and encodin
 """
 
 import argparse
+import gc
 import hashlib
+import io
 import json
 import os
 import socket
@@ -309,6 +311,28 @@ def handle(req):
     return out, b"".join(blobs)
 
 
+def warm():
+    """PR #18 (@habituallyidle / MiaAI-Lab): encode one 64x64 synthetic image before the port listens
+    so the first real image request skips one-time weight load / CUDA context / cuBLAS init (~8s -> 0.3s)."""
+    t0 = time.time()
+    try:
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (127, 127, 127)).save(buf, "PNG")
+        with _lock:
+            try:
+                patches, types, grid = measure(buf.getvalue())
+                span, g = encode(patches, types, grid)
+                rows = int(span.shape[0])
+                del patches, types, span
+            finally:
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        log(f"warm-up: {g[2]}x{g[3]} tokens ({rows} rows) in {time.time() - t0:.1f} s")
+    except Exception as e:  # noqa: BLE001
+        log("warm-up failed (the first image will say why):", repr(e))
+
+
 def recv_exact(s, n):
     b = bytearray()
     while len(b) < n:
@@ -372,7 +396,11 @@ def unloader():
 if __name__ == "__main__":
     if os.environ.get("VISION_PRELOAD", "0") == "1":
         load()
+    srv = S((a.host, a.port), H, bind_and_activate=False)
+    srv.server_bind()
+    warm()
+    _last = time.time()
     threading.Thread(target=unloader, daemon=True).start()
-    srv = S((a.host, a.port), H)
+    srv.server_activate()
     log(f"listening on {a.host}:{a.port}")
     srv.serve_forever()
