@@ -702,6 +702,132 @@ def cmd_run_experiment(args: argparse.Namespace, target: Target) -> int:
     return 0 if promoted else 1
 
 
+def autopsy_tb4(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Synthesize failure modes across Terminal-Bench 4.1 summary JSONs to rank Track 1 RSI targets."""
+    by_task: dict[str, list[dict[str, Any]]] = {}
+    for run in runs:
+        job = run.get("job", "unknown")
+        for t in run.get("tasks") or []:
+            by_task.setdefault(t["task"], []).append({"job": job, **t})
+
+    ranked = []
+    for task, entries in by_task.items():
+        best_pct = max(float(e.get("pct", 0.0)) for e in entries)
+        ever_passed = any(float(e.get("reward", 0.0)) >= 1.0 for e in entries)
+        any_timeout = any(e.get("exc") == "AgentTimeoutError" or float(e.get("wall_m", 0.0)) >= 115.0 for e in entries)
+        avg_wall = round(statistics.mean(float(e.get("wall_m", 0.0)) for e in entries), 1)
+        avg_out = round(statistics.mean(int(e.get("out_tok", 0)) for e in entries))
+        latest = entries[-1]
+        missing = int(latest.get("total", 0)) - int(latest.get("passed", 0))
+        if ever_passed and not any_timeout and best_pct >= 100.0:
+            category = "passing_stable"
+            priority = 0.0
+        elif any_timeout:
+            category = "timeout_or_budget_burn"
+            priority = 95.0 + (100.0 - best_pct) * 0.5
+        elif best_pct >= 75.0:
+            category = "near_miss_high_leverage"
+            priority = 80.0 + (100.0 - best_pct)
+        else:
+            category = "deep_logic_or_harness_gap"
+            priority = 50.0 + (100.0 - best_pct) * 0.5
+        ranked.append({
+            "task": task,
+            "category": category,
+            "priority": round(priority, 1),
+            "ever_passed": ever_passed,
+            "any_timeout": any_timeout,
+            "best_pct": best_pct,
+            "latest_passed": f"{latest.get('passed', 0)}/{latest.get('total', 0)}",
+            "missing_subtests": missing,
+            "avg_wall_m": avg_wall,
+            "avg_out_tok": avg_out,
+        })
+    ranked.sort(key=lambda x: (-x["priority"], x["missing_subtests"]))
+    return {
+        "n_runs": len(runs),
+        "n_tasks": len(ranked),
+        "top_targets": [r for r in ranked if r["priority"] > 0][:5],
+        "all_tasks": ranked,
+    }
+
+
+def score_agentic(
+    base: dict[str, Any],
+    cand: dict[str, Any],
+    anthropic_ok: bool,
+    toolcheck_ok: bool,
+    min_gain_pts: float = 3.0,
+) -> dict[str, Any]:
+    """Track 1 (Agentic / Bridge RSI) scalar + zero-regression veto gate (zero engine downtime)."""
+    vetoes: list[str] = []
+    if not anthropic_ok:
+        vetoes.append("anthropiccheck_failed")
+    if not toolcheck_ok:
+        vetoes.append("toolcheck_failed")
+
+    base_pass = {t["task"] for t in (base.get("tasks") or []) if float(t.get("reward", 0.0)) >= 1.0}
+    cand_map = {t["task"]: t for t in (cand.get("tasks") or [])}
+    regressed = [
+        task for task in sorted(base_pass)
+        if task in cand_map and float(cand_map[task].get("reward", 0.0)) < 1.0
+    ]
+    if regressed:
+        vetoes.append(f"task_regressions:{','.join(regressed)}")
+
+    def _s(r: dict[str, Any]) -> float:
+        return float(r.get("macro_pct", 0.0)) + 5.0 * float(r.get("full_pass", 0)) - 0.1 * float(r.get("avg_wall_m", 0.0))
+
+    s_base = round(_s(base), 2)
+    s_cand = round(_s(cand), 2)
+    delta = round(s_cand - s_base, 2)
+    return {
+        "base_scalar": s_base,
+        "cand_scalar": s_cand,
+        "delta_pts": delta,
+        "min_gain_pts": min_gain_pts,
+        "vetoes": vetoes,
+        "promote": (len(vetoes) == 0) and (delta >= min_gain_pts),
+    }
+
+
+def cmd_autopsy_tb4(args: argparse.Namespace, _target: Target | None) -> int:
+    runs = [json.loads(Path(p).read_text()) for p in args.files]
+    report = autopsy_tb4(runs)
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def cmd_eval_agentic(args: argparse.Namespace, target: Target) -> int:
+    """Run zero-downtime Track 1 bridge/harness gates + score a TB4.1 candidate JSON against baseline."""
+    key = target.api_key()
+    env = dict(os.environ, API_URL=target.url, API_KEY=key, MODEL="DeepSeek-V4.1-Flash-1214")
+    anth_ok = True
+    if args.anthropic_script and Path(args.anthropic_script).is_file():
+        r = subprocess.run([sys.executable, args.anthropic_script], env=env, text=True, capture_output=True, timeout=180)
+        anth_ok = (r.returncode == 0)
+    tool_ok = True
+    if args.toolcheck_script and Path(args.toolcheck_script).is_file():
+        r = subprocess.run([sys.executable, args.toolcheck_script], env=env, text=True, capture_output=True, timeout=120)
+        tool_ok = (r.returncode == 0 and "OK:" in r.stdout)
+
+    base = json.loads(Path(args.base_tb4).read_text())
+    cand = json.loads(Path(args.cand_tb4).read_text())
+    sc = score_agentic(base, cand, anthropic_ok=anth_ok, toolcheck_ok=tool_ok, min_gain_pts=args.min_gain_pts)
+    entry = {
+        "kind": "agentic_eval",
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "name": args.name,
+        "anthropic_ok": anth_ok,
+        "toolcheck_ok": tool_ok,
+        "score": sc,
+        "promoted": sc["promote"],
+    }
+    append_ledger(Path(args.ledger), entry)
+    print(json.dumps(entry, indent=2))
+    return 0 if sc["promote"] else 1
+
+
 def cmd_rollback(args: argparse.Namespace, target: Target) -> int:
     return 0 if rollback_last_good(target) else 1
 
@@ -749,6 +875,12 @@ serve: batch of 4: 4 steps; GPU ms by rows: 8: 99.99 (100)
     assert sc["gate1_pass"], sc
     bad = dict(good, wave12_ok=False)
     assert not score_runtime(base, bad, min_gain=1.01)["gate1_pass"]
+    tb_base = {"job": "b", "macro_pct": 80.0, "full_pass": 1, "avg_wall_m": 50.0, "tasks": [{"task": "t1", "reward": 1.0, "pct": 100.0, "passed": 6, "total": 6, "wall_m": 50.0, "out_tok": 10000}, {"task": "t2", "reward": 0.0, "pct": 85.0, "passed": 51, "total": 60, "wall_m": 50.0, "out_tok": 50000}]}
+    tb_cand = {"job": "c", "macro_pct": 90.0, "full_pass": 2, "avg_wall_m": 45.0, "tasks": [{"task": "t1", "reward": 1.0, "pct": 100.0, "passed": 6, "total": 6, "wall_m": 45.0, "out_tok": 9000}, {"task": "t2", "reward": 1.0, "pct": 100.0, "passed": 60, "total": 60, "wall_m": 45.0, "out_tok": 40000}]}
+    ag = score_agentic(tb_base, tb_cand, anthropic_ok=True, toolcheck_ok=True, min_gain_pts=3.0)
+    assert ag["promote"] and ag["delta_pts"] > 10.0, ag
+    aut = autopsy_tb4([tb_base])
+    assert aut["top_targets"][0]["task"] == "t2", aut
     print("rsi_runner selftest: ALL PASS")
     return 0
 
@@ -788,9 +920,22 @@ def main() -> int:
     p_exp.add_argument("--run-gate2", action="store_true")
     p_exp.add_argument("--keep-branch", action="store_true")
 
+    p_aut = sub.add_parser("autopsy-tb4", help="Rank TB4.1 failure targets for Track 1 Agentic RSI")
+    p_aut.add_argument("files", nargs="+", help="One or more TB4.1 result JSON files")
+
+    p_ag = sub.add_parser("eval-agentic", help="Score a Track 1 Agentic/Bridge candidate (zero engine downtime)")
+    p_ag.add_argument("--name", required=True)
+    p_ag.add_argument("--base-tb4", required=True)
+    p_ag.add_argument("--cand-tb4", required=True)
+    p_ag.add_argument("--anthropic-script", default=os.environ.get("RSI_ANTHROPIC_SCRIPT", ""))
+    p_ag.add_argument("--toolcheck-script", default=os.environ.get("RSI_TOOLCHECK_SCRIPT", ""))
+    p_ag.add_argument("--min-gain-pts", type=float, default=3.0)
+
     args = ap.parse_args()
     if args.cmd == "selftest":
         return cmd_selftest(args, None)
+    if args.cmd == "autopsy-tb4":
+        return cmd_autopsy_tb4(args, None)
 
     target = Target(
         ssh_host=args.ssh_host or None,
@@ -803,6 +948,7 @@ def main() -> int:
         "calibrate-curve": cmd_calibrate_curve,
         "baseline": cmd_baseline,
         "run-experiment": cmd_run_experiment,
+        "eval-agentic": cmd_eval_agentic,
         "rollback": cmd_rollback,
         "status": cmd_status,
     }
