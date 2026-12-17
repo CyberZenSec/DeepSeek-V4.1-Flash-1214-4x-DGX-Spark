@@ -1831,6 +1831,54 @@ impl StreamParser {
         best
     }
 
+    fn auth_holdback_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("DSGB10_SSE_AUTH_HOLDBACK")
+                .map(|v| v != "0" && v != "false")
+                .unwrap_or(true)
+        })
+    }
+
+    /// Provenance-aware holdback: rejects proper-prefix suffixes that cannot begin an authenticated
+    /// control-token marker (`</think>`, `<｜end▁of▁sentence｜>`, or a `｜DSML｜`-tagged marker).
+    fn holdback_checked(&self, markers: &[&str]) -> usize {
+        self.holdback_with_auth(markers, Self::auth_holdback_on())
+    }
+
+    fn holdback_with_auth(&self, markers: &[&str], auth_holdback: bool) -> usize {
+        if !self.enforce_control || !auth_holdback {
+            return Self::holdback(&self.buf, markers);
+        }
+        let s = &self.buf;
+        let mut best = 0;
+        for m in markers {
+            let max = m.len().saturating_sub(1).min(s.len());
+            for k in (1..=max).rev() {
+                let start = s.len() - k;
+                if !s.is_char_boundary(start) || !m.starts_with(&s[start..]) {
+                    continue;
+                }
+                let ok = if *m == EOS || *m == THINK_END {
+                    self.control_marks.binary_search(&start).is_ok()
+                } else if let Some(dsml_rel) = m.find(DSML) {
+                    if k <= dsml_rel {
+                        true // DSML offset has not arrived yet (e.g. "<" or "</")
+                    } else {
+                        self.control_marks.binary_search(&(start + dsml_rel)).is_ok()
+                    }
+                } else {
+                    true
+                };
+                if ok {
+                    best = best.max(k);
+                    break;
+                }
+            }
+        }
+        best
+    }
+
     /// Find earliest `pat` in `self.buf[from..]` whose control token (either `DSML` inside `pat`
     /// or offset 0 for `THINK_END`/`EOS`) matches a real control token mark when `enforce_control` is set.
     fn find_marked(&self, from: usize, pat: &str) -> Option<usize> {
@@ -1941,7 +1989,7 @@ impl StreamParser {
                         self.phase = if self.tools { Phase::Content } else { Phase::Raw };
                         continue;
                     }
-                    let keep = if at_end { 0 } else { Self::holdback(&self.buf, &[THINK_END, EOS]) };
+                    let keep = if at_end { 0 } else { self.holdback_checked(&[THINK_END, EOS]) };
                     let n = self.buf.len() - keep;
                     if n > 0 {
                         out.push(Delta::Reasoning(self.buf[..n].to_string()));
@@ -1980,9 +2028,9 @@ impl StreamParser {
                     let mut keep = if at_end {
                         0
                     } else if self.phase == Phase::Content {
-                        Self::holdback(&self.buf, &[EOS, TC_START_TAG, TC_START_ALT])
+                        self.holdback_checked(&[EOS, TC_START_TAG, TC_START_ALT])
                     } else {
-                        Self::holdback(&self.buf, &[EOS])
+                        self.holdback_checked(&[EOS])
                     };
                     if !at_end && self.phase == Phase::Content {
                         // Also hold back up to 2 trailing `\n` right before any pending tag prefix
@@ -2165,7 +2213,7 @@ impl StreamParser {
                         self.phase = Phase::AfterParam;
                         continue;
                     }
-                    let keep = if at_end { 0 } else { Self::holdback(&self.buf, &[PARAM_END_FULL, PARAM_END]) };
+                    let keep = if at_end { 0 } else { self.holdback_checked(&[PARAM_END_FULL, PARAM_END]) };
                     let n = self.buf.len() - keep;
                     if n > 0 {
                         out.push(Delta::ToolCallArgs(idx, escape_json_str_inner(&self.buf[..n])));
@@ -2260,7 +2308,7 @@ impl StreamParser {
                     }
                 }
                 Phase::AfterCalls => {
-                    if let Some(e) = self.buf.find(EOS) {
+                    if let Some(e) = self.find_marked(0, EOS) {
                         let before = self.buf[..e].to_string();
                         if !before.trim().is_empty() {
                             out.push(Delta::Content(before));
@@ -2270,7 +2318,7 @@ impl StreamParser {
                         self.phase = Phase::Done;
                         return;
                     }
-                    let keep = if at_end { 0 } else { Self::holdback(&self.buf, &[EOS]) };
+                    let keep = if at_end { 0 } else { self.holdback_checked(&[EOS]) };
                     let n = self.buf.len() - keep;
                     if n > 0 && !self.buf[..n].trim().is_empty() {
                         // text after the block, which the reference rejects: pass it on
@@ -2728,5 +2776,89 @@ mod tests {
         assert_eq!(tool_name, "write_file");
         let parsed: Value = serde_json::from_str(&tool_args).expect("valid JSON tool args");
         assert_eq!(parsed["content"].as_str().unwrap(), file_body);
+    }
+
+    #[test]
+    fn stream_parser_auth_holdback_avoids_stalling_plain_text() {
+        // Default on when DSGB10_SSE_AUTH_HOLDBACK is unset.
+        assert!(StreamParser::auth_holdback_on());
+
+        // Phase::Reasoning: plain "<", "</thi", and "<｜end" must flush immediately with
+        // control marks active, while legacy holdback (auth_holdback = false) still holds them.
+        let mut p = StreamParser::with_tools(ThinkingMode::Thinking, true);
+        p.set_stream_tools(true);
+        p.set_control_marks(true);
+        let mut out = Vec::new();
+        p.push_marked("a <", false, &mut out);
+        assert_eq!(out, vec![Delta::Reasoning("a <".into())]);
+        out.clear();
+        p.push_marked("</thi", false, &mut out);
+        assert_eq!(out, vec![Delta::Reasoning("</thi".into())]);
+        out.clear();
+        p.push_marked("<｜end", false, &mut out);
+        assert_eq!(out, vec![Delta::Reasoning("<｜end".into())]);
+        out.clear();
+
+        // Direct comparison of holdback_with_auth(true) vs holdback_with_auth(false).
+        p.buf.push_str("</thi");
+        assert_eq!(p.holdback_with_auth(&[THINK_END, EOS], true), 0);
+        assert_eq!(p.holdback_with_auth(&[THINK_END, EOS], false), "</thi".len());
+        p.buf.clear();
+
+        // Real </think> control token transitions to Phase::Content cleanly.
+        p.push_marked(THINK_END, true, &mut out);
+        assert!(!p.in_reasoning());
+
+        // Phase::Content: plain "<" is still held back (DSML offset has not arrived yet),
+        // then an unmarked "｜DSML｜" proves it is NOT a control token and flushes immediately!
+        p.push_marked("hello <", false, &mut out);
+        assert_eq!(out, vec![Delta::Content("hello ".into())]);
+        out.clear();
+        p.push_marked(DSML, false, &mut out);
+        assert_eq!(out, vec![Delta::Content(format!("<{DSML}"))]);
+        out.clear();
+
+        // Real tool call with authenticated DSML token holds back the prefix and parses cleanly.
+        p.push_marked("\n\n<", false, &mut out);
+        assert!(out.is_empty());
+        p.push_marked(DSML, true, &mut out);
+        assert!(out.is_empty(), "authenticated <｜DSML｜ prefix must remain held back");
+        p.push_marked(" calls>\n<", false, &mut out);
+        p.push_marked(DSML, true, &mut out);
+        p.push_marked(" invoke name=\"ping\">\n<", false, &mut out);
+        p.push_marked(DSML, true, &mut out);
+        p.push_marked(" parameter name=\"msg\" string=\"true\">", false, &mut out);
+        assert!(out.iter().any(|d| matches!(d, Delta::ToolCallStart(0, n) if n == "ping")));
+        out.clear();
+
+        // Phase::ParamStreamStr: unmarked "</" + unmarked "｜DSML｜" flushes immediately into args.
+        p.push_marked("a</", false, &mut out);
+        assert_eq!(out, vec![Delta::ToolCallArgs(0, "a".into())]);
+        out.clear();
+        p.push_marked(DSML, false, &mut out);
+        assert_eq!(out, vec![Delta::ToolCallArgs(0, format!("</{DSML}"))]);
+        out.clear();
+
+        // Authenticated closing sequence completes the tool call, then Phase::AfterCalls does not
+        // hold back plain "<" before real EOS.
+        p.push_marked("</", false, &mut out);
+        p.push_marked(DSML, true, &mut out);
+        p.push_marked(" parameter>\n</", false, &mut out);
+        p.push_marked(DSML, true, &mut out);
+        p.push_marked(" invoke>\n</", false, &mut out);
+        p.push_marked(DSML, true, &mut out);
+        p.push_marked(" calls>", false, &mut out);
+        out.clear();
+        p.push_marked("tail <", false, &mut out);
+        assert_eq!(out, vec![Delta::Content("tail <".into())]);
+        p.push_marked(EOS, true, &mut out);
+        assert!(p.saw_eos);
+
+        // Phase::Raw (tools = false): plain "<" flushes immediately with zero holdback.
+        let mut raw = StreamParser::with_tools(ThinkingMode::Chat, false);
+        raw.set_control_marks(true);
+        let mut raw_out = Vec::new();
+        raw.push_marked("1 < 2 and <", false, &mut raw_out);
+        assert_eq!(raw_out, vec![Delta::Content("1 < 2 and <".into())]);
     }
 }

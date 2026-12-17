@@ -2152,6 +2152,44 @@ fn sse_pace_ms(interval_ms: f64, cap_ms: f64) -> f64 {
     interval_ms.clamp(cap_ms.min(6.0), cap_ms)
 }
 
+fn parse_env_bool_default_on(val: Option<&str>) -> bool {
+    val.map(|v| v != "0" && v != "false").unwrap_or(true)
+}
+
+/// Tracks queued SSE events belonging to an urgent FIFO prefix (up to and including a tool call
+/// start) so paced streams flush the whole prefix immediately before resuming adaptive pacing.
+#[derive(Clone, Copy, Debug)]
+struct UrgentPrefix {
+    enabled: bool,
+    remaining: usize,
+}
+
+impl UrgentPrefix {
+    fn new(enabled: bool) -> Self {
+        Self { enabled, remaining: 0 }
+    }
+
+    fn from_env() -> Self {
+        let env = std::env::var("DSGB10_SSE_URGENT_PREFIX").ok();
+        Self::new(parse_env_bool_default_on(env.as_deref()))
+    }
+
+    fn active(&self) -> bool {
+        self.remaining > 0
+    }
+
+    fn mark_prefix(&mut self, queue_len: usize) {
+        if self.enabled {
+            self.remaining = self.remaining.max(queue_len);
+        }
+    }
+
+    fn on_sent(&mut self) -> bool {
+        self.remaining = self.remaining.saturating_sub(1);
+        self.remaining > 0
+    }
+}
+
 /// A streamed answer. Without a pass it waits at the gate first: the stream starts at once with a
 /// comment saying why, and a refusal (the hold limit, a shutdown) is its error event. Any stream gets
 /// a comment after KEEP_ALIVE without an event (waiting at the gate, or for a long prefill).
@@ -2226,6 +2264,7 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
         let mut jfilter = JsonFenceFilter::new(p.json_mode);
         let mut emitted_calls = 0usize;
         let mut finished: Option<Result<(Finish, Usage), String>> = None;
+        let mut urgent_prefix = UrgentPrefix::from_env();
         let compute_deadline = |front_ts: tokio::time::Instant,
                                 queue_len: usize,
                                 prev_send: Option<tokio::time::Instant>,
@@ -2251,7 +2290,7 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
         let mut push_deltas = |out: &mut Vec<Delta>,
                                out_lp: &mut Vec<Value>,
                                now: tokio::time::Instant,
-                               pending: &mut std::collections::VecDeque<(Event, tokio::time::Instant)>| -> (usize, bool) {
+                               pending: &mut std::collections::VecDeque<(Event, tokio::time::Instant)>| -> (usize, bool, Option<usize>) {
             let mut step_lp = if p.logprobs && !out_lp.is_empty() {
                 Some(json!({"content": std::mem::take(out_lp)}))
             } else {
@@ -2259,8 +2298,10 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                 None
             };
             let mut urgent = false;
+            let mut urgent_prefix_len: Option<usize> = None;
             let mut added = 0usize;
             for d in out.drain(..) {
+                let mut is_urgent = false;
                 let delta = match d {
                     Delta::Reasoning(s) => json!({"reasoning_content": s}),
                     Delta::Content(s) => {
@@ -2275,7 +2316,7 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                             continue;
                         }
                         emitted_calls += 1;
-                        urgent = true;
+                        is_urgent = true;
                         json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, args)]})
                     }
                     Delta::ToolCallStart(i, name) => {
@@ -2283,7 +2324,7 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                             continue;
                         }
                         emitted_calls += 1;
-                        urgent = true;
+                        is_urgent = true;
                         json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, "{".into())]})
                     }
                     Delta::ToolCallArgs(i, frag) => {
@@ -2299,12 +2340,16 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                 let lp = step_lp.take().unwrap_or(Value::Null);
                 pending.push_back((Event::default().data(chunk(delta, lp, None).to_string()), now));
                 added += 1;
+                if is_urgent {
+                    urgent = true;
+                    urgent_prefix_len = Some(pending.len());
+                }
             }
             if let Some(lp) = step_lp.take() {
                 pending.push_back((Event::default().data(chunk(json!({}), lp, None).to_string()), now));
                 added += 1;
             }
-            (added, urgent)
+            (added, urgent, urgent_prefix_len)
         };
         loop {
             if let Some(end) = finished.take() {
@@ -2352,13 +2397,17 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                 }
                 continue;
             }
-            if !pending.is_empty() && tokio::time::Instant::now() >= next_send {
+            // Due-sender priority: if the front event's deadline has already passed (or urgent prefix active), send it before polling gen.
+            if !pending.is_empty() && (urgent_prefix.active() || tokio::time::Instant::now() >= next_send) {
                 if let Some((ev, _)) = pending.pop_front() {
                     if tx.send(ev).await.is_err() {
                         return;
                     }
-                    last_send = Some(tokio::time::Instant::now());
-                    if let Some((_, front_ts)) = pending.front() {
+                    let sent_at = tokio::time::Instant::now();
+                    last_send = Some(sent_at);
+                    if urgent_prefix.on_sent() {
+                        next_send = sent_at;
+                    } else if let Some((_, front_ts)) = pending.front() {
                         next_send = compute_deadline(*front_ts, pending.len(), last_send, step_ema_ms, burst_ema);
                     }
                     continue;
@@ -2372,15 +2421,21 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                         if tx.send(ev).await.is_err() {
                             return;
                         }
-                        last_send = Some(tokio::time::Instant::now());
-                        if let Some((_, front_ts)) = pending.front() {
+                        let sent_at = tokio::time::Instant::now();
+                        last_send = Some(sent_at);
+                        if urgent_prefix.on_sent() {
+                            next_send = sent_at;
+                        } else if let Some((_, front_ts)) = pending.front() {
                             next_send = compute_deadline(*front_ts, pending.len(), last_send, step_ema_ms, burst_ema);
                         }
                     }
                 }
                 end = gen.next(&mut out, &mut out_lp) => {
                     let now = tokio::time::Instant::now();
-                    let (added, urgent) = push_deltas(&mut out, &mut out_lp, now, &mut pending);
+                    let (added, urgent, urgent_prefix_len) = push_deltas(&mut out, &mut out_lp, now, &mut pending);
+                    if let Some(prefix_len) = urgent_prefix_len {
+                        urgent_prefix.mark_prefix(prefix_len);
+                    }
                     if added > 0 {
                         match last_step_at {
                             Some(prev) => {
@@ -2403,7 +2458,8 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                                 cur_burst = added as f64;
                             }
                         }
-                        if last_send.is_none() || urgent {
+                        if last_send.is_none() || urgent || urgent_prefix.active() {
+                            // FIFO urgent flush: flush all queued events up to and including urgent start.
                             next_send = now;
                         } else if let Some((_, front_ts)) = pending.front() {
                             next_send = compute_deadline(*front_ts, pending.len(), last_send, step_ema_ms, burst_ema);
@@ -3227,6 +3283,33 @@ pub(crate) mod tests {
             assert_eq!(sse_pace_ms(19.0, cap), cap.min(19.0));
             assert_eq!(sse_pace_ms(50.0, cap), cap);
         }
+    }
+
+    #[test]
+    fn sse_urgent_prefix_flushes_fifo_prefix_up_to_tool_start() {
+        // Default on; toggleable via "0" / "false".
+        assert!(parse_env_bool_default_on(None));
+        assert!(parse_env_bool_default_on(Some("1")));
+        assert!(!parse_env_bool_default_on(Some("0")));
+        assert!(!parse_env_bool_default_on(Some("false")));
+
+        // Queue has 2 content deltas + 1 ToolCallStart (len 3) + 1 trailing ToolCallArgs (len 4).
+        // Enabled urgent prefix marks len 3: first 3 sends flush immediately, 4th resumes pacing.
+        let mut up = UrgentPrefix::new(true);
+        assert!(!up.active());
+        up.mark_prefix(3);
+        assert!(up.active());
+        assert!(up.on_sent());  // sent #1 (content 0), 2 left
+        assert!(up.on_sent());  // sent #2 (content 1), 1 left
+        assert!(!up.on_sent()); // sent #3 (ToolCallStart), 0 left -> resume pacing for #4
+        assert!(!up.active());
+        assert!(!up.on_sent()); // saturates at 0
+
+        // Disabled (DSGB10_SSE_URGENT_PREFIX=0): never activates multi-event prefix flush.
+        let mut off = UrgentPrefix::new(false);
+        off.mark_prefix(3);
+        assert!(!off.active());
+        assert!(!off.on_sent());
     }
 
     #[test]

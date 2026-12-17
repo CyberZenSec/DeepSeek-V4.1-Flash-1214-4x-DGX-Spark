@@ -167,13 +167,16 @@ struct DecodeEnd {
   int gate_n = 0;
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) at the end: the next slice's start
   int copy_steps = 0, copy_rows = 0, copy_acc = 0;  // copy drafts: steps with them, their drafts, the accepted ones
+  int pause_drained = 0, pause_discarded = 0;
   void gate(float t) {
     gate_min = gate_n ? std::min(gate_min, t) : t, gate_max = gate_n ? std::max(gate_max, t) : t;
     gate_sum += t, ++gate_n;
   }
 };
 using OnSample = std::function<void(int i, const model::SampleOut& o, int row)>;  // tok_{i+1} is o.row[row]
-DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample& on);
+using OnStepFlush = std::function<void()>;
+DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample& on,
+                      const OnStepFlush& on_flush = nullptr);
 // The threshold the loop gives a spec step: c.spec_thresh, or lambda * dC with lambda the tokens per ms
 // of the steps so far (their emitted tokens over their modelled times, spec_cost; the same on every rank).
 // With the other gates, lambda itself, the steps' times modelled by spec_row_ms (kGateRatio ignores it).
@@ -214,8 +217,10 @@ inline int32_t guard_step(int32_t g, int32_t t) {
   else if (t == 128822 || t == 1) g &= ~2;
   return g;
 }
+constexpr uint64_t kCtlCancel = 1ull;
 constexpr uint64_t kCtlPauseHi = 1ull << 63;
 inline bool ctl_any(const model::SampleOut& o) { return (o.ctl | o.ctl_hi) != 0; }
+inline bool ctl_cancel(const model::SampleOut& o) { return (o.ctl & kCtlCancel) != 0; }
 inline bool ctl_slot(const model::SampleOut& o, int slot) {
   return slot < 64 ? ((o.ctl & (1ull << slot)) != 0) : ((o.ctl_hi & (1ull << (slot - 64))) != 0);
 }
@@ -264,15 +269,17 @@ struct SpecBatchStats {
   int emitted = 0;  // tokens emitted, every entry's
   double gpu_ms[model::kMaxRows + 1] = {};  // the steps' GPU ms by their rows, summed (past the first few)
   int gpu_n[model::kMaxRows + 1] = {};
+  int pause_drained = 0, pause_discarded = 0, kv_retire = 0;
 };
 // Copy drafts (server/copy.h, DSGB10_COPY=1): every entry whose reply repeats its prompt (or its prediction) offers
 // the device a copy window per step. solo (decode_loop's use, one entry): the control word ends the entry as it ends
-// the speculative loop (any bit: kEndCancel), and after `solo` steps without a copy the entry ends with kEndSwitch;
-// ext: its copy state, kept by the caller.
+// the speculative loop (kCtlCancel: kEndCancel; kCtlPauseHi: kEndPause), and after `solo` steps without a copy the
+// entry ends with kEndSwitch; ext: its copy state, kept by the caller.
 struct CopySrc;
+using OnBatchFlush = std::function<void(int k)>;
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st = nullptr, CopySrc* ext = nullptr,
-                                       int solo = 0);
+                                       int solo = 0, const OnBatchFlush& on_flush = nullptr);
 
 // Host timeline of the last decode loop (diagnostics): per step, when its sample arrived, when the
 // next step's Engram lookups were submitted, and when the step after was launched.
