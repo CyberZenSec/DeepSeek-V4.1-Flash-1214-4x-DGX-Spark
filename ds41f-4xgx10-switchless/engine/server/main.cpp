@@ -440,7 +440,8 @@ Args parse(int argc, char** argv) {
       if (v == "thresh") a.spec_gate = model::ops::kGateThresh;
       else if (v == "ratio") a.spec_gate = model::ops::kGateRatio;
       else if (v == "marginal") a.spec_gate = model::ops::kGateMarginal;
-      else die("--spec-gate takes thresh, ratio or marginal");
+      else if (v == "net") a.spec_gate = model::ops::kGateNet;
+      else die("--spec-gate takes thresh, ratio, marginal or net");
     }
     else if (s == "--spec-row-ms") {
       const std::string v = val();
@@ -550,7 +551,13 @@ uint64_t run_id(const Args& a) {
   if (!a.no_engram) file(a.hashmap), file(a.shard[0]), file(a.shard[1]);
   const int64_t o[] = {a.max_ctx, a.exact, a.spec, a.draft_fp8, a.prefill_rows, a.small_rows, a.snap_every,
                        a.no_engram, a.layers, a.first, (int64_t)a.ring_cap, a.draft_head4, a.draft_markov8};
-  return keepfile::fnv(o, sizeof o, h);
+  h = keepfile::fnv(o, sizeof o, h);
+  // Hash opt-in DSGB10_NON_BOS_GUARD only when enabled so existing kept KV state stays compatible when off.
+  if (const char* v = std::getenv("DSGB10_NON_BOS_GUARD"); v && std::atoi(v) != 0) {
+    static constexpr char k[] = "DSGB10_NON_BOS_GUARD=1";
+    h = keepfile::fnv(k, sizeof k - 1, h);
+  }
+  return h;
 }
 
 // /proc/meminfo's MemAvailable (free pages and the page cache the kernel can reclaim), bytes
@@ -899,6 +906,7 @@ int main(int argc, char** argv) {
     std::printf("  verify-length gate (%s): mean %.3f, min %.3f, max %.3f over %d steps\n",
                 a.spec_gate == model::ops::kGateRatio      ? "ratio; lambda, tokens per ms"
                 : a.spec_gate == model::ops::kGateMarginal ? "marginal; lambda, tokens per ms"
+                : a.spec_gate == model::ops::kGateNet      ? "net; lambda, tokens per ms"
                                                            : "lambda * dC",
                 e.gate_sum / std::max(1, e.gate_n), e.gate_min, e.gate_max, e.gate_n);
     std::printf("  spec step GPU ms (rows, draft pass) by rows:");

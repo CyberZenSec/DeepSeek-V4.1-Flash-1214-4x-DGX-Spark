@@ -68,6 +68,8 @@ struct LayerW {
   uint8_t *gate_8 = nullptr, *gate_8s = nullptr;  // Wave 5C: FP8 L1 decode router gate (DSGB10_DEC_GATE=1, L2..38)
   const float* gate_bias = nullptr;
   const float* gate_bias_vl = nullptr;  // vision: image-span rows' selection bias (nullptr: the file lacks it)
+  float* gate_bias_non_bos = nullptr;     // DSGB10_NON_BOS_GUARD=1: gate_bias with 22 BOS-spine experts set to -10000
+  float* gate_bias_vl_non_bos = nullptr;  // DSGB10_NON_BOS_GUARD=1: masked gate_bias_vl (nullptr if no VL bias)
   dsk::MoeWeights moe{};
   // mHC: the full projections [24][20480] (all-gathered at bind), base [24], scale [3]
   float* hc_fn[2] = {};

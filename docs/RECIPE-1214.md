@@ -19,7 +19,7 @@ PICO_FRONT_EXTRA="--thinking --effort 25 --max-image-rows 80000 --max-image-rows
 MS_SET="HOST_WFE=7 PREFILL_INTERLEAVE=2"
 ```
 
-> **Why `PROFILE=balanced` is now the default:** Combines exact FP8 low-concurrency decode (`DEC_FP4=0`, `DEC_GATE=0`) and exact FP8 wide (`WIDE_FP4=0`) with MiaAI-Lab's lossless-accuracy **`OEA=4,12,9`** (keeps top-4 experts exact, `THINK_OEA=4,12`, `FQ_RENORM=0`), Wave 12's **`15.6–15.9K tok/s`** cold prefill, exact-FP8 `--spec-row-ms` + `cfmlp_wave12.bin` ratio draft gate, `--top-p 0.95` default sampling, and **PR #37 Engram `iowq_affinity`** (which cut `c=8..32` TTFT by **3.6–4.4×**). Scored **`5/10` (`50.0%`) full pass, `83.2%` macro, and `287/300` (`95.7%`) micro sub-tests** (`0` timeouts, `0` exceptions, `44.8m` avg wall, `99.05%` KV cache hit) on the full 10-task Terminal-Bench 4.1 slice — beating `PROFILE=lossless` (`3/10`, `74.1%` macro, `269/300` micro, `52.2m` avg) with **`0` tasks regressed**, plus **`159/164` (`96.95%`) HumanEval-164 at `c=16` (`343–358.6 tok/s`)** and **`131/134` (`97.76%` strict / `132/134` `98.51%` exact) MATH-500 Level 5 at `c=16` (`358.2 tok/s`, `0/134` length cuts)** while running **`+25–54%` faster at `c=1`**, **`+37–66%` faster at `c=8..16`**, **`+47%` faster at `c=32`**, **`856–921 tok/s` at `c=64`**, and **`+35%` faster on cold prefill (`15.6–15.9K tok/s`)**. Set `PROFILE=lossless` if you need strict `0.0000` KL bit-exactness at `c≥8`, or `PROFILE=max-speed` for maximum raw synthetic throughput.
+> **Why `PROFILE=balanced` is now the default:** Combines exact FP8 low-concurrency decode (`DEC_FP4=0`, `DEC_GATE=0`) and exact FP8 wide (`WIDE_FP4=0`) with MiaAI-Lab's lossless-accuracy **`OEA=4,12,9`** (keeps top-4 experts exact, `THINK_OEA=4,12`, `FQ_RENORM=0`), Wave 12's **`15.6–15.9K tok/s`** cold prefill, exact-FP8 `--spec-row-ms` + `cfmlp_wave12.bin` ratio draft gate, `--top-p 0.95` default sampling, and **PR #37 Engram `iowq_affinity`** (which cut `c=8..32` TTFT by **3.6–4.4×**). Scored **`5/10` (`50.0%`) full pass, `83.2%` macro, and `287/300` (`95.7%`) micro sub-tests** (`0` timeouts, `0` exceptions, `44.8m` avg wall, `99.05%` KV cache hit) on the full 10-task Terminal-Bench 4.1 slice — beating `PROFILE=lossless` (`3/10`, `74.1%` macro, `269/300` micro, `52.2m` avg) with **`0` tasks regressed**, plus **`160/164` (`97.56%`) HumanEval-164 at `c=16`** (`159–160/164`, `337–358.6 tok/s`, with `DSGB10_NON_BOS_GUARD=1`) and **`131/134` (`97.76%` strict / `132/134` `98.51%` exact) MATH-500 Level 5 at `c=16` (`358.2 tok/s`, `0/134` length cuts)** while running **`+25–54%` faster at `c=1`**, **`+37–66%` faster at `c=8..16`**, **`+47%` faster at `c=32`**, **`870–929 tok/s` at `c=64`**, and **`+35%` faster on cold prefill (`15.6–15.9K tok/s`)**. Set `PROFILE=lossless` if you need strict `0.0000` KL bit-exactness at `c≥8`, or `PROFILE=max-speed` for maximum raw synthetic throughput.
 
 ### Model, Quantization & Memory Footprint
 - **Checkpoint:** `deepseek-ai/DeepSeek-V4.1-Flash-1214` (40 layers, 384 routed MoE experts + 1 shared, top-6 active, 64 attention heads, 4 KV-source layers `[2, 8, 14, 20]` with 2× compression + 128-tok SWA + TopK-512 sparse indexer, 2 Engram layers `[1, 14]`, 3-layer DSpark MTP block drafter, 32-layer Vision encoder).
@@ -35,12 +35,12 @@ Measured live on the default **`PROFILE=balanced`** stack (`DEC_FP4=0` exact FP8
 | Concurrency | Aggregate (`PROFILE=balanced`) | Per User | Median TTFT | vs `PROFILE=lossless` |
 |---:|---:|---:|---:|---:|
 | **`c=1`** | `104.0–119.0 tok/s` | `108.5–124.7 /u` *(Claude Code: `110–169`, `265` on `COPY=1`)* | `0.153–0.159 s` | `+19%` |
-| **`c=2`** | `138.8 tok/s` | `77.7 /u` | `0.332 s` | — |
+| **`c=2`** | **`148–155 tok/s`** | `79–81 /u` | `0.34 s` | — |
 | **`c=4`** | `214.6–217.1 tok/s` | `58.9–60.3 /u` | `0.390–0.460 s` | `+22%` |
 | **`c=8`** | `311.8–342.3 tok/s` | `48.7–49.6 /u` | `0.248–0.298 s` | `+37%` (`3.6×` lower TTFT) |
 | **`c=16`** | `486.7–555.0 tok/s` | `35.5–39.5 /u` | `0.392–0.400 s` | `+66%` (`3.9×` lower TTFT) |
 | **`c=32`** | **`663.3–691.2 tok/s`** | **`26.6–27.5 /u`** | **`0.628–0.666 s`** | **`+47%` (`4.4×` lower TTFT)** |
-| **`c=64`** | **`856.3 tok/s`** *(Think OFF: **`916–921 tok/s`**)* | **`15.6–16.4 /u`** | **`0.98 s`** *(OFF: **`0.88 s`**)* | **`64/64 ok` (sub-1s TTFT both modes)** |
+| **`c=64`** | **`856–870 tok/s`** *(Think OFF: **`921–929 tok/s`**)* | **`15.7–17.7 /u`** | **`0.98 s`** *(OFF: **`0.88 s`**)* | **`64/64 ok` (full 64-slot scale)** |
 
 Single-user reference modes: **`429.5 tok/s`** Copy/Code Edit (`T=0`, `DSGB10_COPY=1`), **`169.7 tok/s`** Fast Non-Thinking Chat (`thinking=false`), **`126.9 tok/s`** 10-task Coding median (`effort=25`, `T=0.6`), **`108.1 tok/s`** Thinking (`T=1.0`, `0` CJK leaks).
 
@@ -108,7 +108,7 @@ Key takeaways:
 
 ### Frontend (`dsfront`) & Vision
 - **PR #19 (Prompt/stream disconnect cancel):** Aborts in-flight prefill/decode immediately on client disconnect (`42,176`-token cold prompt cancelled in `555 ms` / `0` decode tokens).
-- **1214 `_Prompt` special-span protection & `StreamParser` control-token marking (`62063ea`):** Literal `<think>`, `</think>`, `<｜DSML｜...>` in code/diffs round-trip untouched via plain BPE (`67/67` `cargo test --lib` passing).
+- **1214 `_Prompt` special-span protection & `StreamParser` control-token marking (`62063ea`):** Literal `<think>`, `</think>`, `<｜DSML｜...>` in code/diffs round-trip untouched via plain BPE (`68/68` `cargo test --lib` passing, including `sse_pace_ms` clamp).
 - **Monotonic `EFFORT_LEVELS` (`13dfb9b`):** `none=0, minimal=1, low=25, medium=50, high=75, xhigh=90, ultra=95, max=100`.
 - **PR #11** (incremental DSML tool streaming) · **PR #2** (dual Prometheus `/metrics`) · **PR #21** (`LoopGuard` 512 threshold) · **PR #34** (`--max-tokens 0` follows full 1M context) · **Vision sidecar** (`kMaxImages=200`, `80K` image rows, `dsgx10-vision:v2` on `1214`, PR #18 startup warm-up, `1,024 MiB` host-RAM LRU span cache `--cache-mb 1024`, EXIF orientation `15a6170`, PR #13 truncated-JPEG recovery, `19/19` unit tests + `4/4` live E2E PASS).
 

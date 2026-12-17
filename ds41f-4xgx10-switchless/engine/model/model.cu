@@ -168,6 +168,13 @@ int wide_mt() {
   static const int v = getenv("DSGB10_WIDE_EXACT_MT") ? atoi(getenv("DSGB10_WIDE_EXACT_MT")) : 1;
   return v == 2 ? 2 : 1;
 }
+// DSGB10_TARGET_MT2=bits (0..3): enable mt=2 in Model::Impl::attention for outer R<=8 (kLowRows):
+//   bit 1: final wo_b (R=1..8, local copy of c8 with wk=16)
+//   bit 2: final fused q_norm + wq_b (R=2..8, local copy of c8k with wk=8)
+int target_mt2() {
+  static const int v = getenv("DSGB10_TARGET_MT2") ? atoi(getenv("DSGB10_TARGET_MT2")) : 3;
+  return v & 3;
+}
 // exact: DSGB10_NORM_EXACT=1: the separate RMSNorm launches of a 9..64-row step (attn_norm, q_norm, ffn_norm) add each
 // row's squares in the order of the fused kernels a step of at most 8 rows runs (their thread count), so a row's normed
 // input has the same bits in a step of any size. 0 / unset: D / 8 threads, as before (the 1/rms may differ in its last
@@ -553,6 +560,53 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       if (const dsw::DeviceTensor* vl = wf.find(p + "ffn.gate.bias_vl"))  // vision (prefill of image spans only)
         if (vl->dtype == DType::F32 && vl->ndim == 1 && vl->shape[0] == kExperts)
           w.gate_bias_vl = reinterpret_cast<const float*>(vl->data);
+      // DSGB10_NON_BOS_GUARD=1 (opt-in; sgl-project/sglang#58929): mask the 22 BOS-spine massive-activation experts
+      // across 19 layers (L15..L37, L36 E370 excluded) with -10000 for non-BOS tokens while keeping pos == 0 (BOS)
+      // bitwise untouched. Strictly scoped to DeepSeek-V4.1-Flash-1214 (40 layers, 384 experts).
+      static const bool non_bos_guard =
+          std::getenv("DSGB10_NON_BOS_GUARD") && std::atoi(std::getenv("DSGB10_NON_BOS_GUARD")) != 0;
+      if (non_bos_guard && kLayers == 40 && kExperts == 384) {
+        auto mask_for = [](int layer) -> std::vector<int> {
+          switch (layer) {
+            case 15: return {355};
+            case 16: return {3};
+            case 18: return {147};
+            case 20: return {180};
+            case 21: return {320};
+            case 22: return {121};
+            case 23: return {268};
+            case 24: return {339};
+            case 25: return {244};
+            case 26: return {170};
+            case 27: return {223};
+            case 28: return {7};
+            case 29: return {18, 243};
+            case 30: return {50};
+            case 31: return {370};
+            case 33: return {332};
+            case 34: return {344};
+            case 35: return {282, 316, 364};
+            case 37: return {290};
+            default: return {};
+          }
+        };
+        const auto exps = mask_for(L);
+        if (exps.size() > 0) {
+          auto make_masked = [&](const float* src) {
+            std::vector<float> host(kExperts);
+            CUDA_CHECK(cudaMemcpy(host.data(), src, (size_t)kExperts * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int e : exps) host[e] = -10000.0f;
+            float* dst = dalloc<float>(kExperts);
+            CUDA_CHECK(cudaMemcpy(dst, host.data(), (size_t)kExperts * sizeof(float), cudaMemcpyHostToDevice));
+            return dst;
+          };
+          w.gate_bias_non_bos = make_masked(w.gate_bias);
+          if (w.gate_bias_vl) w.gate_bias_vl_non_bos = make_masked(w.gate_bias_vl);
+          if (L == 15 && rank == 0)
+            std::fprintf(stderr,
+                         "router: DSGB10_NON_BOS_GUARD=1: masking 22 BOS-spine experts across 19 layers for non-BOS tokens\n");
+        }
+      }
     }
     {
       dsk::MoeWeights& m = w.moe;
@@ -1255,7 +1309,9 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy
     dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
   } else {
-    dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
+    dsk::GemvCfg cq = c8k;
+    if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;
+    dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st);
   }
   l2pf(3, L, R);
   join(sb);
@@ -1380,8 +1436,11 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     }
     if (R <= kDecodeRows && w.wob_4)
       dsk::gemv_mxf4(oq, os, R, w.wob_4, w.sob_4, kDim, kOPart, part, dsk::GemvCfg{1, 1, 8}, st);
-    else
-      dsk::gemv_fp8(oq, os, R, w.wob, w.sob, kDim, kOPart, part, c8, st);
+    else {
+      dsk::GemvCfg cb = c8;
+      if ((target_mt2() & 1) && R >= 1 && R <= dsk::kLowRows) cb.mt = 2;
+      dsk::gemv_fp8(oq, os, R, w.wob, w.sob, kDim, kOPart, part, cb, st);
+    }
   }
   l2pf(4, L, R);
   join(sa);
@@ -1504,6 +1563,9 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   const bool wide = R > kDecodeRows;
   const int wx = wide ? wide_exact() : 0;
   const int* osess = oea_solo() ? nullptr : in_d->sess;  // exact: no re-routing of one session's rows
+  const float* gb = w.gate_bias_non_bos ? w.gate_bias_non_bos : w.gate_bias;
+  const float* gb_bos = w.gate_bias_non_bos ? w.gate_bias : nullptr;
+  const int32_t* gb_pos = w.gate_bias_non_bos ? in_d->pos : nullptr;
   const bool fqx = (fq_exact_layers() >> L) & 1ull;  // fq: this layer routes exactly (no re-routing, no pruning)
   dsk::g_fq_exact_moe = fqx;
   const int lx = R > dsk::kLowRows && !wide ? r16_exact() : 0;
@@ -1525,7 +1587,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
     if (wide) dsk::gemm_bf16_p(y, R, w.gate, kExperts, kDim, gl, st);
     else dsk::gemv_bf16(y, R, w.gate, kExperts, kDim, gl, nullptr, cgate, false, st);
-    dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
+    dsk::router_topk(gl, gb, R, kExperts, ridx, rwts, kRouteScale, st, gb_bos, gb_pos);
     bf16* shout = dsk::moe_prefill_shout(moe_pws, R, kExperts);
     loop_shared_expert(L, R, y, yq, ys, shout, *ll, false, 0, 0, R);
     dsk::MoePCfg mc;
@@ -1577,10 +1639,10 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       return std::make_pair(k0, kp);
     }();
     if (oea.first > 0 && !fqx)
-      dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, oea.first, oea.second, st, osess,
-                           &in_d->rows, in_d->tokens, in_d->pos, in_d->slot, dsml_state, kMaxUnits);
+      dsk::router_topk_oea(gl, gb, R, kExperts, ridx, rwts, kRouteScale, oea.first, oea.second, st, osess,
+                           &in_d->rows, in_d->tokens, in_d->pos, in_d->slot, dsml_state, kMaxUnits, gb_bos);
     else
-      dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
+      dsk::router_topk(gl, gb, R, kExperts, ridx, rwts, kRouteScale, st, gb_bos, gb_pos);
     dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq());
   } else if ((wx | lx) & 8) {  // exact: the decode MoE (its own top-6) in groups of 16 (wide) or 8 rows: each group reads its experts
     const int kDecodeRows = wide ? model::kDecodeRows : dsk::kLowRows;  // the group
@@ -1588,10 +1650,10 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       const int m = std::min(kDecodeRows, R - r0);
       dsk::MoeCfg mc{};
       mc.down = m == 1 ? 2 : 4;
-      dsk::moe_routed(yq + (size_t)r0 * kDim, ys + (size_t)r0 * (kDim / 32), m, gl + (size_t)r0 * kExperts, w.gate_bias, kExperts,
+      dsk::moe_routed(yq + (size_t)r0 * kDim, ys + (size_t)r0 * (kDim / 32), m, gl + (size_t)r0 * kExperts, gb, kExperts,
                       kRouteScale, w.moe, moe_ws, ymoe + (size_t)r0 * kDim, mc, st, ridx + (size_t)r0 * kTopK,
                       rwts + (size_t)r0 * kTopK, osess, &in_d->rows, r0, in_d->tokens, in_d->pos, in_d->slot,
-                      in_d->sess, dsml_state, kMaxUnits);
+                      in_d->sess, dsml_state, kMaxUnits, gb_bos, gb_pos ? gb_pos + r0 : nullptr);
     }
   } else if (wide) {
     // wide64: DSGB10_WIDE_OEA=K0,KP (default: DSGB10_OEA's K0,KP when that is set) re-routes the wide step's rows
@@ -1603,10 +1665,10 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       return std::make_pair(k0, kp);
     }();
     if (oea.first > 0 && !fqx)
-      dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, oea.first, oea.second, st, osess,
-                           &in_d->rows, in_d->tokens, in_d->pos, in_d->slot, dsml_state, kMaxUnits);
+      dsk::router_topk_oea(gl, gb, R, kExperts, ridx, rwts, kRouteScale, oea.first, oea.second, st, osess,
+                           &in_d->rows, in_d->tokens, in_d->pos, in_d->slot, dsml_state, kMaxUnits, gb_bos);
     else
-      dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
+      dsk::router_topk(gl, gb, R, kExperts, ridx, rwts, kRouteScale, st, gb_bos, gb_pos);
     static const int wide_pipe = [] {
       const char* e = getenv("DSGB10_WIDE_PIPE");
       int v = e ? atoi(e) : 2;
@@ -1677,8 +1739,8 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   } else {
     dsk::MoeCfg mc{};
     mc.down = R == 1 ? 2 : 4;
-    dsk::moe_routed(yq, ys, R, gl, w.gate_bias, kExperts, kRouteScale, w.moe, moe_ws, ymoe, mc, st, ridx, rwts, osess,
-                    &in_d->rows, 0, in_d->tokens, in_d->pos, in_d->slot, in_d->sess, dsml_state, kMaxUnits);
+    dsk::moe_routed(yq, ys, R, gl, gb, kExperts, kRouteScale, w.moe, moe_ws, ymoe, mc, st, ridx, rwts, osess,
+                    &in_d->rows, 0, in_d->tokens, in_d->pos, in_d->slot, in_d->sess, dsml_state, kMaxUnits, gb_bos, gb_pos);
   }
 ffn_after_moe:
   dsk::g_fq_exact_moe = false;

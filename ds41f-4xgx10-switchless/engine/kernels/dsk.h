@@ -229,13 +229,13 @@ void rmsnorm_1280_mxf4(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, fl
 // Router selection from fp32 logits [M][E] (E <= 512): scores sqrt(softplus(l)), top-6 of
 // scores + bias (descending), weights = scores / (sum + 1e-20) * route_scale.
 void router_topk(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale,
-                 cudaStream_t st);
+                 cudaStream_t st, const float* bias_bos = nullptr, const int32_t* pos = nullptr);
 // wide64: the same with batch-aware re-routing (moe_routed's DSGB10_OEA): every row keeps its top k0, its other
 // picks prefer the step's core (the union of every row's top k0) among its top kp. One CTA. Lossy.
 void router_topk_oea(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale, int k0,
                      int kp, cudaStream_t st, const int* sess = nullptr, const int* rows = nullptr,
                      const int32_t* tok = nullptr, const int32_t* pos = nullptr, const int32_t* slot = nullptr,
-                     const int32_t* state = nullptr, int max_units = 0);
+                     const int32_t* state = nullptr, int max_units = 0, const float* bias_bos = nullptr);
 // exact: sess / rows as moe_routed's oea_sess / oea_rows: a step of one session's rows gets router_topk's selection.
 
 // ---- MoE (routed MXFP4 experts + FP8 shared expert), per rank at TP=4: dim 5120, 576 intermediate
@@ -322,7 +322,8 @@ void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits
                 int* idx_out = nullptr, float* wts_out = nullptr, const int* oea_sess = nullptr,
                 const int* oea_rows = nullptr, int oea_row0 = 0, const int32_t* dsml_tokens = nullptr,
                 const int32_t* dsml_pos_in = nullptr, const int32_t* dsml_slot_in = nullptr,
-                const int32_t* dsml_sess_in = nullptr, const int32_t* dsml_state = nullptr, int dsml_max_units = 0);
+                const int32_t* dsml_sess_in = nullptr, const int32_t* dsml_state = nullptr, int dsml_max_units = 0,
+                const float* bias_bos = nullptr, const int32_t* pos = nullptr);
 // exact: oea_sess / oea_rows (device memory: the step's row -> session table [rows] and its row count, read when the
 // kernel runs): DSGB10_OEA's re-routing then applies only to a call whose rows (the step's rows oea_row0 ..) are of
 // two or more sessions. Null: to every call of MINROWS rows, as before.

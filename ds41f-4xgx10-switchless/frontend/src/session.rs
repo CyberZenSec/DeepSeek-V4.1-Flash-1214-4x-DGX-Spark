@@ -811,7 +811,8 @@ mod tests {
     fn literal_control_tokens_in_code_and_diffs_roundtrip_untouched() {
         use crate::encoding::{encode_messages_with_spans, EncodeOptions, Encoding, ThinkingMode, DSML, THINK_END, THINK_START};
         use serde_json::json;
-        let tok = Tokenizer::from_file(std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("dsgb10/ckpt-official/tokenizer.json"))
+        let home_tok = format!("{}/dsgb10/ckpt-official/tokenizer.json", std::env::var("HOME").unwrap_or_default());
+        let tok = Tokenizer::from_file(&home_tok)
             .or_else(|_| Tokenizer::from_file(TOKENIZER));
         let Ok(tok) = tok else { return };
 
@@ -917,7 +918,8 @@ mod tests {
 
     #[test]
     fn ablit_sessions_are_isolated_from_official() {
-        let tok = Tokenizer::from_file(std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("dsgb10/ckpt-official/tokenizer.json"))
+        let home_tok = format!("{}/dsgb10/ckpt-official/tokenizer.json", std::env::var("HOME").unwrap_or_default());
+        let tok = Tokenizer::from_file(&home_tok)
             .or_else(|_| Tokenizer::from_file(TOKENIZER));
         let Ok(tok) = tok else { return };
         let mut t = SessionTable::new(8, 1 << 20);

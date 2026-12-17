@@ -1,0 +1,32 @@
+{
+  "profile": "balanced (DEC_FP4=0, WIDE_FP4=0, OEA=4,12,9, FQ_RENORM=0, PR#37)",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "concurrency": 16,
+  "temperature": 0.0,
+  "thinking": false,
+  "max_tokens": 512,
+  "passed": 160,
+  "total": 164,
+  "pass_at_1_pct": 97.56,
+  "total_completion_tokens": 29894,
+  "total_wall_s": 88.66,
+  "aggregate_tok_s": 337.2,
+  "failed_tasks": [
+    {
+      "task_id": "HumanEval/130",
+      "error": "Traceback (most recent call last):\n  File \"<string>\", line 49, in <module>\n  File \"<string>\", line 35, in check\nAssertionError"
+    },
+    {
+      "task_id": "HumanEval/132",
+      "error": "Traceback (most recent call last):\n  File \"<string>\", line 48, in <module>\n  File \"<string>\", line 36, in check\nAssertionError"
+    },
+    {
+      "task_id": "HumanEval/140",
+      "error": "Traceback (most recent call last):\n  File \"<string>\", line 30, in <module>\n  File \"<string>\", line 25, in check\nAssertionError: This prints if this assert fails 4 (good for debugging!)"
+    },
+    {
+      "task_id": "HumanEval/145",
+      "error": "Traceback (most recent call last):\n  File \"<string>\", line 33, in <module>\n  File \"<string>\", line 21, in check\nAssertionError"
+    }
+  ]
+}

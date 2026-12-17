@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include "common/check.h"
+#include "model/batch_cost.h"
 #include "model/nvtx.h"
 #include "model/spec_batch.h"
 #include "server/copy.h"
@@ -216,11 +217,20 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     return e;
   }
   SpecRate rate{c.spec_tok, c.spec_ms};
+  static const int solo_net = std::getenv("DSGB10_SOLO_NET") ? std::atoi(std::getenv("DSGB10_SOLO_NET")) : 1;
+  static const float solo_lam_scale =
+      std::getenv("DSGB10_SOLO_LAMBDA_SCALE") ? (float)std::atof(std::getenv("DSGB10_SOLO_LAMBDA_SCALE")) : 0.95f;
+  Cmd c_eff = c;
+  if (solo_net > 0 && c_eff.spec_gate == model::ops::kGateThresh && c_eff.spec_thresh < 0) {
+    c_eff.spec_gate = solo_net == 1 ? model::ops::kGateNet
+                      : solo_net == 2 ? model::ops::kGateRatio
+                                      : model::ops::kGateMarginal;
+  }
   model::SpecCfg cfg;
-  cfg.max_drafts = c.spec_drafts;
+  cfg.max_drafts = c_eff.spec_drafts;
   cfg.pos_end = pos_end;
-  cfg.gate = c.spec_gate;
-  std::copy(c.spec_row_ms, c.spec_row_ms + model::ops::kDrafts + 1, cfg.step_ms);
+  cfg.gate = c_eff.spec_gate;
+  std::copy(c_eff.spec_row_ms, c_eff.spec_row_ms + model::ops::kDrafts + 1, cfg.step_ms);
   // c1fast: DSGB10_RELAX_THRESH=T: a greedy one-session decode verifies drafts while survival >= T (fixed), the gate
   // that pairs with DSGB10_RELAX's relaxed accept (sample.cu); sampled requests and batch steps keep the default gate
   static const float relax_thresh = [] {
@@ -235,7 +245,11 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   // stack4: DSGB10_CF_ALPHA=A scales the one-session gate's threshold (the confidence MLP's calibration differs from the
   // shipped head's; a threshold only decides which drafts are verified, never a token)
   static const float cf_alpha = getenv("DSGB10_CF_ALPHA") ? (float)atof(getenv("DSGB10_CF_ALPHA")) : 1.f;
-  auto gate_of = [&] { return rgate ? relax_thresh : rate.thresh(c) * cf_alpha; };
+  auto gate_of = [&] {
+    if (rgate) return relax_thresh;
+    const float sc = c_eff.spec_gate == model::ops::kGateNet ? solo_lam_scale : cf_alpha;
+    return rate.thresh(c_eff) * sc;
+  };
   auto verify = [&](int bound) {
     cfg.thresh = gate_of();
     e.gate(cfg.thresh);
@@ -325,7 +339,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     if (i > 4)  // the step before (done; past the graphs' captures): its GPU time by its rows
       e.gpu_ms[prev_rows] += m.gpu_ms(first + i - 1), ++e.gpu_n[prev_rows];
     prev_rows = o.step_rows;
-    rate.add(c, o.rows, o.step_rows);
+    rate.add(c_eff, o.rows, o.step_rows);
     e.spec_tok = rate.tok, e.spec_ms = rate.ms;
     // the tokens it emits, until a stop
     bool stop = false;
@@ -861,6 +875,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     bool copy = false;                     // copy drafts: it carries windows
     int rows[model::ops::kMaxSess] = {};   // each entry's rows as the host laid them out (0: not laid out)
     int ncopy[model::ops::kMaxSess] = {};  // of them, drafts from a copy window
+    int launch_S = 0;                      // active session count at launch (for active-S EMA)
+    bool ema_eligible = false;             // true when step has no KV-only retirees, copy windows, or 1-row bootstrap
   };
   std::deque<Step> q;  // launched, not yet waited for: the one running, then the one queued behind it
   auto on_now = [&](int k) { return live[k] && !(ending[k] && pend[k]); };
@@ -904,12 +920,20 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   // by their count; the first step given (one row per entry), the others verify steps (the rows the step
   // before chose), bound by their rows' last position at most: queued ahead, every draft of the step
   // before accepted and kD more rows after them.
+  // Persist deterministic aggregate rate estimates across resumes (keyed by active session count S in 1..16).
+  // Updated identically on all 4 ranks from deterministic step counts and model::kBatchCostUsV7.
+  static double g_btok[model::kBatchCostMaxSess + 1] = {};
+  static double g_bms[model::kBatchCostMaxSess + 1] = {};
   auto launch = [&](bool given, bool ahead) {
     model::SpecBatch b;
     Step s;
-    int S = 0, bound = 0, lim = INT32_MAX;
-    for (int k = 0; k < n; ++k)
-      if (on_now(k)) ++S;
+    int S = 0, act_live = 0, bound = 0, lim = INT32_MAX;
+    for (int k = 0; k < n; ++k) {
+      if (on_now(k)) {
+        ++S;
+        if (!ending[k]) ++act_live;
+      }
+    }
     // night T2/T4 (DSGB10_BUDGET=1): every entry may draft up to the rows left after one per entry, and the
     // device's gate keeps the step within kMaxRows by survival across the entries (lossless)
     static const bool budget = getenv("DSGB10_BUDGET") && atoi(getenv("DSGB10_BUDGET")) > 0;
@@ -925,6 +949,37 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     b.cfg.max_drafts = std::max(0, std::min(kD, c.spec_drafts));
     b.cfg.gate = c.spec_gate;
     std::copy(c.spec_row_ms, c.spec_row_ms + kD + 1, b.cfg.step_ms);
+    // v7 Bet 1: unified nonlinear S=2..16 & Wide64 allocator (DSGB10_BATCH_ALLOC_V7=1 default; 0 reverts to S<=5).
+    // Batches with S > kBatchCostMaxSess (17..126, WIDE_ROWS=256..640) bypass v7 and use the parallel wide-cost trimmer.
+    static const bool alloc_v7 = !getenv("DSGB10_BATCH_ALLOC_V7") || atoi(getenv("DSGB10_BATCH_ALLOC_V7")) != 0;
+    static const int batch_global = getenv("DSGB10_BATCH_GLOBAL") ? atoi(getenv("DSGB10_BATCH_GLOBAL")) : 2;
+    static const double batch_lam_scale = getenv("DSGB10_BATCH_LAM_SCALE") ? atof(getenv("DSGB10_BATCH_LAM_SCALE")) : 1.0;
+    static const bool batch_gate = !getenv("DSGB10_BATCH_GATE") || atoi(getenv("DSGB10_BATCH_GATE")) != 0;
+    static const double batch_dc = getenv("DSGB10_BATCH_DC") ? atof(getenv("DSGB10_BATCH_DC")) : 2.5;
+    const bool in_v7_range = S >= 2 && S <= model::kBatchCostMaxSess;
+    const bool use_global =
+        batch_global > 0 && budget && in_v7_range && !(c.spec_thresh >= 0.f) &&
+        (alloc_v7 || (S <= 5 && rows_cap <= model::kDecodeRows));
+    const bool use_batch_gate = batch_gate && in_v7_range && c.spec_gate == model::ops::kGateThresh && (alloc_v7 || S <= 5);
+    float agg_thresh = 0.f;
+    if (in_v7_range) {
+      const int S_idx = S;
+      const double btok_s = g_btok[S_idx];
+      const double bms_s = g_bms[S_idx];
+      const int r_seed = std::min({rows_cap, model::kBatchCostMaxRows, std::max(S_idx, S_idx * 2)});
+      const int b_seed = model::ops::spec_body(r_seed) + 1;
+      const double init_ms = (double)model::kBatchCostUsV7[S_idx][b_seed] / 1000.0;
+      const double cur_lam = bms_s > 0.0 ? (btok_s / bms_s) : ((S_idx * 1.6) / std::max(1.0, init_ms));
+      if (use_batch_gate) agg_thresh = std::clamp((float)(cur_lam * batch_dc), 0.18f, 0.72f);
+      if (use_global) {
+        b.global_r16 = batch_global;
+        const double lam_eff = std::clamp(cur_lam * batch_lam_scale, 0.02, 0.60);
+        b.lambda_q = (uint32_t)(lam_eff * 1000000.0 + 0.5);
+        const uint32_t max_us = alloc_v7 ? model::batch_max_step_us(S_idx) : 0u;
+        b.allowed_mask = model::batch_allowed_mask(S_idx, rows_cap, max_us);
+        std::memcpy(b.cost_us, model::kBatchCostUsV7[S_idx], sizeof(b.cost_us));
+      }
+    }
     static const bool relax_batch_on = getenv("DSGB10_RELAX_BATCH") && atoi(getenv("DSGB10_RELAX_BATCH")) > 0;
     static const float relax_bthresh = [] {
       const char* v = getenv("DSGB10_RELAX_BATCH_THRESH");
@@ -946,8 +1001,10 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       if (!b.on[k]) continue;
       const bool rb_ok = relax_batch_on && relax_bthresh >= 0.f &&
                          (!(e[k].sp.temperature > 0.f) || (relax_bmaxt > 0.f && e[k].sp.temperature <= relax_bmaxt));
-      float th = rb_ok ? relax_bthresh : rate[k].thresh(c);
-      if (!rb_ok && S >= wide_s && wide_thresh >= 0.f) th = std::min(th, wide_thresh);
+      float th = rb_ok ? relax_bthresh
+                 : (use_batch_gate && !(c.spec_thresh >= 0.f)) ? agg_thresh
+                                                               : rate[k].thresh(c);
+      if (!rb_ok && !use_global && S >= wide_s && wide_thresh >= 0.f) th = std::min(th, wide_thresh);
       b.thresh[k] = th;
       end[k].gate(b.thresh[k]);
       bound = std::max(bound, ahead ? nx[k].pos0 + run_rows[k] + kD : nx[k].pos0 + nx[k].rows - 1);
@@ -986,6 +1043,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     ++n_launch;
     b.pos_bound = std::min(bound, lim - 1);
     s.id = given ? m.launch_spec_batch(b) : m.launch_verify_batch(b);
+    s.launch_S = S;
+    s.ema_eligible = !given && !s.copy && (act_live == S) && S >= 2 && S <= model::kBatchCostMaxSess;
     s.late = !given;  // a given step's rows are the host's: launch_spec_batch looked them up
     q.push_back(s);
   };
@@ -1047,6 +1106,28 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       stats.gpu_ms[std::min(prev_R, model::kMaxRows)] += m.gpu_ms(prev_id), ++stats.gpu_n[std::min(prev_R, model::kMaxRows)];
     prev_id = s.id, prev_R = o.step_rows;
     ++stats.steps, stats.rows += o.step_rows;
+    if (s.ema_eligible && s.launch_S >= 2 && s.launch_S <= model::kBatchCostMaxSess) {
+      int act_s = 0, step_emit = 0;
+      for (int k = 0; k < n; ++k)
+        if (s.on[k] && !ending[k]) ++act_s, step_emit += o.sess_rows[k];
+      if (act_s == s.launch_S && o.step_rows >= 1 && o.step_rows <= model::kBatchCostMaxRows) {
+        const int S_idx = act_s;
+        const int b_idx = model::ops::spec_body(o.step_rows) + 1;
+        if (b_idx >= 1 && b_idx < model::kBatchCostBuckets && model::kBatchCostUsV7[S_idx][b_idx] > 0) {
+          const double est_ms = (double)model::kBatchCostUsV7[S_idx][b_idx] / 1000.0;
+          double& btok_s = g_btok[S_idx];
+          double& bms_s = g_bms[S_idx];
+          if (bms_s == 0.0) {
+            btok_s = (double)step_emit;
+            bms_s = est_ms;
+          } else {
+            constexpr double a = 1.0 / 16.0;
+            btok_s += a * ((double)step_emit - btok_s);
+            bms_s += a * (est_ms - bms_s);
+          }
+        }
+      }
+    }
     for (int k = 0; k < n; ++k) {
       if (!s.on[k]) continue;
       DecodeEnd& d = end[k];

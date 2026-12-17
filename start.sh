@@ -16,10 +16,14 @@ SRC="$ROOT/ds41f-4xgx10-switchless"
 ENV_PROFILE="${PROFILE:-}"
 ENV_PICO_EXTRA="${PICO_EXTRA:-}"
 ENV_CF_MLP_FILE="${CF_MLP_FILE:-}"
+ENV_MAX_TOKENS="${MAX_TOKENS:-}"
+ENV_NON_BOS_GUARD="${NON_BOS_GUARD:-}"
 [ -f "$ROOT/.env" ] && source "$ROOT/.env"
 [ -n "$ENV_PROFILE" ] && PROFILE="$ENV_PROFILE"
 [ -n "$ENV_PICO_EXTRA" ] && PICO_EXTRA="$ENV_PICO_EXTRA"
 [ -n "$ENV_CF_MLP_FILE" ] && CF_MLP_FILE="$ENV_CF_MLP_FILE"
+[ -n "$ENV_MAX_TOKENS" ] && MAX_TOKENS="$ENV_MAX_TOKENS"
+[ -n "$ENV_NON_BOS_GUARD" ] && NON_BOS_GUARD="$ENV_NON_BOS_GUARD"
 
 PROFILE="${PROFILE:-balanced}"
 MS_DROP="${MS_DROP:-}"   # fast-quality: groups of approximations to leave out (see the profile below)
@@ -38,6 +42,7 @@ LOOP_ADAPTER_DIR="${LOOP_ADAPTER_DIR:-$DATA_DIR/adapters/r5a/checkpoints/r5a-000
 ABLIT_OVERLAY_DIR="${ABLIT_OVERLAY_DIR:-$DATA_DIR/ckpt-ablit-overlay-1214-a4.0}"
 ABLIT_ALIAS="${ABLIT_ALIAS:-a4.0}"
 MAX_CTX="${MAX_CTX:-1048576}"
+MAX_TOKENS="${MAX_TOKENS:-262144}"
 SLOTS="${SLOTS:-126}"
 BIG_SLOTS="${BIG_SLOTS:-1}"
 KV_UNITS="${KV_UNITS:-0}"
@@ -51,6 +56,7 @@ fi
 ATTIC="${ATTIC:-auto}"
 SPARK_ATTIC_SOCK="${SPARK_ATTIC_SOCK:-/run/spark-attic/attic.sock}"
 SPARK_ATTIC_KEY_FILE="${SPARK_ATTIC_KEY_FILE:-/etc/spark-attic/key}"
+NON_BOS_GUARD="${NON_BOS_GUARD:-1}"
 # Local additions (.env): the chat encoding (1017, or v41 for the first DeepSeek-V4.1-Flash release),
 # another tokenizer file, and more dsfront arguments (e.g. --thinking --effort 25).
 ENCODING="${ENCODING:-1017}"
@@ -240,6 +246,9 @@ case "$PROFILE" in
       "--setenv" "DSGB10_THINK_EXACT_WIDE_MAXR=0"
       "--setenv" "DSGB10_OEA=4,12,9"
       "--setenv" "DSGB10_FQ_RENORM=0"
+      "--setenv" "DSGB10_BATCH_ALLOC_V7=0"
+      "--setenv" "DSGB10_BATCH_GLOBAL=0"
+      "--setenv" "DSGB10_BATCH_GATE=0"
       "--setenv" "DSGB10_PREFILL_INTERLEAVE=2"
       "--setenv" "DSGB10_PREFILL_INTERLEAVE_ROWS=1088"
     )
@@ -268,6 +277,12 @@ else
   ARGS+=("--setenv" "SPARK_ATTIC=1" "--setenv" "SPARK_ATTIC_SOCK=$SPARK_ATTIC_SOCK" "--setenv" "SPARK_ATTIC_KEY_FILE=$SPARK_ATTIC_KEY_FILE")
 fi
 
+if [ "$NON_BOS_GUARD" = "1" ]; then
+  ARGS+=("--setenv" "DSGB10_NON_BOS_GUARD=1")
+else
+  ARGS+=("--setenv" "DSGB10_NON_BOS_GUARD=0")
+fi
+
 # Local addition: MS_SET="NAME=VALUE ..." (from .env or the environment) sets more engine variables after the
 # profile's own; the engine takes the last value of a variable. Example: MS_SET="THINK_EXACT=7".
 for kv in ${MS_SET:-}; do ARGS+=("--setenv" "DSGB10_${kv#DSGB10_}"); done
@@ -293,10 +308,10 @@ export DSGB10_ADDR="$LISTEN_ADDR"
 export DSGB10_PORT="$LISTEN_PORT"
 export DSGB10_KEY_FILE="$API_KEY_FILE"
 export DSGB10_ENGINE_ARGS="${ARGS[*]} ${PICO_EXTRA:-}"
-export DSGB10_FRONT_ARGS="--tokenizer $TOKENIZER --model-name $MODEL_NAME --encoding $ENCODING --prediction --max-image-rows-in-flight 40000 --top-p 0.95 --thinking-reserve 8192 --thinking-reserve-min 2048 $FRONT_LOOP_ARGS $FRONT_ABLIT_ARGS ${PICO_FRONT_EXTRA:-}"
+export DSGB10_FRONT_ARGS="--tokenizer $TOKENIZER --model-name $MODEL_NAME --encoding $ENCODING --max-tokens $MAX_TOKENS --prediction --max-image-rows-in-flight 40000 --top-p 0.95 --thinking-reserve 8192 --thinking-reserve-min 2048 $FRONT_LOOP_ARGS $FRONT_ABLIT_ARGS ${PICO_FRONT_EXTRA:-}"
 [ "$ENABLE_VISION" = "1" ] && DSGB10_FRONT_ARGS="$DSGB10_FRONT_ARGS --vision-addr 127.0.0.1:$VISION_PORT"
 [ -n "$FRONT_EXTRA" ] && DSGB10_FRONT_ARGS="$DSGB10_FRONT_ARGS $FRONT_EXTRA"
 
-echo "Starting Pico v2 (spark-max) | profile=$PROFILE${MS_DROP:+ without: $MS_DROP}${MS_SET:+ set: $MS_SET} | hairpin=$USE_HAIRPIN | port=$LISTEN_PORT | encoding=$ENCODING | slots=$SLOTS/$([ "${KV_UNITS:-0}" -gt 0 ] && echo "kv=$KV_UNITS" || echo "big=$BIG_SLOTS")"
+echo "Starting Pico v2 (spark-max) | profile=$PROFILE${MS_DROP:+ without: $MS_DROP}${MS_SET:+ set: $MS_SET} | hairpin=$USE_HAIRPIN | non_bos_guard=$NON_BOS_GUARD | port=$LISTEN_PORT | encoding=$ENCODING | max_tokens=$MAX_TOKENS | slots=$SLOTS/$([ "${KV_UNITS:-0}" -gt 0 ] && echo "kv=$KV_UNITS" || echo "big=$BIG_SLOTS")"
 cd "$SRC"
 exec engine/server/service.sh start

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <ctime>
 
+#include "model/batch_cost.h"
 #include "model/nvtx.h"
 #include "model/prefill.h"
 #include "model/spec_batch.h"
@@ -146,8 +147,12 @@ __global__ void k_mh_dump(const uint16_t* mh, const ops::StepIn* in, uint16_t* b
 
 // blk7 (DSGB10_DRAFT_DYN=L): which draft pass this step runs: the long block after a step that accepted at least L
 // drafts (the text is being predicted well), else the model's own 5 rows.
-__global__ void k_spec_dyn(const ops::SpecState* ss, cudaGraphConditionalHandle h, int L) {
-  if (threadIdx.x == 0) cudaGraphSetConditional(h, ss->count - 1 >= L ? 1u : 0u);
+__global__ void k_spec_dyn(ops::SpecState* ss, cudaGraphConditionalHandle h, int L, int lo_nd, int hi_nd) {
+  if (threadIdx.x == 0) {
+    const bool use_hi = ss->count - 1 >= L;
+    ss->actual_nd = use_hi ? hi_nd : lo_nd;
+    cudaGraphSetConditional(h, use_hi ? 1u : 0u);
+  }
 }
 
 // After the draft pass: the drafts the next step verifies, by the gate (ops.h; at most max_drafts, its
@@ -157,7 +162,8 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
   if (threadIdx.x != 0) return;
   ops::SampleOut& o = outs[in->step % ops::kOutSlots];
   const int P = ss->pos0 + ss->count;
-  const int maxk = min(min(ops::kDrafts, in->max_drafts), in->pos_end - 1 - P);
+  const int nd_cap = ss->actual_nd > 0 ? ss->actual_nd : ops::kDrafts;
+  const int maxk = max(0, min(min(min(ops::kDrafts, in->max_drafts), nd_cap), in->pos_end - 1 - P));
   float eff_thresh = in->thresh;
   if (dsml_state && think_thresh > eff_thresh) {
     const int u = min(max(in->slot[0], 0), kMaxUnits - 1);
@@ -175,6 +181,20 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
     }
   } else if (in->gate == ops::kGateMarginal) {
     while (k < maxk && surv[k] >= eff_thresh * (in->step_ms[k + 1] - in->step_ms[k])) ++k;
+  } else if (in->gate == ops::kGateNet) {
+    const float lam = in->thresh;
+    float e = 1.f;
+    float best_net = e - lam * in->step_ms[0];
+    float prev_v = 1.f;
+    for (int n = 1; n <= maxk; ++n) {
+      float v = surv[n - 1];
+      if (!(v >= 0.f)) v = 0.f;
+      if (v > prev_v) v = prev_v;
+      prev_v = v;
+      e += v;
+      const float net = e - lam * in->step_ms[n];
+      if (net > best_net) best_net = net, k = n;
+    }
   } else {
     while (k < maxk && surv[k] >= eff_thresh) ++k;
   }
@@ -308,14 +328,17 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
                                       const float* surv0, int surv_stride, ops::SampleOut* outs) {
   const int k = threadIdx.x;
   __shared__ int sn[ops::kMaxSess];
+  __shared__ int smaxk[ops::kMaxSess];
   __shared__ float ssv[ops::kMaxSess][ops::kDrafts];
+  __shared__ uint32_t svq[ops::kMaxSess][ops::kDrafts];
   const bool on = k < ops::kMaxSess && k < in->nsess && in->sess_on[k];
   int n = 0;
+  int maxk = 0;
   if (on) {
     const float* surv = surv0 + k * surv_stride;
     const ops::SpecState& s = ss[k];
     const int P = s.pos0 + s.count;
-    const int maxk = min(min(ops::kDrafts, in->scap[k]), in->spos_end[k] - 1 - P);
+    maxk = max(0, min(min(ops::kDrafts, in->scap[k]), in->spos_end[k] - 1 - P));
     const float thresh = in->sthresh[k];
     if (in->gate == ops::kGateRatio) {
       float e = 1.f, best = 1.f / in->step_ms[0];
@@ -326,19 +349,113 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
       }
     } else if (in->gate == ops::kGateMarginal) {
       while (n < maxk && surv[n] >= thresh * (in->step_ms[n + 1] - in->step_ms[n])) ++n;
+    } else if (in->gate == ops::kGateNet) {
+      const float lam = thresh;
+      float e = 1.f;
+      float best_net = e - lam * in->step_ms[0];
+      float prev_v = 1.f;
+      for (int j = 1; j <= maxk; ++j) {
+        float v = surv[j - 1];
+        if (!(v >= 0.f)) v = 0.f;
+        if (v > prev_v) v = prev_v;
+        prev_v = v;
+        e += v;
+        const float net = e - lam * in->step_ms[j];
+        if (net > best_net) best_net = net, n = j;
+      }
     } else {
       while (n < maxk && surv[n] >= thresh) ++n;
     }
-    for (int j = 0; j < ops::kDrafts; ++j) ssv[k][j] = surv[j];
+    uint32_t prev_q = 1000000u;
+    bool bad = false;
+    for (int j = 0; j < ops::kDrafts; ++j) {
+      const float v = maxk > 0 ? surv[j] : 0.f;
+      ssv[k][j] = v;
+      if (bad || j >= maxk || !isfinite(v)) {
+        bad = true;
+        svq[k][j] = 0u;
+      } else {
+        const float vc = v < 0.f ? 0.f : (v > 1.f ? 1.f : v);
+        uint32_t qv = (uint32_t)llrintf(vc * 1000000.f);
+        if (qv > prev_q) qv = prev_q;  // enforce non-increasing survival prefix
+        prev_q = qv;
+        svq[k][j] = qv;
+      }
+    }
+  } else if (k < ops::kMaxSess) {
+    for (int j = 0; j < ops::kDrafts; ++j) svq[k][j] = 0u;
   }
-  if (k < ops::kMaxSess) sn[k] = on ? n : -1;
+  if (k < ops::kMaxSess) {
+    sn[k] = on ? n : -1;
+    smaxk[k] = on ? maxk : -1;
+  }
   __syncthreads();
-  // Parallel 128-thread (4-warp) budget + wide-gate trimming (bit-identical tie-breaking: smallest survival, ties -> higher q).
+  // Unified nonlinear verification-row allocator across S=2..16 and R<=64 (DSGB10_BATCH_ALLOC_V7 / DSGB10_BATCH_GLOBAL),
+  // with fallback to the 128-thread parallel budget + DSGB10_WIDE_COST trimmer for S>16 (c=17..126, WIDE_ROWS=256..640)
+  // or when the global allocator is disabled.
   __shared__ float sw_v[4];
   __shared__ int sw_q[4];
-  __shared__ int s_rows, s_best_step;
+  __shared__ int s_rows, s_best_step, s_used_global;
+  __shared__ int s_cur[ops::kMaxSess], s_keep[ops::kMaxSess];
   __shared__ uint8_t s_drop[kMaxRows];
   if (in->rbudget > 0) {
+    if (k == 0) {
+      int act_c = 0;
+      for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
+        if (smaxk[q] >= 0) ++act_c;
+      const int gmode = in->batch_global_r16;
+      const int b0 = act_c >= 1 ? (ops::spec_body(act_c) + 1) : 0;
+      if (gmode > 0 && act_c >= 2 && act_c <= kBatchCostMaxSess && b0 >= 1 && b0 < kBatchCostBuckets &&
+          in->batch_cost_us[b0] > 0) {
+        for (int q = 0; q < ops::kMaxSess; ++q)
+          s_cur[q] = s_keep[q] = (q < in->nsess && smaxk[q] >= 0) ? 0 : -1;
+        int rows = act_c;
+        const int rlim = min(in->rbudget, kBatchCostMaxRows);
+        uint64_t etok_q = (uint64_t)act_c * 1000000ULL;
+        uint64_t best_etok_q = etok_q;
+        uint32_t best_us = in->batch_cost_us[b0];
+        const uint64_t lam_q = (uint64_t)in->batch_lambda_q;
+        const uint32_t amask = in->batch_allowed_mask;
+        int64_t best_net = (int64_t)(etok_q * 1000ULL) - (int64_t)(lam_q * (uint64_t)best_us);
+        while (rows < rlim) {
+          int bq = -1;
+          uint32_t bsv = 0;
+          for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q) {
+            if (s_cur[q] >= 0 && s_cur[q] < smaxk[q]) {
+              const uint32_t v = svq[q][s_cur[q]];
+              if (bq < 0 || v > bsv) bsv = v, bq = q;  // deterministic tie-break: lower session index q wins
+            }
+          }
+          if (bq < 0) break;
+          ++s_cur[bq];
+          ++rows;
+          etok_q += (uint64_t)bsv;
+          const int b = ops::spec_body(rows) + 1;
+          if (b < 1 || b >= kBatchCostBuckets) continue;
+          const uint32_t cur_us = in->batch_cost_us[b];
+          if (cur_us == 0 || (amask != 0 && ((amask >> b) & 1u) == 0)) continue;
+          bool better = false;
+          if (gmode == 1) {
+            better = etok_q * (uint64_t)best_us > best_etok_q * (uint64_t)cur_us;
+          } else {
+            const int64_t net = (int64_t)(etok_q * 1000ULL) - (int64_t)(lam_q * (uint64_t)cur_us);
+            better = net > best_net;
+            if (better) best_net = net;
+          }
+          if (better) {
+            best_etok_q = etok_q;
+            best_us = cur_us;
+            for (int q = 0; q < ops::kMaxSess; ++q) s_keep[q] = s_cur[q];
+          }
+        }
+        for (int q = 0; q < ops::kMaxSess; ++q) sn[q] = s_keep[q];
+        s_used_global = 1;
+      } else {
+        s_used_global = 0;
+      }
+    }
+    __syncthreads();
+    if (!s_used_global) {
     const int warp = k >> 5, lane = k & 31;
     auto par_low = [&](float& out_v) -> int {
       float bv = (on && sn[k] > 0) ? ssv[k][sn[k] - 1] : 3.f;
@@ -421,6 +538,7 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
         for (int i = 0; i < bs; ++i) d += (s_drop[i] == k);
         sn[k] = start_n - d;
       }
+    }
     }
   }
   __syncthreads();
@@ -695,8 +813,41 @@ class RingComm final : public dspark::Comm {
     comm::allgather(ch_, send_, recv_, a.total, s);
     k_gather_unpack<<<std::min(64, 4 * blocks), 256, 0, s>>>(a, recv_);
   }
+  static int draft_ar_bulk_min(bool f32) {
+    static int m[3] = {0, 32, 0};  // [0]=init, [1]=ffn(f32) default 32, [2]=attn(bf16) default 0
+    if (!m[0]) {
+      if (const char* e = std::getenv("DSGB10_DRAFT_AR_BULK")) {
+        int a = 0, b = 0;
+        const int got = std::sscanf(e, "%d,%d", &a, &b);
+        if (got == 1) b = a;
+        if (got >= 1) {
+          m[1] = a > 0 ? a : 0;
+          m[2] = b > 0 ? b : 0;
+        }
+      }
+      m[0] = 1;
+    }
+    return m[f32 ? 1 : 2];
+  }
+  bool use_draft_ar_bulk(int rows, bool f32) const {
+    const int thr = draft_ar_bulk_min(f32);
+    if (thr <= 0) return false;
+    if (rows < thr || rows <= 16 || rows > model::kMaxRows) return false;
+    const size_t bytes = (size_t)rows * dspark::kDim * (f32 ? 4u : 2u);
+    if (bytes > ch_.cap) return false;
+    if (bytes % (f32 ? 128u : 64u) != 0) return false;
+    return true;
+  }
   void all_reduce(const void* src, bool f32, uint16_t* dst, size_t n, cudaStream_t s) override {
     if (n > (size_t)dspark::kWideRows * dspark::kDim) die("spec: all_reduce of %zu", n);
+    if (n % dspark::kDim == 0) {
+      const int rows = (int)(n / dspark::kDim);
+      if (use_draft_ar_bulk(rows, f32)) {
+        if (!f32) comm::allreduce_bulk_bf16(ch_, static_cast<const bf16*>(src), reinterpret_cast<bf16*>(dst), n, s);
+        else comm::allreduce_bulk_f32_bf16(ch_, static_cast<const float*>(src), reinterpret_cast<bf16*>(dst), n, s);
+        return;
+      }
+    }
     static const bool war = getenv("DSGB10_WIDE_AR") && atoi(getenv("DSGB10_WIDE_AR")) != 0;
     if (!f32) {
       if (n * 2 > ch_.cap || (war && n >= (size_t)32 * dspark::kDim))
@@ -1132,7 +1283,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   if (dynL > 0 && dspark::draft_rows() > dspark::kDraftModel) {  // blk7: a switch over two draft passes (5 rows / the long block)
     cudaGraphConditionalHandle hd;
     CUDA_CHECK(cudaGraphConditionalHandleCreate(&hd, g, 0, 0));
-    k_spec_dyn<<<1, 32, 0, st>>>(sp.ss, hd, dynL);
+    k_spec_dyn<<<1, 32, 0, st>>>(sp.ss, hd, dynL, dspark::kDraftModel, dspark::draft_rows());
     CUDA_CHECK(cudaGetLastError());
     const cudaGraphNode_t* ddeps = nullptr;
     size_t dn = 0;
@@ -1632,6 +1783,10 @@ void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b)
     std::copy(b.copy, b.copy + ops::kCopyWin, in.copy);
     std::copy(b.copy_tok, b.copy_tok + ops::kCopyTok, in.copy_tok);
   }
+  in.batch_global_r16 = b.global_r16;
+  in.batch_lambda_q = b.lambda_q;
+  in.batch_allowed_mask = b.allowed_mask;
+  std::memcpy(in.batch_cost_us, b.cost_us, sizeof(in.batch_cost_us));
 }
 
 // The checks a batch spec step needs (every rank passes the same): the entries on, each in a slot of its

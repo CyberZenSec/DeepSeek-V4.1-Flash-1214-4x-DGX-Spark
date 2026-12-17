@@ -1896,6 +1896,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     for s in released {
         app.engine.release(s);
     }
+    let mut guard = PlanGuard { app: app.clone(), session_id: plan.session_id, active: true };
     let max_new = (p.max_tokens as usize).min(ctx - ids.len()) as u32;
     let mut stop_ids = p.stop_ids.clone();
     if !p.ignore_eos {
@@ -1926,9 +1927,12 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         prediction: Vec::new(),
     };
     let (req_id, rx) = match app.engine.submit(submit) {
-        Ok(x) => x,
+        Ok(x) => {
+            guard.active = false;
+            x
+        }
         Err(e) => {
-            app.sessions.lock().unwrap().unplan(plan.session_id);
+            drop(guard);
             return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e));
         }
     };
@@ -2144,6 +2148,10 @@ fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
     }
 }
 
+fn sse_pace_ms(interval_ms: f64, cap_ms: f64) -> f64 {
+    interval_ms.clamp(cap_ms.min(6.0), cap_ms)
+}
+
 /// A streamed answer. Without a pass it waits at the gate first: the stream starts at once with a
 /// comment saying why, and a refusal (the hold limit, a shutdown) is its error event. Any stream gets
 /// a comment after KEEP_ALIVE without an event (waiting at the gate, or for a long prefill).
@@ -2177,12 +2185,15 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                 }
             }
         };
+        // Dropping start stops waiting for the encoder. It cannot interrupt work already
+        // running there or a synchronous engine submit. After submit, Gen owns cancellation.
         let mut gen = tokio::select! {
+            biased;
+            _ = tx.closed() => return,
             r = start(&app, &p, pass) => match r {
                 Ok(g) => g,
                 Err(e) => return last(e).await,
             },
-            _ = tx.closed() => return,
         };
         gen.parser.set_stream_tools(true);
         dump(&app, &req, &p, &gen);
@@ -2228,7 +2239,7 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
             let target_ms = if queue_len > 8 {
                 2.0
             } else {
-                (s_ema / b_ema.max(1.0)).clamp(6.0, pace_cap_ms)
+                sse_pace_ms(s_ema / b_ema.max(1.0), pace_cap_ms)
             };
             let desired = if queue_len == 1 && s_ema > 28.0 {
                 prev + Duration::from_secs_f64((target_ms * 1.15).min(pace_cap_ms) / 1e3)
@@ -3207,6 +3218,15 @@ pub(crate) mod tests {
         }
         acc2.push_str(&jf2.finish());
         assert_eq!(acc2, "{\"k\": \"```\"}");
+    }
+
+    #[test]
+    fn sse_pacing_respects_caps_below_the_usual_floor() {
+        for cap in [0.0, 1.0, 5.0, 6.0, 24.0, 40.0] {
+            assert_eq!(sse_pace_ms(2.0, cap), cap.min(6.0));
+            assert_eq!(sse_pace_ms(19.0, cap), cap.min(19.0));
+            assert_eq!(sse_pace_ms(50.0, cap), cap);
+        }
     }
 
     #[test]

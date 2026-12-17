@@ -108,3 +108,22 @@ Collected `10,020` un-gated (`--spec-gate thresh --spec-thresh 0`) live exact-FP
 | `cfmlp_1214.bin` (bespoke fit) | `0.3939` | `93.74` (`+0.50%`) | `0.3824` | `98.85` (`-0.16%`) |
 
 **Verdict:** `cfmlp_wave12.bin` is already at the exact Pareto frontier — it beats the bespoke fit on sampled (`T>0, top_p=0.95`) agentic traffic and trails by only `0.46 tok/s` (`0.5%`) on greedy. Keeping `cfmlp_wave12.bin` avoids shipping a smaller-corpus custom binary. (Similarly, multi-hour `train_dspark.py` self-distillation was skipped because official `1214` ships native `1214` MTP weights and `training/README.md` caps its gain at `+0.0109` accept length / `+0.5%`.)
+
+---
+
+## 6. MiaAI-Lab `v1.5` / `v1.5.1` Tier 1 Port (`NON_BOS_GUARD=1` + 7 Lossless Decode Kernels + PR #17)
+
+Raw artifacts: [`humaneval-164-v15-tier1-c16.json`](humaneval-164-v15-tier1-c16.json) · [`perf-sweep-v15-tier1.json`](perf-sweep-v15-tier1.json)
+
+- **Ported & verified:** `4dc2569` (`DSGB10_NON_BOS_GUARD=1`, masking 22 BOS-spine experts across 19 layers for `pos > 0`), 7 lossless decode kernels (`9be96a6` `HC_RES_EARLY`, `a2b9303` `ROUTER_PRE2`, `51afe44` `MOE_UP_PRED`, `ac29f28` `DOWN_RG32`, `4b4d08e` SMEM XOR, `8a19e19` `TARGET_MT2=3` + `DRAFT_AR_BULK=32,0`), `477d26f` (`DSGB10_SOLO_NET`), `005c22d` (`DSGB10_BATCH_ALLOC_V7`, hardened for `kMaxSess=126`/`kMaxRows=640`, disabled in `PROFILE=balanced` because its `OEA=off` `Rb<=28` ITL cap choked `distinct 16` from `465.5 → 297.3 tok/s`, kept enabled for `PROFILE=lossless`), `d92ae50` (PR #17 fast peer-death detection), `ffab9cb` (`sse_pace_ms` clamp + `PlanGuard` on `start_images`), and `cc31544` (`MAX_TOKENS=262144` default).
+- **Unit tests:** `peers_model` (`75,958` states, `22/22` mutants killed), `buddy_test` (PASS), `wave12_invariants_test` (PASS), `spec_batch_test` (`39,931,808` checks, `0` failed), Rust `cargo test --lib` (**`68/68` PASS**, `0` warnings).
+
+| Metric | Pre-Tier 1 (`#1b + #2 + spark-attic`) | Post-Tier 1 (`NON_BOS_GUARD=1` + 7 Kernels) | Delta |
+| :--- | :---: | :---: | :--- |
+| **HumanEval-164 (`c=16`, `T=0`, Think OFF)** | `159 / 164` (`96.95%`) | **`160 / 164` (`97.56%`)** *(first `128/128` = `100%`!)* | **`+1` task (matches strict `OEA=off`!)** |
+| **`bench.py` `c=1` chat / code / `distinct 16`** | `77.6` / `143.2` / `464.5 tok/s` | **`78.3` / `145.2` / `465.5 tok/s`** | **`+0.7` / `+2.0` / `+1.0 tok/s`** |
+| **Decode `c=2` (`T=0.6`, Think ON)** | `132.0 tok/s` (`76.2/u`) | **`147.9–154.9 tok/s` (`79.1–81.2/u`)** | **`+15.9 to +22.9 tok/s` (`+12–17%`)** |
+| **Decode `c=4` / `c=8` / `c=32` (`T=0.6`)** | `189.7` / `276.7` / `604.6 tok/s` | **`190.6` / `281.2` / `606.9 tok/s`** | **`+0.9` to `+4.5 tok/s`** |
+| **Decode `c=64` (`T=0.6`, Think ON, 64/64)** | `856.3 tok/s` (`15.6/u`) | **`869.6 tok/s` (`15.7/u`, `13.6` min)** | **`+13.3 tok/s` (new high)** |
+| **Decode `c=64` (`T=0.0`, Think OFF, 64/64)** | `916.0–921.4 tok/s` (`16.4/u`) | **`925.9–929.3 tok/s` (`16.7–17.7/u`, `14.5` min)** | **`+7.9 to +13.3 tok/s` (new high)** |
+| **`smoke.sh` (`1214` / `a4.0`) & `wave12_gate.py`** | `3/3` / `3/3` / `6/6` | **`3/3` / `3/3` / `6/6` PASS** | `0` CJK, `0` DSML, `spark-attic` `4/4` active |

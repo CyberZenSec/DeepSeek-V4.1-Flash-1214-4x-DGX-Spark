@@ -98,6 +98,11 @@ struct SpecBatch {
   int copy_on = 0, copy_cap = 0;
   ops::CopyWin copy[ops::kCopyWin] = {};
   int32_t copy_tok[ops::kCopyTok] = {};
+  // Unified nonlinear batch allocator (batch_cost.h; DSGB10_BATCH_ALLOC_V7 / DSGB10_BATCH_GLOBAL)
+  int32_t global_r16 = 0;
+  uint32_t lambda_q = 0;
+  uint32_t allowed_mask = 0;
+  uint32_t cost_us[25] = {};
 };
 
 // One step, as rank 0 decided it (the golden and bench modes: every rank receives the same).
