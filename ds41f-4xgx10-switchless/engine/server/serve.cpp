@@ -438,17 +438,19 @@ bool end_early() {
 // with --prefill-rows when that is a short one (<= --small-rows, which may take the step path); every other split
 // gives the same logits (docs/engine.md, "Prefill path").
 struct Interleave {
-  int steps = 0, rows = 0;
+  int steps = 0, rows = 0, min_rows = 0;
 };
 const Interleave& interleave_cfg() {
   static const Interleave v = [] {
     Interleave x;
     if (const char* e = getenv("DSGB10_PREFILL_INTERLEAVE")) x.steps = std::max(0, atoi(e));
     if (const char* e = getenv("DSGB10_PREFILL_INTERLEAVE_ROWS")) x.rows = std::max(0, atoi(e));
+    if (const char* e = getenv("DSGB10_PREFILL_INTERLEAVE_MIN_ROWS")) x.min_rows = std::max(0, atoi(e));
     if (x.rows > 0) x.rows = std::max(x.rows, 128);  // a CED chunk that samples ends at >= 128 (kReplay)
     if (x.steps)
       std::printf("serve: DSGB10_PREFILL_INTERLEAVE=%d: the requests decoding go on for %d steps between a prefill's "
-                  "chunks; DSGB10_PREFILL_INTERLEAVE_ROWS=%d (0: --prefill-rows)\n", x.steps, x.steps, x.rows);
+                  "chunks; DSGB10_PREFILL_INTERLEAVE_ROWS=%d (0: --prefill-rows), MIN_ROWS=%d\n",
+                  x.steps, x.steps, x.rows, x.min_rows);
     return x;
   }();
   return v;
@@ -1958,7 +1960,7 @@ class Server {
     // ---- prefill [q, n): chunks of prefill_rows; a short remainder as one step
     // DSGB10_PREFILL_INTERLEAVE: gaps between the chunks of a request's first prefill, while no image row is to come
     const Interleave& il = interleave_cfg();
-    const bool gaps_on = il.steps > 0 && !resume;
+    const bool gaps_on = il.steps > 0 && !resume && (n - q >= il.min_rows);
     // the last chunk with chunks of prefill_rows; kept as it is when it is a short one (it may take the step path)
     const int tail = [&] {
       const int r = (n - q) % o_.prefill_rows;

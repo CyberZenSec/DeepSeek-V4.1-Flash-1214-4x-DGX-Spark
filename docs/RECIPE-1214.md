@@ -16,7 +16,7 @@ KV_UNITS=112
 WIDE_ROWS=256
 ENABLE_VISION=1
 PICO_FRONT_EXTRA="--thinking --effort 25 --max-image-rows 80000 --max-image-rows-in-flight 80000 --max-body-mb 128"
-MS_SET="HOST_WFE=7 PREFILL_INTERLEAVE=2"
+MS_SET="HOST_WFE=7"
 ```
 
 > **Why `PROFILE=balanced` is now the default:** Combines exact FP8 low-concurrency decode (`DEC_FP4=0`, `DEC_GATE=0`) and exact FP8 wide (`WIDE_FP4=0`) with MiaAI-Lab's lossless-accuracy **`OEA=4,12,9`** (keeps top-4 experts exact, `THINK_OEA=4,12`, `FQ_RENORM=0`), Wave 12's **`15.6–15.9K tok/s`** cold prefill, exact-FP8 `--spec-row-ms` + `cfmlp_wave12.bin` ratio draft gate, `--top-p 0.95` default sampling, and **PR #37 Engram `iowq_affinity`** (which cut `c=8..32` TTFT by **3.6–4.4×**). Scored **`5/10` (`50.0%`) full pass, `83.2%` macro, and `287/300` (`95.7%`) micro sub-tests** (`0` timeouts, `0` exceptions, `44.8m` avg wall, `99.05%` KV cache hit) on the full 10-task Terminal-Bench 4.1 slice — beating `PROFILE=lossless` (`3/10`, `74.1%` macro, `269/300` micro, `52.2m` avg) with **`0` tasks regressed**, plus **`160/164` (`97.56%`) HumanEval-164 at `c=16`** (`159–160/164`, `337–358.6 tok/s`, with `DSGB10_NON_BOS_GUARD=1`) and **`131/134` (`97.76%` strict / `132/134` `98.51%` exact) MATH-500 Level 5 at `c=16` (`358.2 tok/s`, `0/134` length cuts)** while running **`+25–54%` faster at `c=1`**, **`+37–66%` faster at `c=8..16`**, **`+47%` faster at `c=32`**, **`870–929 tok/s` at `c=64`**, and **`+35%` faster on cold prefill (`15.6–15.9K tok/s`)**. Set `PROFILE=lossless` if you need strict `0.0000` KL bit-exactness at `c≥8`, or `PROFILE=max-speed` for maximum raw synthetic throughput.
@@ -94,7 +94,7 @@ Key takeaways:
 ### Engine & Runtime
 - **PR #15 (Dynamic buddy KV unit pool `--kv-units` + `ops::reset_unit_state`):** `112`-unit (`7.34M`-token) binary buddy pool shared across `64` logical slots, eliminating the 5-session cap for `>64K..1M` agents (verified live with **8 concurrent ~100K-token sessions / 797K total prompt tokens in 50.6s at 15.8K tok/s**) and lifting rank-0 free VRAM from `1.85 → 4.39 GiB` (`buddy_test: ALL PASS`).
 - **PR #17 (`1M` warm batched prefill + `DSGB10_BATCH_MIN_MS`):** Extends `batch_prefill_packed` warm prefix batching from `16K` to full `1M` context.
-- **PR #9 (`DSGB10_PREFILL_INTERLEAVE=2`):** Decodes 2 steps for active flights between 8K prefill chunks so cold arrivals do not stall decoding agents.
+- **PR #9 + `DSGB10_PREFILL_INTERLEAVE_MIN_ROWS=8192` (`DSGB10_PREFILL_INTERLEAVE=1`):** Interleaves `1` requested (+ `1` `PAUSE_DRAIN`-drained) decode step between `1,088`-row chunks only on large prefills (`≥ 8,192` new tokens), keeping `3×32K` bomb freeze at **`274.4 ms`** while letting short/medium `2.4K` cold bursts admit un-chopped (`C=32: 433.9 tok/s`, `C=64: 547.0 tok/s`, `44.4s` p95 TTFT).
 - **PR #26 (`fast-quality` profile + `guard_seed` + exact JSON)** · **PR #32** (OEA PDL race fix) · **PR #16** (fork collision fix) · **PR #14** (Engram pad alignment) · **PR #25** (race-free `compressor_emit`) · **PR #18** (`1024`/`2048` early KV snapshots) · **PR #13** (`HOST_WFE=7` ~2% idle CPU).
 - **16 KB CUDA `__constant__` CJK Logit Bitmask (`engine/model/cjk_ban_mask.h`):** Masks `36,008` Han/CJK/mojibake tokens across `sample.cu`, `CERT=2`, and `dspark.cu` (auto-enabled on non-Han prompts, auto-unlocked on Han prompts, overridable via `allow_cjk`).
 - **NAS-safe `evict_cache.py` (`0b2d8d9`):** Removes global `os.sync()` so `systemctl restart` never blocks on unrelated NAS writeback.

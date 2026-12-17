@@ -249,8 +249,9 @@ case "$PROFILE" in
       "--setenv" "DSGB10_BATCH_ALLOC_V7=0"
       "--setenv" "DSGB10_BATCH_GLOBAL=0"
       "--setenv" "DSGB10_BATCH_GATE=0"
-      "--setenv" "DSGB10_PREFILL_INTERLEAVE=2"
+      "--setenv" "DSGB10_PREFILL_INTERLEAVE=1"
       "--setenv" "DSGB10_PREFILL_INTERLEAVE_ROWS=1088"
+      "--setenv" "DSGB10_PREFILL_INTERLEAVE_MIN_ROWS=8192"
     )
     ;;
   lossless)
