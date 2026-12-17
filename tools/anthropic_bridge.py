@@ -75,6 +75,77 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="DeepSeek-V4.1-Flash-1214 Anthropic Bridge", lifespan=lifespan)
 
 
+def _extract_images(content: Any) -> list[dict[str, Any]]:
+    """Extract Anthropic image blocks into OpenAI image_url parts (works for user & tool_result lists)."""
+    out: list[dict[str, Any]] = []
+    if not isinstance(content, list):
+        return out
+    for b in content:
+        if not isinstance(b, dict) or b.get("type") != "image":
+            continue
+        src = b.get("source") or {}
+        if src.get("type") == "base64":
+            mt = src.get("media_type", "image/png")
+            out.append({"type": "image_url", "image_url": {"url": f"data:{mt};base64,{src.get('data', '')}"}})
+        elif src.get("type") == "url" and src.get("url"):
+            out.append({"type": "image_url", "image_url": {"url": src["url"]}})
+    return out
+
+
+def _estimate_tokens(body: dict[str, Any]) -> int:
+    """Estimate prompt token count from semantic text/tools/images (avoiding raw JSON-key 1.5-2x inflation)."""
+    chars = 0
+    images = 0
+
+    def _walk(val: Any) -> None:
+        nonlocal chars, images
+        if val is None:
+            return
+        if isinstance(val, str):
+            chars += len(val)
+        elif isinstance(val, list):
+            for item in val:
+                _walk(item)
+        elif isinstance(val, dict):
+            btype = val.get("type")
+            if btype == "image":
+                images += 1
+            elif btype == "text":
+                chars += len(str(val.get("text") or ""))
+            elif btype == "thinking":
+                chars += len(str(val.get("thinking") or ""))
+            elif btype == "tool_use":
+                chars += len(str(val.get("name") or "")) + len(json.dumps(val.get("input") or {}, separators=(",", ":")))
+            elif btype == "tool_result":
+                _walk(val.get("content"))
+            else:
+                for k, v in val.items():
+                    if k not in ("type", "cache_control", "signature", "tool_use_id", "id"):
+                        _walk(v)
+
+    _walk(body.get("system"))
+    for msg in body.get("messages") or []:
+        _walk(msg.get("content"))
+        chars += 12  # role/framing overhead
+    for t in body.get("tools") or []:
+        if isinstance(t, dict) and t.get("name"):
+            chars += len(str(t.get("name", ""))) + len(str(t.get("description", "")))
+            if t.get("input_schema"):
+                chars += len(json.dumps(t["input_schema"], separators=(",", ":")))
+    # +28 fixed DeepSeek 1017 chat-template framing tokens (BOS, effort/thinking preamble, assistant header)
+    return max(1, 28 + int(chars / 3.8) + images * 1024)
+
+
+def _effort_from_budget(budget_tokens: int) -> str:
+    if budget_tokens <= 2048:
+        return "low"
+    if budget_tokens <= 8192:
+        return "medium"
+    if budget_tokens <= 24576:
+        return "high"
+    return "xhigh"
+
+
 def _text_of(content: Any) -> str:
     if content is None:
         return ""
@@ -91,6 +162,8 @@ def _text_of(content: Any) -> str:
                     parts.append(b.get("text", ""))
                 elif t == "thinking":
                     parts.append(b.get("thinking", ""))
+                elif t == "image":
+                    parts.append("[image attached]")
                 elif "text" in b:
                     parts.append(str(b["text"]))
                 else:
@@ -131,7 +204,9 @@ def translate_request(body: dict[str, Any], upstream_model: str, *, fast_default
                         continue
                     btype = b.get("type")
                     if btype == "tool_result":
-                        tr_txt = _text_of(b.get("content"))
+                        tr_raw = b.get("content")
+                        tr_txt = _text_of(tr_raw)
+                        tr_imgs = _extract_images(tr_raw)
                         if b.get("is_error"):
                             tr_txt = f"[Tool Error]\n{tr_txt}" if tr_txt else "[Tool Error] (empty)"
                         tool_results.append({
@@ -139,6 +214,8 @@ def translate_request(body: dict[str, Any], upstream_model: str, *, fast_default
                             "tool_call_id": b.get("tool_use_id", ""),
                             "content": tr_txt if tr_txt else "(empty)",
                         })
+                        if tr_imgs:
+                            user_texts.extend(tr_imgs)
                     elif btype == "text":
                         user_texts.append(b.get("text", ""))
                     elif btype == "image":
@@ -266,6 +343,8 @@ def translate_request(body: dict[str, Any], upstream_model: str, *, fast_default
         oai["chat_template_kwargs"] = {"thinking": False}
     elif effort:
         oai["reasoning_effort"] = str(effort).lower()
+    elif isinstance(thinking, dict) and thinking.get("type") == "enabled" and isinstance(thinking.get("budget_tokens"), int) and thinking["budget_tokens"] > 0:
+        oai["reasoning_effort"] = _effort_from_budget(thinking["budget_tokens"])
     elif fast_default and not (isinstance(thinking, dict) and thinking.get("type") in ("enabled", "adaptive")):
         oai["reasoning_effort"] = "none"
         oai["chat_template_kwargs"] = {"thinking": False}
@@ -293,6 +372,12 @@ async def health():
 
 @app.post("/v1/messages/count_tokens")
 async def count_tokens(request: Request):
+    try:
+        body = await request.json()
+        if isinstance(body, dict):
+            return JSONResponse({"input_tokens": _estimate_tokens(body)})
+    except Exception:
+        pass
     raw = await request.body()
     return JSONResponse({"input_tokens": max(1, len(raw) // 4)})
 
@@ -435,6 +520,8 @@ async def messages(request: Request):
             tool_blocks: dict[int, int] = {}
             saw_tool = False
             finish_reason: str | None = None
+            matched_stop: Any = None
+            text_tail = ""
             usage: dict[str, Any] = {}
 
             def close_active() -> list[str]:
@@ -469,6 +556,8 @@ async def messages(request: Request):
                 c0 = choices[0]
                 if c0.get("finish_reason"):
                     finish_reason = c0["finish_reason"]
+                if c0.get("matched_stop") is not None:
+                    matched_stop = c0["matched_stop"]
                 delta = c0.get("delta") or {}
 
                 rc = delta.get("reasoning_content")
@@ -491,6 +580,7 @@ async def messages(request: Request):
 
                 ct = delta.get("content")
                 if ct:
+                    text_tail = (text_tail + ct)[-64:]
                     if active_kind != "text":
                         for s in close_active():
                             yield s
@@ -539,17 +629,25 @@ async def messages(request: Request):
             for s in close_active():
                 yield s
 
-            sr = (
-                "tool_use"
-                if (saw_tool or finish_reason == "tool_calls")
-                else ("max_tokens" if finish_reason == "length" else "end_turn")
-            )
+            stop_seqs = body.get("stop_sequences") or []
+            if saw_tool or finish_reason == "tool_calls":
+                sr, ss = "tool_use", None
+            elif finish_reason == "length":
+                sr, ss = "max_tokens", None
+            elif stop_seqs and (
+                matched_stop in stop_seqs
+                or finish_reason == "stop_sequence"
+                or (finish_reason == "stop" and text_tail and not text_tail.rstrip().endswith((".", "!", "?")))
+            ):
+                sr, ss = "stop_sequence", (matched_stop if matched_stop in stop_seqs else stop_seqs[0])
+            else:
+                sr, ss = "end_turn", None
             cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
             ptok = usage.get("prompt_tokens", 0)
             ctok = usage.get("completion_tokens", 0)
             yield _sse("message_delta", {
                 "type": "message_delta",
-                "delta": {"stop_reason": sr, "stop_sequence": None},
+                "delta": {"stop_reason": sr, "stop_sequence": ss},
                 "usage": {
                     "input_tokens": max(0, ptok - cached),
                     "cache_read_input_tokens": cached,
