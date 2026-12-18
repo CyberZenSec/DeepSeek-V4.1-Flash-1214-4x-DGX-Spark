@@ -94,6 +94,7 @@
 //   --slots N: N session slots (docs/batching.md, B2): live sessions' states side by side, every step through
 //   the attention kernels' slot tables (serve: N requests decode together); --slot S: the golden modes run
 //   in slot S (the same bits in any slot)
+#include <execinfo.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
@@ -105,6 +106,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -593,7 +595,19 @@ void mem_report(int rank, const char* when) {
 
 }  // namespace
 
+static void crash_handler(int sig) {
+  void* bt[48];
+  int n = backtrace(bt, 48);
+  const char msg[] = "\n=== FATAL SIGNAL BACKTRACE ===\n";
+  if (write(STDERR_FILENO, msg, sizeof(msg) - 1) < 0) {}
+  backtrace_symbols_fd(bt, n, STDERR_FILENO);
+  _exit(128 + sig);
+}
+
 int main(int argc, char** argv) {
+  signal(SIGSEGV, crash_handler);
+  signal(SIGBUS, crash_handler);
+  signal(SIGABRT, crash_handler);
   setvbuf(stdout, nullptr, _IOLBF, 0);
   const Args a = parse(argc, argv);
   const double t0 = now_s();

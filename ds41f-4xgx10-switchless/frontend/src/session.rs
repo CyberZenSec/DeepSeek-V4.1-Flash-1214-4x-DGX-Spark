@@ -73,12 +73,68 @@ impl Plan {
     }
 }
 
+/// Phase-1 reservation returned under a brief `SessionTable` lock; the caller encodes
+/// `&text[cut..]` via [`encode_reserved`] **without holding the lock**, then calls
+/// [`SessionTable::finalize_plan`].
+pub struct ReservedPlan {
+    pub plan: Plan,
+    pub cut: usize,
+    pub shifted_spans: Vec<(usize, usize)>,
+    pub released: Vec<u64>,
+}
+
+/// Session state built outside `SessionTable`'s mutex (token decode + `ends` + `special_spans`),
+/// committed in O(1) via [`SessionTable::commit_prepared`].
+pub struct PreparedSession {
+    text: String,
+    ids: Vec<u32>,
+    ends: Vec<usize>,
+    special_spans: Vec<(usize, usize)>,
+    prompt_len: usize,
+    prompt_ids_len: usize,
+}
+
+impl PreparedSession {
+    /// Take ownership of `prompt_text` and `prompt_ids` (zero clone) and compute byte offsets and
+    /// cached special-token spans completely lock-free.
+    pub fn build(mut prompt_text: String, mut prompt_ids: Vec<u32>, generated: &[u32], tok: &Tokenizer) -> Self {
+        let prompt_len = prompt_text.len();
+        let prompt_ids_len = prompt_ids.len();
+        let gen_bytes = tok.decode_bytes(generated);
+        // Generated text that is not valid UTF-8 cannot come back verbatim; keep the prompt only.
+        if let Ok(g) = std::str::from_utf8(&gen_bytes) {
+            prompt_text.push_str(g);
+            prompt_ids.extend_from_slice(generated);
+        }
+        let mut ends = Vec::with_capacity(prompt_ids.len());
+        let mut special_spans = Vec::new();
+        let mut at = 0usize;
+        for &id in &prompt_ids {
+            let next = at + tok.token_bytes(id).len();
+            if tok.is_added(id) {
+                special_spans.push((at, next));
+            }
+            ends.push(next);
+            at = next;
+        }
+        debug_assert_eq!(at, prompt_text.len());
+        PreparedSession { text: prompt_text, ids: prompt_ids, ends, special_spans, prompt_len, prompt_ids_len }
+    }
+}
+
+/// Phase-2 lock-free tokenization for a [`ReservedPlan`].
+pub fn encode_reserved(mut r: ReservedPlan, text: &str, tok: &Tokenizer, threads: usize) -> ReservedPlan {
+    r.plan.ids.extend(tok.encode_spans(&text[r.cut..], &r.shifted_spans, threads));
+    r
+}
+
 pub struct SessionTable {
     sessions: HashMap<u64, Session>,
     next_id: u64,
     clock: u64,
     max_sessions: usize,
     max_tokens: usize,
+    total_tokens: usize,
 }
 
 fn common_prefix(a: &[u8], b: &[u8]) -> usize {
@@ -143,7 +199,14 @@ impl SessionTable {
     /// so that a table begun afresh never reuses an earlier one's ids, whose sessions the engine may
     /// still keep.
     pub fn new(max_sessions: usize, max_tokens: usize) -> Self {
-        SessionTable { sessions: HashMap::new(), next_id: (unix_now() << 20).max(1), clock: 0, max_sessions, max_tokens }
+        SessionTable { sessions: HashMap::new(), next_id: (unix_now() << 20).max(1), clock: 0, max_sessions, max_tokens, total_tokens: 0 }
+    }
+
+    /// Ensure the table can hold at least `min_sessions` without evicting active prefixes.
+    pub fn ensure_min_sessions(&mut self, min_sessions: usize) {
+        if min_sessions > self.max_sessions {
+            self.max_sessions = min_sessions;
+        }
     }
 
     /// The table for the next start: the sessions not in a request and used within `max_age_s`,
@@ -265,6 +328,7 @@ impl SessionTable {
         let k = got.len();
         self.next_id = self.next_id.max(next_id).max(got.keys().max().map_or(0, |m| m + 1));
         self.clock = self.clock.max(clock);
+        self.total_tokens = got.values().map(|s| s.ids.len()).sum();
         self.sessions = got;
         let _ = self.evict(0);
         Ok(k)
@@ -307,34 +371,57 @@ impl SessionTable {
         shared
     }
 
-    /// Choose the session and the token ids for a prompt (legacy global added-token matching).
-    pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
-        let spans = tok.added_spans(text);
-        self.plan_with_spans(text, &spans, tok, threads)
-    }
-
-    /// Choose the session and the token ids for a prompt with explicit 1214 `_Prompt` special spans.
-    /// Text outside `spans` is encoded as plain BPE so literal control tokens in code/diffs never corrupt IDs.
-    pub fn plan_with_spans(&mut self, text: &str, spans: &[(usize, usize)], tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
-        self.plan_with_spans_for(text, spans, tok, threads, false)
-    }
-
-    pub fn plan_with_spans_for(&mut self, text: &str, spans: &[(usize, usize)], tok: &Tokenizer, threads: usize, ablit: bool) -> (Plan, Vec<u64>) {
-        self.clock += 1;
-        let mut top: Option<(u64, usize)> = None;
+    /// Find the text session in the matching `ablit` namespace sharing the longest valid byte prefix
+    /// with `text`, tie-breaking equal shared-prefix lengths by `(!s.busy, s.last_used)` (preferring
+    /// an idle, hot MRU session over a busy or older/spilled one, matching `plan_images`).
+    /// Uses O(1) divergence probes (`sb[bn]`, `sb[bn-1]`, `sb[bn/2]`, `sb[0]`) to reject
+    /// non-improving sessions without re-scanning shared system prompts across 224+ concurrent sessions.
+    fn best_text_match(&self, text: &[u8], spans: &[(usize, usize)], ablit: bool) -> Option<(u64, usize)> {
+        let mut top: Option<(u64, usize, bool, u64)> = None; // (id, shared_bytes, idle, last_used)
         for (&id, s) in &self.sessions {
-            if !s.img_sigs.is_empty() || s.ablit != ablit {
+            if !s.img_sigs.is_empty() || s.ablit != ablit || s.text.is_empty() {
                 continue;
             }
-            let raw = common_prefix(text.as_bytes(), s.text.as_bytes());
+            let sb = s.text.as_bytes();
+            let idle = !s.busy;
+            if let Some((_, bn, b_idle, b_used)) = top {
+                if sb.len() < bn {
+                    continue;
+                }
+                let better_tie = (idle, s.last_used) > (b_idle, b_used);
+                // Since clamp_shared_spans(raw, ..) <= raw, candidate cannot exceed `bn` unless raw > bn.
+                let can_exceed = sb.len() > bn && bn < text.len() && sb[bn] == text[bn];
+                if !can_exceed && !better_tie {
+                    continue;
+                }
+                if bn > 0 && (sb[bn - 1] != text[bn - 1] || sb[bn >> 1] != text[bn >> 1] || sb[0] != text[0]) {
+                    continue;
+                }
+            }
+            let raw = common_prefix(text, sb);
             let n = Self::clamp_shared_spans(raw, spans, &s.special_spans);
-            if n > 0 && top.map_or(true, |(_, bn)| n > bn) {
-                top = Some((id, n));
+            if n > 0 && top.is_none_or(|(_, bn, b_idle, b_used)| (n, idle, s.last_used) > (bn, b_idle, b_used)) {
+                top = Some((id, n, idle, s.last_used));
             }
         }
+        top.map(|(id, n, _, _)| (id, n))
+    }
+
+    /// Phase 1 (short lock): choose session & reused prefix, reserve it as `busy`, and evict idle
+    /// sessions — without running BPE tokenization under the `SessionTable` mutex.
+    pub fn reserve_plan(&mut self, text: &str, spans: &[(usize, usize)]) -> ReservedPlan {
+        self.reserve_plan_for(text, spans, false)
+    }
+
+    pub fn reserve_plan_for(&mut self, text: &str, spans: &[(usize, usize)], ablit: bool) -> ReservedPlan {
+        self.clock += 1;
+        let top = self.best_text_match(text.as_bytes(), spans, ablit);
         let best = top.filter(|&(_, n)| n >= MIN_SHARED);
         let (mut plan, cut) = match best {
-            None => (Plan { session_id: self.new_id(), base_session_id: 0, reused: 0, ids: Vec::new(), matched: 0, shared: 0, common: 0 }, 0),
+            None => (
+                Plan { session_id: self.new_id(), base_session_id: 0, reused: 0, ids: Vec::new(), matched: 0, shared: 0, common: 0 },
+                0,
+            ),
             Some((sid, mut shared)) => {
                 while !text.is_char_boundary(shared) {
                     shared -= 1;
@@ -365,18 +452,15 @@ impl SessionTable {
                 (plan, cut.0)
             }
         };
-        let tail_spans: Vec<(usize, usize)> = spans
-            .iter()
-            .filter(|&&(a, _)| a >= cut)
-            .map(|&(a, e)| (a - cut, e - cut))
-            .collect();
-        plan.ids.extend(tok.encode_spans(&text[cut..], &tail_spans, threads));
         if let Some((sid, n)) = top {
             plan.matched = sid;
             plan.shared = n;
-            let s = &self.sessions[&sid].ids;
-            plan.common = s.iter().zip(&plan.ids).take_while(|(a, b)| a == b).count();
         }
+        let start_idx = spans.partition_point(|&(a, _)| a < cut);
+        let shifted_spans: Vec<(usize, usize)> = spans[start_idx..]
+            .iter()
+            .map(|&(a, e)| (a - cut, e - cut))
+            .collect();
         let clock = self.clock;
         let s = self.sessions.entry(plan.session_id).or_insert_with(|| Session {
             text: String::new(),
@@ -395,7 +479,77 @@ impl SessionTable {
         s.last_used = clock;
         s.t_used = unix_now();
         let released = self.evict(plan.session_id);
-        (plan, released)
+        ReservedPlan { plan, cut, shifted_spans, released }
+    }
+
+    /// Phase 3 (tiny lock): populate `plan.common` for logging starting from `plan.reused` instead
+    /// of re-scanning the already-copied prefix from token 0.
+    pub fn finalize_plan(&self, plan: &mut Plan) {
+        if plan.matched == 0 {
+            return;
+        }
+        if let Some(s) = self.sessions.get(&plan.matched) {
+            let start = if plan.reused > 0
+                && s.ids.len() >= plan.reused
+                && plan.ids.len() >= plan.reused
+                && s.ids[plan.reused - 1] == plan.ids[plan.reused - 1]
+            {
+                plan.reused
+            } else {
+                0
+            };
+            plan.common = start + s.ids[start..].iter().zip(&plan.ids[start..]).take_while(|(a, b)| a == b).count();
+        } else {
+            plan.common = plan.reused;
+        }
+    }
+
+    /// Reserve an isolated fresh session (for opt-in d=2 loop requests) without holding the lock during tokenization.
+    pub fn reserve_fresh(&mut self) -> (u64, Vec<u64>) {
+        self.reserve_fresh_for(false)
+    }
+
+    pub fn reserve_fresh_for(&mut self, ablit: bool) -> (u64, Vec<u64>) {
+        self.clock += 1;
+        let sid = self.new_id();
+        let clock = self.clock;
+        self.sessions.insert(
+            sid,
+            Session {
+                text: String::new(),
+                ids: Vec::new(),
+                ends: Vec::new(),
+                special_spans: Vec::new(),
+                prompt_len: 0,
+                prompt_ids_len: 0,
+                img_sigs: Vec::new(),
+                ablit,
+                busy: true,
+                last_used: clock,
+                t_used: unix_now(),
+            },
+        );
+        let released = self.evict(sid);
+        (sid, released)
+    }
+
+    /// Choose the session and the token ids for a prompt (legacy global added-token matching).
+    pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
+        let spans = tok.added_spans(text);
+        self.plan_with_spans(text, &spans, tok, threads)
+    }
+
+    /// Choose the session and the token ids for a prompt with explicit 1214 `_Prompt` special spans.
+    /// Text outside `spans` is encoded as plain BPE so literal control tokens in code/diffs never corrupt IDs.
+    pub fn plan_with_spans(&mut self, text: &str, spans: &[(usize, usize)], tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
+        self.plan_with_spans_for(text, spans, tok, threads, false)
+    }
+
+    pub fn plan_with_spans_for(&mut self, text: &str, spans: &[(usize, usize)], tok: &Tokenizer, threads: usize, ablit: bool) -> (Plan, Vec<u64>) {
+        let reserved = self.reserve_plan_for(text, spans, ablit);
+        let mut encoded = encode_reserved(reserved, text, tok, threads);
+        self.finalize_plan(&mut encoded.plan);
+        (encoded.plan, encoded.released)
     }
 
     /// Allocate an isolated fresh session with no prefix reuse (for opt-in d=2 loop requests).
@@ -409,15 +563,8 @@ impl SessionTable {
     }
 
     pub fn plan_fresh_with_spans_for(&mut self, text: &str, spans: &[(usize, usize)], tok: &Tokenizer, threads: usize, ablit: bool) -> (Plan, Vec<u64>) {
-        self.clock += 1;
-        let sid = self.new_id();
+        let (sid, released) = self.reserve_fresh_for(ablit);
         let ids = tok.encode_spans(text, spans, threads);
-        let clock = self.clock;
-        self.sessions.insert(sid, Session {
-            text: String::new(), ids: Vec::new(), ends: Vec::new(), special_spans: Vec::new(), prompt_len: 0, prompt_ids_len: 0,
-            img_sigs: Vec::new(), ablit, busy: true, last_used: clock, t_used: unix_now(),
-        });
-        let released = self.evict(sid);
         (Plan { session_id: sid, base_session_id: 0, reused: 0, ids, matched: 0, shared: 0, common: 0 }, released)
     }
 
@@ -465,7 +612,7 @@ impl SessionTable {
             }
             if m >= MIN_IMG_SHARED {
                 let cand = (m, !s.busy, s.last_used);
-                if best.map_or(true, |(_, bm, bi, bu)| cand > (bm, bi, bu)) {
+                if best.is_none_or(|(_, bm, bi, bu)| cand > (bm, bi, bu)) {
                     best = Some((id, m, !s.busy, s.last_used));
                 }
             }
@@ -527,37 +674,27 @@ impl SessionTable {
         (plan, released)
     }
 
-    /// Record what the session holds after a request: the prompt and the generated ids.
-    pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) {
+    /// Commit a pre-built [`PreparedSession`] in O(1) under the `SessionTable` lock.
+    pub fn commit_prepared(&mut self, session_id: u64, prep: PreparedSession) {
         let Some(s) = self.sessions.get_mut(&session_id) else { return };
-        let gen_bytes = tok.decode_bytes(generated);
-        let mut text = prompt_text.to_string();
-        let mut ids = prompt_ids.to_vec();
-        // Generated text that is not valid UTF-8 cannot come back verbatim; keep the prompt only.
-        if let Ok(g) = std::str::from_utf8(&gen_bytes) {
-            text.push_str(g);
-            ids.extend_from_slice(generated);
-        }
-        let mut ends = Vec::with_capacity(ids.len());
-        let mut special_spans = Vec::new();
-        let mut at = 0;
-        for &id in &ids {
-            let next = at + tok.token_bytes(id).len();
-            if tok.is_added(id) {
-                special_spans.push((at, next));
-            }
-            at = next;
-            ends.push(at);
-        }
-        debug_assert_eq!(at, text.len());
-        s.text = text;
-        s.ids = ids;
-        s.ends = ends;
-        s.special_spans = special_spans;
-        s.prompt_len = prompt_text.len();
-        s.prompt_ids_len = prompt_ids.len();
+        self.total_tokens = self.total_tokens.saturating_sub(s.ids.len()) + prep.ids.len();
+        s.text = prep.text;
+        s.ids = prep.ids;
+        s.ends = prep.ends;
+        s.special_spans = prep.special_spans;
+        s.prompt_len = prep.prompt_len;
+        s.prompt_ids_len = prep.prompt_ids_len;
         s.img_sigs.clear();
         s.busy = false;
+    }
+
+    /// Record what the session holds after a request: the prompt and the generated ids.
+    pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) {
+        if !self.sessions.contains_key(&session_id) {
+            return;
+        }
+        let prep = PreparedSession::build(prompt_text.to_string(), prompt_ids.to_vec(), generated, tok);
+        self.commit_prepared(session_id, prep);
     }
 
     /// Record an image session's expanded prompt ids, image span signatures, and generated ids.
@@ -567,6 +704,7 @@ impl SessionTable {
         let mut ids = Vec::with_capacity(prompt_ids.len() + generated.len());
         ids.extend_from_slice(prompt_ids);
         ids.extend_from_slice(generated);
+        self.total_tokens = self.total_tokens.saturating_sub(s.ids.len()) + ids.len();
         s.text.clear();
         s.ends.clear();
         s.special_spans.clear();
@@ -580,7 +718,9 @@ impl SessionTable {
     /// The request failed: forget the session (the engine's copy is in an unknown state; the
     /// caller releases it).
     pub fn abandon(&mut self, session_id: u64) {
-        self.sessions.remove(&session_id);
+        if let Some(old) = self.sessions.remove(&session_id) {
+            self.total_tokens = self.total_tokens.saturating_sub(old.ids.len());
+        }
     }
 
     /// PR #19 (@habituallyidle / MiaAI-Lab): a plan dropped before SUBMIT leaves an existing
@@ -588,7 +728,9 @@ impl SessionTable {
     pub fn unplan(&mut self, session_id: u64) {
         if let Some(s) = self.sessions.get_mut(&session_id) {
             if s.ids.is_empty() {
-                self.sessions.remove(&session_id);
+                if let Some(old) = self.sessions.remove(&session_id) {
+                    self.total_tokens = self.total_tokens.saturating_sub(old.ids.len());
+                }
             } else {
                 s.busy = false;
             }
@@ -597,16 +739,20 @@ impl SessionTable {
 
     /// Drop least recently used idle sessions over the limits; returns their ids.
     fn evict(&mut self, keep: u64) -> Vec<u64> {
+        if self.sessions.len() <= self.max_sessions && self.total_tokens <= self.max_tokens {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         loop {
-            let total: usize = self.sessions.values().map(|s| s.ids.len()).sum();
-            if self.sessions.len() <= self.max_sessions && total <= self.max_tokens {
+            if self.sessions.len() <= self.max_sessions && self.total_tokens <= self.max_tokens {
                 return out;
             }
             let victim = self.sessions.iter().filter(|(&id, s)| id != keep && !s.busy).min_by_key(|(_, s)| s.last_used).map(|(&id, _)| id);
             match victim {
                 Some(id) => {
-                    self.sessions.remove(&id);
+                    if let Some(old) = self.sessions.remove(&id) {
+                        self.total_tokens = self.total_tokens.saturating_sub(old.ids.len());
+                    }
                     out.push(id);
                 }
                 None => return out,
@@ -942,5 +1088,149 @@ mod tests {
         let (p4, _) = t.plan_with_spans_for(&prompt, &spans, &tok, 1, true);
         assert_eq!(p4.session_id, p3.session_id);
         assert!(p4.reused > 0);
+    }
+
+    #[test]
+    fn high_concurrency_session_table_256_plus_and_total_tokens_invariant() {
+        let mut table = SessionTable::new(256, 64 << 20);
+        table.ensure_min_sessions(1024);
+        assert_eq!(table.max_sessions, 1024);
+        table.ensure_min_sessions(512);
+        assert_eq!(table.max_sessions, 1024);
+
+        // Reserve 300 concurrent active sessions simultaneously (exceeding old 256 cap)
+        let mut sids = Vec::with_capacity(300);
+        for i in 0..300usize {
+            let (sid, released) = table.reserve_fresh();
+            assert!(released.is_empty(), "zero eviction thrash expected under 1024 cap at stream {i}");
+            sids.push(sid);
+        }
+        assert_eq!(table.len(), 300);
+        assert_eq!(table.total_tokens, 0);
+
+        // Commit 280 sessions with token payloads and abandon 20; verify O(1) total_tokens stays exact
+        for (i, &sid) in sids.iter().enumerate() {
+            if i < 280 {
+                let ids: Vec<u32> = (0..100).map(|k| (i * 100 + k) as u32).collect();
+                table.finish_images(sid, &ids, &[], &[1, 2, 3]);
+            } else {
+                table.abandon(sid);
+            }
+        }
+        assert_eq!(table.len(), 280);
+        let expected_tokens: usize = table.sessions.values().map(|s| s.ids.len()).sum();
+        assert_eq!(table.total_tokens, expected_tokens);
+        assert_eq!(table.total_tokens, 280 * 103);
+
+        // Force session-budget eviction and verify total_tokens remains exact after eviction
+        table.max_sessions = 64;
+        let (_sid, released) = table.reserve_fresh();
+        assert!(!released.is_empty());
+        assert_eq!(table.len(), 64);
+        let after_tokens: usize = table.sessions.values().map(|s| s.ids.len()).sum();
+        assert_eq!(table.total_tokens, after_tokens);
+    }
+
+    #[test]
+    fn best_text_match_prefers_idle_and_mru_on_prefix_ties() {
+        let mut t = SessionTable::new(32, 1 << 20);
+        let shared_sys = "System prompt shared by many concurrent agents with identical prefix bytes. ".repeat(4);
+        let p_old = format!("{shared_sys}turn alpha");
+        let p_mid = format!("{shared_sys}turn beta");
+        let p_new = format!("{shared_sys}turn gamma");
+
+        let mk = |text: &str, used: u64, busy: bool, ablit: bool| Session {
+            text: text.to_string(),
+            ids: vec![1, 2, 3],
+            ends: vec![1, 2, text.len()],
+            special_spans: Vec::new(),
+            prompt_len: text.len(),
+            prompt_ids_len: 3,
+            img_sigs: Vec::new(),
+            ablit,
+            busy,
+            last_used: used,
+            t_used: used,
+        };
+        t.sessions.insert(101, mk(&p_old, 10, false, false));
+        t.sessions.insert(102, mk(&p_mid, 20, false, false));
+        t.sessions.insert(103, mk(&p_new, 30, true, false));
+        // Ablit session with higher last_used must NOT leak into official matching
+        t.sessions.insert(200, mk(&p_new, 999, false, true));
+
+        // Equal shared prefix across 101 (old idle), 102 (newer idle), 103 (newest busy):
+        // must deterministically pick 102 (idle & MRU) regardless of HashMap iteration order.
+        let q = format!("{shared_sys}turn delta");
+        for _ in 0..8 {
+            let (id, shared) = t.best_text_match(q.as_bytes(), &[], false).expect("must match shared_sys");
+            assert_eq!(id, 102, "must pick idle MRU session over older/busy ties");
+            assert!(shared >= shared_sys.len());
+        }
+        // Ablit namespace matches only ablit session 200.
+        let (id_ab, _) = t.best_text_match(q.as_bytes(), &[], true).expect("must match ablit session");
+        assert_eq!(id_ab, 200);
+
+        // Once 103 becomes idle, it has higher last_used and must win the tie.
+        t.sessions.get_mut(&103).unwrap().busy = false;
+        let (id2, _) = t.best_text_match(q.as_bytes(), &[], false).expect("must match shared_sys");
+        assert_eq!(id2, 103, "newest idle session must win once idle");
+
+        // Exact full-length match must still prefer idle over busy when two sessions match 100%.
+        t.sessions.insert(104, mk(&q, 50, true, false));
+        t.sessions.insert(105, mk(&q, 40, false, false));
+        let (id3, shared3) = t.best_text_match(q.as_bytes(), &[], false).expect("must match full prompt");
+        assert_eq!(shared3, q.len());
+        assert_eq!(id3, 105, "exact match must still prefer idle session over busy session");
+    }
+
+    #[test]
+    fn lockfree_reserve_and_commit_prepared_parity() {
+        let home_tok = format!("{}/dsgb10/ckpt-official/tokenizer.json", std::env::var("HOME").unwrap_or_default());
+        let tok = Tokenizer::from_file(&home_tok).or_else(|_| Tokenizer::from_file(TOKENIZER));
+        let Ok(tok) = tok else { return };
+        let mut sys = String::from("<｜begin▁of▁sentence｜><｜System｜>");
+        for i in 0..80 {
+            sys.push_str(&format!("Instruction {i}: preserve accuracy and avoid leaks.\n"));
+        }
+        let base_spans = vec![
+            (0usize, "<｜begin▁of▁sentence｜>".len()),
+            ("<｜begin▁of▁sentence｜>".len(), "<｜begin▁of▁sentence｜><｜System｜>".len()),
+        ];
+        let table = std::sync::Arc::new(std::sync::Mutex::new(SessionTable::new(128, 16 << 20)));
+        for s in 0..32 {
+            let mut p = sys.clone();
+            let u0 = p.len(); p.push_str("<｜User｜>"); let u1 = p.len();
+            p.push_str(&format!("Task {s}: explain item {s}."));
+            let a0 = p.len(); p.push_str("<｜Assistant｜>"); let a1 = p.len();
+            let mut spans = base_spans.clone();
+            spans.extend([(u0, u1), (a0, a1)]);
+            let res = table.lock().unwrap().reserve_plan_for(&p, &spans, false);
+            let mut enc = encode_reserved(res, &p, &tok, 1);
+            table.lock().unwrap().finalize_plan(&mut enc.plan);
+            assert_eq!(enc.plan.ids, tok.encode_spans(&p, &spans, 1));
+            let mut gen = Vec::new();
+            let mut cache = crate::tokenizer::Cache::default();
+            tok.encode_plain_with(&format!("Answer {s}."), &mut cache, &mut gen);
+            let prep = PreparedSession::build(p, enc.plan.ids, &gen, &tok);
+            table.lock().unwrap().commit_prepared(enc.plan.session_id, prep);
+        }
+        let mut follow = sys.clone();
+        let u0 = follow.len(); follow.push_str("<｜User｜>"); let u1 = follow.len();
+        follow.push_str("Task 17: explain item 17.");
+        let a0 = follow.len(); follow.push_str("<｜Assistant｜>"); let a1 = follow.len();
+        follow.push_str("Answer 17.");
+        let e0 = follow.len(); follow.push_str("<｜end▁of▁sentence｜>"); let e1 = follow.len();
+        let u2 = follow.len(); follow.push_str("<｜User｜>"); let u3 = follow.len();
+        follow.push_str("Follow-up question.");
+        let a2 = follow.len(); follow.push_str("<｜Assistant｜>"); let a3 = follow.len();
+        let mut fspans = base_spans.clone();
+        fspans.extend([(u0, u1), (a0, a1), (e0, e1), (u2, u3), (a2, a3)]);
+        let res = table.lock().unwrap().reserve_plan_for(&follow, &fspans, false);
+        let mut enc = encode_reserved(res, &follow, &tok, 2);
+        table.lock().unwrap().finalize_plan(&mut enc.plan);
+        assert_eq!(enc.plan.base_session_id, 0, "expected in-place continuation");
+        assert!(enc.plan.reused > 0 && enc.plan.common >= enc.plan.reused);
+        assert_eq!(enc.plan.ids, tok.encode_spans(&follow, &fspans, 1));
+        table.lock().unwrap().abandon(enc.plan.session_id);
     }
 }

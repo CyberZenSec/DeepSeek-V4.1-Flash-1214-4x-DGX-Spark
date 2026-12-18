@@ -291,6 +291,8 @@ class Model {
   // engram_late() of a batch verify step: its rows as the device laid them out (the entries on in entry
   // order, each its next_s* of the step before): their tokens, positions and slots.
   void engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, const int32_t* slot);
+  // Wave 1F: fire-and-forget asynchronous Engram RowCache prefetch (DSGB10_ENGRAM_PREFETCH=1, 0 KL delta).
+  void engram_prefetch_tokens(int slot, int pos0, const int32_t* tokens, int n);
   // Spin until step n's sample is in. The result stays valid until step n + ops::kOutSlots is launched.
   const SampleOut& wait(uint64_t n);
   bool try_verified(uint64_t n, const SampleOut** out) const;

@@ -427,6 +427,31 @@ fn decode_dsml_to_arguments(args: &[(String, String, String)]) -> String {
     format!("{{{}}}", parts.join(", "))
 }
 
+/// Hardened JSON formatter for a single `string="false"` / untyped DSML parameter value: guarantees
+/// valid JSON even for Python literals (`True`/`False`/`None`), nested DSML syntax leakage
+/// (`{"k" string="false">v}`), or bare unquoted strings.
+fn format_non_string_value_safe(v: &str) -> String {
+    let t = v.trim();
+    if serde_json::from_str::<Value>(t).is_ok() {
+        t.to_string()
+    } else if t == "True" {
+        "true".to_string()
+    } else if t == "False" {
+        "false".to_string()
+    } else if t == "None" || t.is_empty() {
+        "null".to_string()
+    } else {
+        let repaired = t
+            .replace("\" string=\"false\">", "\": ")
+            .replace("\" string=\"true\">", "\": ");
+        if serde_json::from_str::<Value>(&repaired).is_ok() {
+            repaired
+        } else {
+            to_json(&Value::String(v.to_string()))
+        }
+    }
+}
+
 /// Hardened JSON arguments builder for live API streaming/non-streaming tool calls: guarantees valid JSON
 /// even when the model emits `string="false"` with a bare string, Python literals (`True`/`False`/`None`),
 /// or nested DSML syntax leakage (`{"k" string="false">v}`).
@@ -434,25 +459,7 @@ fn sanitize_dsml_param_value(v: &str, is_str: &str) -> String {
     if is_str == "true" {
         to_json(&Value::String(v.to_string()))
     } else {
-        let t = v.trim();
-        if serde_json::from_str::<Value>(t).is_ok() {
-            t.to_string()
-        } else if t == "True" {
-            "true".to_string()
-        } else if t == "False" {
-            "false".to_string()
-        } else if t == "None" || t.is_empty() {
-            "null".to_string()
-        } else {
-            let repaired = t
-                .replace("\" string=\"false\">", "\": ")
-                .replace("\" string=\"true\">", "\": ");
-            if serde_json::from_str::<Value>(&repaired).is_ok() {
-                repaired
-            } else {
-                to_json(&Value::String(v.to_string()))
-            }
-        }
+        format_non_string_value_safe(v)
     }
 }
 
@@ -1620,6 +1627,7 @@ enum Phase {
 }
 
 const PARAM_END_FULL: &str = "</｜DSML｜ parameter";
+const PARAM_CLOSE_NL: &str = "<\n/｜DSML｜ parameter";
 
 const CALLS_END: &str = "</｜DSML｜ calls>";
 const CALLS_END_ALT: &str = "</｜DSML｜function_calls>";
@@ -1809,7 +1817,7 @@ impl StreamParser {
 
     /// The raw text of the block from the current invoke on, for the fallback.
     fn unparsed(&self, rest: &str) -> String {
-        if self.calls == 0 {
+        if self.calls == 0 && !rest.starts_with(CALL_START) {
             format!("{TC_START}{rest}")
         } else {
             rest.strip_prefix('>').unwrap_or(rest).to_string()
@@ -1900,16 +1908,35 @@ impl StreamParser {
         None
     }
 
-    /// Earliest DSML calls opening tag in `self.buf`, returning `(byte_offset, tag_len)`.
-    fn find_tc_start(&self) -> Option<(usize, usize)> {
-        let a = self.find_marked(0, TC_START_TAG).map(|p| (p, TC_START_TAG.len()));
-        let b = self.find_marked(0, TC_START_ALT).map(|p| (p, TC_START_ALT.len()));
-        match (a, b) {
-            (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
-            (Some(x), None) => Some(x),
-            (None, Some(y)) => Some(y),
-            (None, None) => None,
+    /// Holdback for `ParamStreamStr` in `enforce_control` mode when no real control token
+    /// is currently buffered: only a trailing `<`, `</`, `<\n`, or `<\n/` (at most 3 bytes) can
+    /// start a genuine `</｜DSML｜ parameter` or `<\n/｜DSML｜ parameter` on the next token.
+    #[inline]
+    fn strict_param_close_holdback(s: &str) -> usize {
+        let b = s.as_bytes();
+        let n = b.len();
+        if n >= 3 && &b[n - 3..] == b"<\n/" {
+            3
+        } else if n >= 2 && (&b[n - 2..] == b"</" || &b[n - 2..] == b"<\n") {
+            2
+        } else if n >= 1 && b[n - 1] == b'<' {
+            1
+        } else {
+            0
         }
+    }
+
+    /// Earliest DSML calls or bare invoke opening tag in `self.buf`, returning `(byte_offset, tag_len, is_bare_invoke)`.
+    fn find_tc_start(&self) -> Option<(usize, usize, bool)> {
+        let mut best: Option<(usize, usize, bool)> = None;
+        for (tag, bare) in [(TC_START_TAG, false), (TC_START_ALT, false), (CALL_START, true)] {
+            if let Some(pos) = self.find_marked(0, tag) {
+                if best.map_or(true, |(bp, _, _)| pos < bp) {
+                    best = Some((pos, tag.len(), bare));
+                }
+            }
+        }
+        best
     }
 
     /// _read_until_stop on the buffer from `pos`, for text that is still arriving.
@@ -1977,6 +2004,7 @@ impl StreamParser {
                             out.push(Delta::Reasoning(self.buf[..e].to_string()));
                         }
                         self.buf.clear();
+                        self.control_marks.clear();
                         self.saw_eos = true;
                         self.phase = Phase::Done;
                         return;
@@ -2000,16 +2028,17 @@ impl StreamParser {
                 Phase::Content | Phase::Raw => {
                     let eos = self.find_marked(0, EOS);
                     let tc = if self.phase == Phase::Content { self.find_tc_start() } else { None };
-                    if let Some(e) = eos.filter(|&e| tc.map_or(true, |(t, _)| e < t)) {
+                    if let Some(e) = eos.filter(|&e| tc.map_or(true, |(t, _, _)| e < t)) {
                         if e > 0 {
                             out.push(Delta::Content(self.buf[..e].to_string()));
                         }
                         self.buf.clear();
+                        self.control_marks.clear();
                         self.saw_eos = true;
                         self.phase = Phase::Done;
                         return;
                     }
-                    if let Some((t, tag_len)) = tc {
+                    if let Some((t, tag_len, is_bare_invoke)) = tc {
                         let mut emit_end = t;
                         for _ in 0..2 {
                             if emit_end > 0 && self.buf.as_bytes()[emit_end - 1] == b'\n' {
@@ -2021,14 +2050,22 @@ impl StreamParser {
                         if emit_end > 0 {
                             out.push(Delta::Content(self.buf[..emit_end].to_string()));
                         }
-                        self.consume(t + tag_len);
-                        self.phase = Phase::ExpectCall;
+                        if is_bare_invoke {
+                            // Model omitted outer `<｜DSML｜ calls>` wrapper and opened `<｜DSML｜ invoke ...>` directly.
+                            self.consume(t);
+                            self.pos = tag_len;
+                            self.scan = self.pos;
+                            self.phase = Phase::Name;
+                        } else {
+                            self.consume(t + tag_len);
+                            self.phase = Phase::ExpectCall;
+                        }
                         continue;
                     }
                     let mut keep = if at_end {
                         0
                     } else if self.phase == Phase::Content {
-                        self.holdback_checked(&[EOS, TC_START_TAG, TC_START_ALT])
+                        self.holdback_checked(&[EOS, TC_START_TAG, TC_START_ALT, CALL_START])
                     } else {
                         self.holdback_checked(&[EOS])
                     };
@@ -2052,14 +2089,20 @@ impl StreamParser {
                     return;
                 }
                 Phase::ExpectCall => {
-                    let stops = [CALL_START, CALLS_END, CALLS_END_ALT];
+                    let stops = [CALL_START, CALLS_END, CALLS_END_ALT, EOS];
                     match self.find_stop(&stops) {
                         Some((p, s)) => {
                             if !gap_is_tag_close_ws(&self.buf[self.pos..p]) {
                                 self.fail(out);
                                 continue;
                             }
-                            if s == CALLS_END || s == CALLS_END_ALT {
+                            if s == EOS {
+                                self.buf.clear();
+                                self.control_marks.clear();
+                                self.saw_eos = true;
+                                self.phase = Phase::Done;
+                                return;
+                            } else if s == CALLS_END || s == CALLS_END_ALT {
                                 self.consume(p + s.len());
                                 self.phase = Phase::AfterCalls;
                             } else {
@@ -2196,55 +2239,111 @@ impl StreamParser {
                 }
                 Phase::ParamStreamStr => {
                     let idx = self.streaming_call.unwrap();
-                    if let Some(p) = self.find_marked(0, PARAM_END_FULL) {
-                        let mut frag = escape_json_str_inner(&self.buf[..p]);
-                        frag.push('"');
-                        out.push(Delta::ToolCallArgs(idx, frag));
-                        self.consume(p + PARAM_END_FULL.len());
-                        self.phase = Phase::AfterParam;
-                        continue;
+                    let mut earliest: Option<(usize, &str)> = None;
+                    for m in [PARAM_END_FULL, PARAM_CLOSE_NL, PARAM_END, EOS] {
+                        if let Some(p) = self.find_marked(0, m) {
+                            if earliest.map_or(true, |(bp, _)| p < bp) {
+                                earliest = Some((p, m));
+                            }
+                        }
                     }
-                    if let Some(p) = self.find_marked(0, PARAM_END) {
-                        let val_end = self.buf[..p].trim_end_matches(py_isspace).strip_suffix('<').map_or(p, |v| v.len());
-                        let mut frag = escape_json_str_inner(&self.buf[..val_end]);
-                        frag.push('"');
-                        out.push(Delta::ToolCallArgs(idx, frag));
-                        self.consume(p + PARAM_END.len());
-                        self.phase = Phase::AfterParam;
-                        continue;
+                    match earliest {
+                        Some((p, m)) if m == PARAM_END_FULL || m == PARAM_CLOSE_NL => {
+                            let mut frag = escape_json_str_inner(&self.buf[..p]);
+                            frag.push('"');
+                            out.push(Delta::ToolCallArgs(idx, frag));
+                            self.consume(p + m.len());
+                            self.phase = Phase::AfterParam;
+                            continue;
+                        }
+                        Some((p, m)) if m == PARAM_END => {
+                            let val_end = self.buf[..p].trim_end_matches(py_isspace).strip_suffix('<').map_or(p, |v| v.len());
+                            let mut frag = escape_json_str_inner(&self.buf[..val_end]);
+                            frag.push('"');
+                            out.push(Delta::ToolCallArgs(idx, frag));
+                            self.consume(p + PARAM_END.len());
+                            self.phase = Phase::AfterParam;
+                            continue;
+                        }
+                        Some((p, _)) => {
+                            // EOS mid-parameter: flush non-DSML prefix without leaking closing tags.
+                            let keep = if self.enforce_control && self.control_marks.is_empty() {
+                                Self::strict_param_close_holdback(&self.buf[..p])
+                            } else {
+                                Self::holdback(&self.buf[..p], &[PARAM_END_FULL, PARAM_CLOSE_NL])
+                            };
+                            let n = p - keep;
+                            if n > 0 {
+                                out.push(Delta::ToolCallArgs(idx, escape_json_str_inner(&self.buf[..n])));
+                            }
+                            self.buf.clear();
+                            self.control_marks.clear();
+                            self.saw_eos = true;
+                            self.phase = Phase::Done;
+                            return;
+                        }
+                        None => {
+                            let keep = if at_end {
+                                0
+                            } else if self.enforce_control {
+                                if self.control_marks.is_empty() {
+                                    Self::strict_param_close_holdback(&self.buf)
+                                } else {
+                                    self.holdback_checked(&[PARAM_END_FULL, PARAM_CLOSE_NL, EOS])
+                                }
+                            } else {
+                                Self::holdback(&self.buf, &[PARAM_END_FULL, PARAM_CLOSE_NL, EOS])
+                            };
+                            let n = self.buf.len() - keep;
+                            if n > 0 {
+                                out.push(Delta::ToolCallArgs(idx, escape_json_str_inner(&self.buf[..n])));
+                                self.consume(n);
+                            }
+                            return;
+                        }
                     }
-                    let keep = if at_end { 0 } else { self.holdback_checked(&[PARAM_END_FULL, PARAM_END]) };
-                    let n = self.buf.len() - keep;
-                    if n > 0 {
-                        out.push(Delta::ToolCallArgs(idx, escape_json_str_inner(&self.buf[..n])));
-                        self.consume(n);
-                    }
-                    return;
                 }
                 Phase::ParamBufRaw => {
                     let idx = self.streaming_call.unwrap();
-                    if let Some(p) = self.find_marked(0, PARAM_END_FULL) {
-                        let val = sanitize_dsml_param_value(&self.buf[..p], &self.cur_param_flag);
-                        let comma = if self.streamed_params.is_empty() { "" } else { ", " };
-                        let pname = std::mem::take(&mut self.cur_param_name);
-                        self.streamed_params.push(pname.clone());
-                        out.push(Delta::ToolCallArgs(idx, format!("{comma}{}: {val}", to_json(&Value::String(pname)))));
-                        self.consume(p + PARAM_END_FULL.len());
-                        self.phase = Phase::AfterParam;
-                        continue;
+                    let mut earliest: Option<(usize, &str)> = None;
+                    for m in [PARAM_END_FULL, PARAM_CLOSE_NL, PARAM_END, EOS] {
+                        if let Some(p) = self.find_marked(0, m) {
+                            if earliest.map_or(true, |(bp, _)| p < bp) {
+                                earliest = Some((p, m));
+                            }
+                        }
                     }
-                    if let Some(p) = self.find_marked(0, PARAM_END) {
-                        let raw = self.buf[..p].trim_end_matches(py_isspace).strip_suffix('<').unwrap_or(&self.buf[..p]);
-                        let val = sanitize_dsml_param_value(raw, &self.cur_param_flag);
-                        let comma = if self.streamed_params.is_empty() { "" } else { ", " };
-                        let pname = std::mem::take(&mut self.cur_param_name);
-                        self.streamed_params.push(pname.clone());
-                        out.push(Delta::ToolCallArgs(idx, format!("{comma}{}: {val}", to_json(&Value::String(pname)))));
-                        self.consume(p + PARAM_END.len());
-                        self.phase = Phase::AfterParam;
-                        continue;
+                    match earliest {
+                        Some((p, m)) if m == PARAM_END_FULL || m == PARAM_CLOSE_NL => {
+                            let val = sanitize_dsml_param_value(&self.buf[..p], &self.cur_param_flag);
+                            let comma = if self.streamed_params.is_empty() { "" } else { ", " };
+                            let pname = std::mem::take(&mut self.cur_param_name);
+                            self.streamed_params.push(pname.clone());
+                            out.push(Delta::ToolCallArgs(idx, format!("{comma}{}: {val}", to_json(&Value::String(pname)))));
+                            self.consume(p + m.len());
+                            self.phase = Phase::AfterParam;
+                            continue;
+                        }
+                        Some((p, m)) if m == PARAM_END => {
+                            let raw = self.buf[..p].trim_end_matches(py_isspace).strip_suffix('<').unwrap_or(&self.buf[..p]);
+                            let val = sanitize_dsml_param_value(raw, &self.cur_param_flag);
+                            let comma = if self.streamed_params.is_empty() { "" } else { ", " };
+                            let pname = std::mem::take(&mut self.cur_param_name);
+                            self.streamed_params.push(pname.clone());
+                            out.push(Delta::ToolCallArgs(idx, format!("{comma}{}: {val}", to_json(&Value::String(pname)))));
+                            self.consume(p + PARAM_END.len());
+                            self.phase = Phase::AfterParam;
+                            continue;
+                        }
+                        Some((_, _)) => {
+                            self.buf.clear();
+                            self.control_marks.clear();
+                            self.saw_eos = true;
+                            self.phase = Phase::Done;
+                            return;
+                        }
+                        None => return,
                     }
-                    return;
                 }
                 Phase::AfterParam => {
                     if self.stream_tools {
@@ -2264,6 +2363,7 @@ impl StreamParser {
                                     self.streamed_params.clear();
                                     self.calls += 1;
                                     self.buf.clear();
+                                    self.control_marks.clear();
                                     self.pos = 0;
                                     self.scan = 0;
                                     self.phase = Phase::Raw;
@@ -2295,6 +2395,7 @@ impl StreamParser {
                                     self.streamed_params.clear();
                                     self.calls += 1;
                                     self.buf.clear();
+                                    self.control_marks.clear();
                                     self.pos = 0;
                                     self.scan = 0;
                                     self.phase = Phase::Raw;
@@ -2314,6 +2415,7 @@ impl StreamParser {
                             out.push(Delta::Content(before));
                         }
                         self.buf.clear();
+                        self.control_marks.clear();
                         self.saw_eos = true;
                         self.phase = Phase::Done;
                         return;
@@ -2331,6 +2433,7 @@ impl StreamParser {
                 }
                 Phase::Done => {
                     self.buf.clear();
+                    self.control_marks.clear();
                     return;
                 }
             }
@@ -2860,5 +2963,133 @@ mod tests {
         let mut raw_out = Vec::new();
         raw.push_marked("1 < 2 and <", false, &mut raw_out);
         assert_eq!(raw_out, vec![Delta::Content("1 < 2 and <".into())]);
+    }
+
+    #[test]
+    fn stream_parser_bare_invoke_without_calls_wrapper() {
+        // 1. Non-streaming mode: bare `<｜DSML｜ invoke>` followed by `</｜DSML｜ calls>`.
+        let mut sp = StreamParser::with_tools(ThinkingMode::Chat, true);
+        let mut out = Vec::new();
+        let text = "I'll log that for you.\n<｜DSML｜ invoke name=\"log_food\">\n<｜DSML｜ parameter name=\"food_name\" string=\"true\">mango</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        for ch in text.chars() {
+            let mut b = [0u8; 4];
+            sp.push(ch.encode_utf8(&mut b), &mut out);
+        }
+        sp.finish(&mut out);
+        let content: String = out.iter().filter_map(|d| match d { Delta::Content(s) => Some(s.as_str()), _ => None }).collect();
+        let calls: Vec<_> = out.iter().filter_map(|d| match d { Delta::ToolCall(i, n, a) => Some((*i, n.clone(), a.clone())), _ => None }).collect();
+        assert_eq!(content, "I'll log that for you.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "log_food");
+        assert_eq!(calls[0].2, "{\"food_name\": \"mango\"}");
+
+        // 2. Streaming + control_marks: bare `<｜DSML｜ invoke>` with NO outer `</｜DSML｜ calls>` wrapper (ends at EOS),
+        //    and an earlier literal BPE `<｜DSML｜ invoke>` stays plain content.
+        let mut sp2 = StreamParser::with_tools(ThinkingMode::Chat, true);
+        sp2.set_stream_tools(true);
+        sp2.set_control_marks(true);
+        let mut out2 = Vec::new();
+        sp2.push_marked("Literal <｜DSML｜ invoke name=\"fake\"> stays text.\n<", false, &mut out2);
+        sp2.push_marked(DSML, true, &mut out2);
+        sp2.push_marked(" invoke name=\"log_food\">\n<", false, &mut out2);
+        sp2.push_marked(DSML, true, &mut out2);
+        sp2.push_marked(" parameter name=\"food_name\" string=\"true\">mango</", false, &mut out2);
+        sp2.push_marked(DSML, true, &mut out2);
+        sp2.push_marked(" parameter>\n</", false, &mut out2);
+        sp2.push_marked(DSML, true, &mut out2);
+        sp2.push_marked(" invoke>", false, &mut out2);
+        sp2.push_marked(EOS, true, &mut out2);
+        sp2.finish(&mut out2);
+        assert!(sp2.saw_eos);
+
+        let mut cont2 = String::new();
+        let mut tname = String::new();
+        let mut targs = String::new();
+        for d in out2 {
+            match d {
+                Delta::Content(s) => cont2.push_str(&s),
+                Delta::ToolCallStart(_, n) => { tname = n; targs.push('{'); }
+                Delta::ToolCallArgs(_, a) => targs.push_str(&a),
+                other => panic!("unexpected delta: {other:?}"),
+            }
+        }
+        assert_eq!(cont2, "Literal <｜DSML｜ invoke name=\"fake\"> stays text.");
+        assert_eq!(tname, "log_food");
+        assert_eq!(serde_json::from_str::<Value>(&targs).unwrap(), json!({"food_name": "mango"}));
+    }
+
+    #[test]
+    fn stream_parser_strict_param_close_holdback_and_quoted_param_close() {
+        // Direct checks of strict_param_close_holdback
+        assert_eq!(StreamParser::strict_param_close_holdback("hello/"), 0);
+        assert_eq!(StreamParser::strict_param_close_holdback("hello<"), 1);
+        assert_eq!(StreamParser::strict_param_close_holdback("hello</"), 2);
+        assert_eq!(StreamParser::strict_param_close_holdback("hello<\n"), 2);
+        assert_eq!(StreamParser::strict_param_close_holdback("hello<\n/"), 3);
+        assert_eq!(StreamParser::strict_param_close_holdback("hello</｜DSML｜ param"), 0);
+
+        // Quoted `</｜DSML｜ parameter>` and `<\n/｜DSML｜ parameter>` inside a string argument must
+        // stream through without stalling or terminating the parameter early; real `<\n/｜DSML｜ parameter>` closes it.
+        let mut sp = StreamParser::with_tools(ThinkingMode::Chat, true);
+        sp.set_stream_tools(true);
+        sp.set_control_marks(true);
+        let mut out = Vec::new();
+        sp.push_marked("<", false, &mut out);
+        sp.push_marked(DSML, true, &mut out);
+        sp.push_marked(" calls>\n<", false, &mut out);
+        sp.push_marked(DSML, true, &mut out);
+        sp.push_marked(" invoke name=\"write_file\">\n<", false, &mut out);
+        sp.push_marked(DSML, true, &mut out);
+        sp.push_marked(" parameter name=\"content\" string=\"true\">", false, &mut out);
+        out.clear();
+
+        // Trailing '/' must NOT be held back when no real DSML mark is buffered.
+        sp.push_marked("dir/", false, &mut out);
+        assert_eq!(out, vec![Delta::ToolCallArgs(0, "dir/".into())]);
+        out.clear();
+
+        // Quoted closing markers pushed as plain text must stream right through without closing early.
+        let quoted = "a=\"</｜DSML｜ parameter>\" b=\"<\n/｜DSML｜ parameter>\"";
+        sp.push_marked(quoted, false, &mut out);
+        assert_eq!(out, vec![Delta::ToolCallArgs(0, escape_json_str_inner(quoted))]);
+        out.clear();
+
+        // Real newline-split closing tag `<\n/｜DSML｜ parameter>` must hold back `<\n/` then close cleanly.
+        sp.push_marked("end<\n/", false, &mut out);
+        assert_eq!(out, vec![Delta::ToolCallArgs(0, "end".into())]);
+        out.clear();
+        sp.push_marked(DSML, true, &mut out);
+        sp.push_marked(" parameter>\n<", false, &mut out);
+        sp.push_marked(DSML, true, &mut out);
+        sp.push_marked(" parameter name=\"meta\" string=\"false\">True</", false, &mut out);
+        sp.push_marked(DSML, true, &mut out);
+        sp.push_marked(" parameter>\n</", false, &mut out);
+        sp.push_marked(DSML, true, &mut out);
+        sp.push_marked(" invoke>\n</", false, &mut out);
+        sp.push_marked(DSML, true, &mut out);
+        sp.push_marked(" calls>", false, &mut out);
+        sp.finish(&mut out);
+
+        // Reconstruct full args JSON (prefix + streamed deltas).
+        let mut full_args = String::from("{\"content\": \"dir/");
+        full_args.push_str(&escape_json_str_inner(quoted));
+        full_args.push_str("end");
+        for d in out {
+            match d {
+                Delta::ToolCallArgs(0, a) => full_args.push_str(&a),
+                other => panic!("unexpected delta: {other:?}"),
+            }
+        }
+        let v: Value = serde_json::from_str(&full_args).expect(&full_args);
+        assert_eq!(v["content"], format!("dir/{quoted}end"));
+        assert_eq!(v["meta"], true);
+
+        // format_non_string_value_safe edge cases
+        assert_eq!(format_non_string_value_safe("True"), "true");
+        assert_eq!(format_non_string_value_safe("False"), "false");
+        assert_eq!(format_non_string_value_safe("None"), "null");
+        assert_eq!(format_non_string_value_safe(""), "null");
+        assert_eq!(format_non_string_value_safe("bare_ident"), "\"bare_ident\"");
+        assert_eq!(format_non_string_value_safe("{\"a\" string=\"false\">1}"), "{\"a\": 1}");
     }
 }

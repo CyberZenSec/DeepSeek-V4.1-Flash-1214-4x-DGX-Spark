@@ -67,8 +67,8 @@ constexpr int32_t kSampNoCjk = 1 << 28;  // ban CJK/Han tokens via cjk_ban_mask.
 // equals the window's token there; the entry's drafts are then the (at most max) tokens after it instead of the draft
 // module's (spec_batch.h). Every draft is verified as any draft is, so a wrong window costs rows, never a token.
 // mode bit 0: only when the draft module's own gated drafts agree with the window.
-constexpr int kCopyWin = 4;    // windows a step
-constexpr int kCopyTok = 256;  // their tokens, in all
+constexpr int kCopyWin = 32;    // windows a step (Wave 1F: multi-user Dual-SAM)
+constexpr int kCopyTok = 1024;  // their tokens, in all
 struct CopyWin {
   int32_t ent, pos0, off, n, max, mode;
 };
@@ -119,18 +119,24 @@ struct StepIn {
   // (DSGB10_WIDE_SMIN; a row past 16 costs ~2.4 ms against ~3.7 ms a row at 16, so a draft must pay for it)
   float wsmin;
   // wide64: the gate's step-cost model (ms) by the rows R a step runs: R <= kDecodeRows: wcost[0] + wcost[1] R; a
-  // wide bucket of Rb rows: wcost[2] + wcost[3] Rb (DSGB10_WIDE_COST; fit to serve's GPU ms by rows, 2026-11-05: 26, 2.1, 56, 1.6)
+  // wide bucket of Rb rows: concave piecewise linear + S*nd drafter offset:
+  //   Rb <= wcost_ex[0]: wcost[2] + wcost[3] * Rb + wcost_ex[2]
+  //   Rb >  wcost_ex[0]: (wcost[2] + wcost[3] * Bk) + wcost_ex[1] * (Rb - Bk) + wcost_ex[2]
+  // DSGB10_WIDE_COST=c0,c1,c2,c3[,Bk,c4[,cs]] (4-arg form keeps Bk=0, c4=c3, cs=0 for backwards compatibility).
   float wcost[4];
+  float wcost_ex[3];        // [0]=Bk (knee rows, 0=single slope), [1]=c4 (post-knee ms/row), [2]=drafter_ms (cs*S*nd)
+  int32_t wide_use_thresh;  // 1: honor DSGB10_WIDE_THRESH in wide steps even when --spec-gate ratio is set
+  // Unified nonlinear batch allocator (DSGB10_BATCH_ALLOC_V7 / DSGB10_BATCH_GLOBAL: 1=myopic, 2=Dinkelbach)
+  // Placed before copy_on/copy/copy_tok so compact k_spec_in_batch copy (up to offsetof(copy) when copy_on==0) always copies them.
+  int32_t batch_global_r16;
+  uint32_t batch_lambda_q;          // aggregate tok/ms * 1e6 (deterministic across all ranks)
+  uint32_t batch_allowed_mask;      // 25-bit mask of allowed (spec_body(R)+1) buckets
+  uint32_t batch_cost_us[25];       // calibrated step latency in us for active S, indexed by spec_body(R)+1
   // copy drafts (above): read only when sbatch = 1 and copy_on = 1. copy_cap: the step's rows in all, at most, once a
   // window is used (the entries' own rows always fit; a step already in a wide bucket may fill that bucket)
   int32_t copy_on, copy_cap;
   CopyWin copy[kCopyWin];
   int32_t copy_tok[kCopyTok];
-  // Unified nonlinear batch allocator (DSGB10_BATCH_ALLOC_V7 / DSGB10_BATCH_GLOBAL: 1=myopic, 2=Dinkelbach)
-  int32_t batch_global_r16;
-  uint32_t batch_lambda_q;          // aggregate tok/ms * 1e6 (deterministic across all ranks)
-  uint32_t batch_allowed_mask;      // 25-bit mask of allowed (spec_body(R)+1) buckets
-  uint32_t batch_cost_us[25];       // calibrated step latency in us for active S, indexed by spec_body(R)+1
 };
 static_assert(sizeof(StepIn) % 4 == 0, "StepIn is copied word by word");
 // slot = *counter % kInSlots of ring -> dev, feedback tokens resolved from fb, ++*counter.

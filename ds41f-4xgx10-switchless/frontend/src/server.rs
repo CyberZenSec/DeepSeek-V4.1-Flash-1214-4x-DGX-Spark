@@ -11,7 +11,7 @@ use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
 use crate::protocol::{DoneReason, Submit, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED};
 use crate::pyjson::truthy;
-use crate::session::SessionTable;
+use crate::session::{encode_reserved, Plan, PreparedSession, SessionTable};
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -182,16 +182,32 @@ pub struct App {
     think_end_id: Option<u32>,
     dsml_id: Option<u32>,
     eos_id: Option<u32>,
+    /// Pre-tokenized Phase-2 budget wrap-up cue + `</think>` + `\n` (computed once at startup).
+    wrap_ids: Vec<u32>,
     counter: AtomicU64,
     /// TensorFold + vLLM-compat Prometheus counters & histograms (metrics.rs)
     pub metrics: crate::metrics::Metrics,
 }
+
+const THINK_WRAP_PRE: &str = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n";
 
 impl App {
     pub fn new(cfg: ServerConfig, tok: Arc<Tokenizer>, engine: EngineClient) -> Arc<App> {
         let think_end_id = tok.token_id(THINK_END);
         let dsml_id = tok.token_id(DSML);
         let eos_id = tok.token_id(EOS);
+        let wrap_ids = match think_end_id {
+            Some(te_id) => {
+                let pre_ids = tok.encode(THINK_WRAP_PRE);
+                let nl_ids = tok.encode("\n");
+                let mut v = Vec::with_capacity(pre_ids.len() + 1 + nl_ids.len());
+                v.extend_from_slice(&pre_ids);
+                v.push(te_id);
+                v.extend_from_slice(&nl_ids);
+                v
+            }
+            None => Vec::new(),
+        };
         let gate = Gate::new(cfg.hold);
         let image_rows = crate::vision::RowsInFlight::new(cfg.max_image_rows_in_flight);
         Arc::new(App {
@@ -201,10 +217,13 @@ impl App {
             gate,
             image_rows,
             img_cache: Mutex::new(ImgCache::new()),
-            sessions: Mutex::new(SessionTable::new(256, 16 << 20)),
+            // Sized for 224..512+ simultaneous active SSE streams plus idle multi-turn prefix cache
+            // without triggering eviction thrash at c=256.
+            sessions: Mutex::new(SessionTable::new(1024, 64 << 20)),
             think_end_id,
             dsml_id,
             eos_id,
+            wrap_ids,
             counter: AtomicU64::new(0),
             metrics: crate::metrics::Metrics::new(),
         })
@@ -229,20 +248,26 @@ impl App {
     }
 
     fn random_hex(&self, n: usize) -> String {
-        // splitmix64 over time and a counter: ids only need to be unique
+        // splitmix64 over time and a counter: ids only need to be unique; single allocation.
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut x = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64
             ^ self.counter.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E3779B97F4A7C15);
-        let mut s = String::new();
-        while s.len() < n {
+        let mut buf = Vec::with_capacity(n);
+        while buf.len() < n {
             x = x.wrapping_add(0x9E3779B97F4A7C15);
             let mut z = x;
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
             z ^= z >> 31;
-            s.push_str(&format!("{z:016x}"));
+            for shift in (0..64).step_by(4).rev() {
+                if buf.len() == n {
+                    break;
+                }
+                buf.push(HEX[((z >> shift) & 0xF) as usize]);
+            }
         }
-        s.truncate(n);
-        s
+        // SAFETY: `buf` contains only ASCII hex digits.
+        unsafe { String::from_utf8_unchecked(buf) }
     }
 }
 
@@ -1179,6 +1204,14 @@ impl JsonFenceFilter {
         JsonFenceFilter { enabled, phase: 0, saw_fence: false, buf: String::new() }
     }
 
+    /// Zero-allocation fast path when JSON fence stripping is disabled or no opening fence was seen.
+    fn push_cow<'a>(&mut self, s: &'a str) -> std::borrow::Cow<'a, str> {
+        if !self.enabled || (self.phase == 1 && !self.saw_fence) {
+            return std::borrow::Cow::Borrowed(s);
+        }
+        std::borrow::Cow::Owned(self.push(s))
+    }
+
     fn push(&mut self, s: &str) -> String {
         if !self.enabled {
             return s.to_string();
@@ -1264,6 +1297,7 @@ struct Gen {
     stopper: StopMatcher,
     parser: StreamParser,
     dec: StreamDecoder,
+    tok_scratch: String,
     want_logprobs: bool,
     n_top_logprobs: u32,
     /// Remaining answer-reserve token budget for Phase-2 `</think>` wrap-up (0 = disabled or already used)
@@ -1292,6 +1326,49 @@ struct Gen {
     metered: bool,
     trace_frame: u64,
     trace_last_vis: Option<Instant>,
+}
+
+/// Feed one decoded token through `StopMatcher` into `StreamParser`, preserving control-token
+/// provenance even when a user stop string holds back part of a prefix or a control marker.
+/// Returns `true` if a user stop sequence matched.
+fn feed_token_through_stopper(
+    stopper: &mut StopMatcher,
+    parser: &mut StreamParser,
+    text: &str,
+    ctrl: Option<&str>,
+    out: &mut Vec<Delta>,
+) -> bool {
+    let (pass, hit) = stopper.push_cow(text);
+    if hit {
+        if !pass.is_empty() {
+            parser.push_marked(&pass, false, out);
+        }
+        return true;
+    }
+    if let Some(marker) = ctrl {
+        if let Some(prefix) = pass.strip_suffix(marker) {
+            if !prefix.is_empty() {
+                parser.push_marked(prefix, false, out);
+            }
+            parser.push_marked(marker, true, out);
+        } else {
+            // A user stop sequence held back part (or all) of a special control token;
+            // flush the held tail so the control token boundary is processed atomically.
+            let mut combined = pass.into_owned();
+            combined.push_str(&stopper.finish());
+            if let Some(prefix) = combined.strip_suffix(marker) {
+                if !prefix.is_empty() {
+                    parser.push_marked(prefix, false, out);
+                }
+                parser.push_marked(marker, true, out);
+            } else if !combined.is_empty() {
+                parser.push_marked(&combined, true, out);
+            }
+        }
+    } else if !pass.is_empty() {
+        parser.push_marked(&pass, false, out);
+    }
+    false
 }
 
 impl Gen {
@@ -1326,8 +1403,10 @@ impl Gen {
                         self.kept = self.ids.len();
                         let tb = self.app.tok.token_bytes(id);
                         in_raw_bytes += tb.len();
-                        self.gen_bytes.extend_from_slice(tb);
-                        self.gen_ends.push(self.gen_bytes.len());
+                        if self.app.cfg.loop_guard.is_some() {
+                            self.gen_bytes.extend_from_slice(tb);
+                            self.gen_ends.push(self.gen_bytes.len());
+                        }
                         if self.stop_ids.contains(&id) {
                             // a stop id ends the output; its text is not part of the answer
                             self.flush(out);
@@ -1361,15 +1440,19 @@ impl Gen {
                                 "top_logprobs": tops
                             }));
                         }
-                        let mut text = String::new();
-                        self.dec.push(&self.app.tok, id, &mut text);
-                        in_dec_bytes += text.len();
-                        let (pass, hit) = self.stopper.push(&text);
-                        let is_ctrl = Some(id) == self.app.think_end_id
-                            || Some(id) == self.app.dsml_id
-                            || Some(id) == self.app.eos_id;
-                        self.parser.push_marked(&pass, is_ctrl, out);
-                        if hit {
+                        self.tok_scratch.clear();
+                        self.dec.push(&self.app.tok, id, &mut self.tok_scratch);
+                        in_dec_bytes += self.tok_scratch.len();
+                        let ctrl = if Some(id) == self.app.think_end_id {
+                            Some(THINK_END)
+                        } else if Some(id) == self.app.dsml_id {
+                            Some(DSML)
+                        } else if Some(id) == self.app.eos_id {
+                            Some(EOS)
+                        } else {
+                            None
+                        };
+                        if feed_token_through_stopper(&mut self.stopper, &mut self.parser, &self.tok_scratch, ctrl, out) {
                             self.stopped = Some(Finish::Stop);
                             self.app.engine.cancel(self.req_id);
                         }
@@ -1387,11 +1470,14 @@ impl Gen {
                             }
                         }
                     }
+                    if out.len() > 1 {
+                        coalesce_deltas(out);
+                    }
                     let trace_zero = {
                         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                         *ON.get_or_init(|| std::env::var("DSGB10_SSE_ZERO_TRACE").ok().as_deref() == Some("1"))
                     };
-                    let emitted_deltas = out.len() - out_before;
+                    let emitted_deltas = out.len().saturating_sub(out_before);
                     if trace_zero {
                         let dt_ms = self.trace_last_vis.map(|p| arr_now.duration_since(p).as_secs_f64() * 1e3).unwrap_or(0.0);
                         if emitted_deltas == 0 || dt_ms >= 95.0 {
@@ -1445,80 +1531,77 @@ impl Gen {
                             if extra_budget > 0 {
                                 let mut rest = String::new();
                                 self.dec.finish(&mut rest);
+                                let mut hit_stop = false;
                                 if !rest.is_empty() {
-                                    let (pass, _hit) = self.stopper.push(&rest);
+                                    let (pass, hit) = self.stopper.push(&rest);
                                     self.parser.push_marked(&pass, false, out);
+                                    hit_stop = hit;
                                 }
-                                let wrap_pre = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n";
-                                let wrap_ids: Vec<u32> = if in_reas {
-                                    let pre_ids = self.app.tok.encode(wrap_pre);
-                                    let nl_ids = self.app.tok.encode("\n");
-                                    let mut v = Vec::with_capacity(pre_ids.len() + 1 + nl_ids.len());
-                                    v.extend_from_slice(&pre_ids);
-                                    v.push(te_id);
-                                    v.extend_from_slice(&nl_ids);
-                                    v
+                                if hit_stop {
+                                    self.stopped = Some(Finish::Stop);
                                 } else {
-                                    Vec::new()
-                                };
-                                let prefix_len = self.prompt_ids.len() + self.ids.len();
-                                let total_len = prefix_len + wrap_ids.len();
-                                if total_len < self.ctx_limit {
-                                    let mut full_prompt = Vec::with_capacity(total_len);
-                                    full_prompt.extend_from_slice(&self.prompt_ids);
-                                    full_prompt.extend_from_slice(&self.ids);
-                                    full_prompt.extend_from_slice(&wrap_ids);
-                                    for &wid in &wrap_ids {
-                                        self.ids.push(wid);
-                                        let tb = self.app.tok.token_bytes(wid);
-                                        self.gen_bytes.extend_from_slice(tb);
-                                        self.gen_ends.push(self.gen_bytes.len());
-                                    }
-                                    self.kept = self.ids.len();
-                                    if in_reas {
-                                        self.parser.push_marked(wrap_pre, false, out);
-                                        self.parser.push_marked(THINK_END, true, out);
-                                        self.parser.push_marked("\n", false, out);
-                                    }
-                                    let phase2_max = (extra_budget as usize).min(self.ctx_limit - total_len) as u32;
-                                    let submit2 = Submit {
-                                        req_id: 0,
-                                        session_id: self.session_id,
-                                        base_session_id: 0,
-                                        seed: self.cont_seed.map_or(0, |s| s.wrapping_add(1)),
-                                        temperature: self.cont_temperature,
-                                        top_p: self.cont_top_p,
-                                        top_k: self.cont_top_k,
-                                        max_new_tokens: phase2_max,
-                                        flags: self.cont_flags,
-                                        n_top_logprobs: if self.want_logprobs { self.n_top_logprobs } else { 0 },
-                                        prefix_hint: prefix_len as u32,
-                                        stop_ids: self.stop_ids.clone(),
-                                        prompt: full_prompt,
-                                        images: None,
-                                        prediction: Vec::new(),
-                                    };
-                                    match self.app.engine.submit(submit2) {
-                                        Ok((req_id2, rx2)) => {
-                                            eprintln!(
-                                                "req {} -> {} session {}: thinking reserve {} (+{} answer tok after {} tok)",
-                                                self.req_id,
-                                                req_id2,
-                                                self.session_id,
-                                                if in_reas { "wrap-up" } else { "answer-cont" },
-                                                phase2_max,
-                                                self.kept
-                                            );
-                                            self.req_id = req_id2;
-                                            self.rx = rx2;
-                                            self.done = false;
-                                            if !out.is_empty() {
-                                                return None;
+                                    let wrap_slice: &[u32] = if in_reas { &self.app.wrap_ids } else { &[] };
+                                    let prefix_len = self.prompt_ids.len() + self.ids.len();
+                                    let total_len = prefix_len + wrap_slice.len();
+                                    if total_len < self.ctx_limit {
+                                        let mut full_prompt = Vec::with_capacity(total_len);
+                                        full_prompt.extend_from_slice(&self.prompt_ids);
+                                        full_prompt.extend_from_slice(&self.ids);
+                                        full_prompt.extend_from_slice(wrap_slice);
+                                        for &wid in wrap_slice {
+                                            self.ids.push(wid);
+                                            if self.app.cfg.loop_guard.is_some() {
+                                                let tb = self.app.tok.token_bytes(wid);
+                                                self.gen_bytes.extend_from_slice(tb);
+                                                self.gen_ends.push(self.gen_bytes.len());
                                             }
-                                            continue;
                                         }
-                                        Err(e) => {
-                                            eprintln!("req {} session {}: thinking reserve submit failed ({e}); returning Phase 1", self.req_id, self.session_id);
+                                        self.kept = self.ids.len();
+                                        if in_reas {
+                                            self.parser.push_marked(THINK_WRAP_PRE, false, out);
+                                            self.parser.push_marked(THINK_END, true, out);
+                                            self.parser.push_marked("\n", false, out);
+                                        }
+                                        let phase2_max = (extra_budget as usize).min(self.ctx_limit - total_len) as u32;
+                                        let submit2 = Submit {
+                                            req_id: 0,
+                                            session_id: self.session_id,
+                                            base_session_id: 0,
+                                            seed: self.cont_seed.map_or(0, |s| s.wrapping_add(1)),
+                                            temperature: self.cont_temperature,
+                                            top_p: self.cont_top_p,
+                                            top_k: self.cont_top_k,
+                                            max_new_tokens: phase2_max,
+                                            flags: self.cont_flags,
+                                            n_top_logprobs: if self.want_logprobs { self.n_top_logprobs } else { 0 },
+                                            prefix_hint: prefix_len as u32,
+                                            stop_ids: self.stop_ids.clone(),
+                                            prompt: full_prompt,
+                                            images: None,
+                                            prediction: Vec::new(),
+                                        };
+                                        match self.app.engine.submit(submit2) {
+                                            Ok((req_id2, rx2)) => {
+                                                eprintln!(
+                                                    "req {} -> {} session {}: thinking reserve {} (+{} answer tok after {} tok)",
+                                                    self.req_id,
+                                                    req_id2,
+                                                    self.session_id,
+                                                    if in_reas { "wrap-up" } else { "answer-cont" },
+                                                    phase2_max,
+                                                    self.kept
+                                                );
+                                                self.req_id = req_id2;
+                                                self.rx = rx2;
+                                                self.done = false;
+                                                if !out.is_empty() {
+                                                    return None;
+                                                }
+                                                continue;
+                                            }
+                                            Err(e) => {
+                                                eprintln!("req {} session {}: thinking reserve submit failed ({e}); returning Phase 1", self.req_id, self.session_id);
+                                            }
                                         }
                                     }
                                 }
@@ -1544,16 +1627,23 @@ impl Gen {
                         Some(te) if self.parser_was_thinking() => kept.iter().position(|&x| x == te).unwrap_or(kept.len()),
                         _ => 0,
                     };
+                    let prompt_len_ids = self.prompt_ids.len();
                     if self.loop_mode {
                         self.app.sessions.lock().unwrap().abandon(self.session_id);
                         self.app.engine.release(self.session_id);
                     } else if self.img_sigs.is_empty() {
-                        self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+                        let prep = PreparedSession::build(
+                            std::mem::take(&mut self.prompt_text),
+                            std::mem::take(&mut self.prompt_ids),
+                            &self.ids,
+                            &self.app.tok,
+                        );
+                        self.app.sessions.lock().unwrap().commit_prepared(self.session_id, prep);
                     } else {
                         self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids);
                     }
                     let usage = Usage {
-                        prompt: self.prompt_ids.len(),
+                        prompt: prompt_len_ids,
                         cached: self.cached_phase1.unwrap_or(d.cached_tokens),
                         completion: self.kept,
                         reasoning,
@@ -1598,16 +1688,50 @@ impl Gen {
         let mut rest = String::new();
         self.dec.finish(&mut rest);
         let (pass, hit) = self.stopper.push(&rest);
-        self.parser.push(&pass, out);
+        self.parser.push_marked(&pass, false, out);
         if !hit {
             let tail = self.stopper.finish();
-            self.parser.push(&tail, out);
+            self.parser.push_marked(&tail, false, out);
         }
     }
 
     fn parser_was_thinking(&self) -> bool {
         self.prompt_text.ends_with(crate::encoding::THINK_START)
     }
+}
+
+/// Coalesce adjacent same-variant deltas emitted within a single engine `Tokens` batch,
+/// reducing per-token String allocations and SSE JSON envelope writes under speculative decoding.
+fn coalesce_deltas(out: &mut Vec<Delta>) {
+    let mut w = 0usize;
+    for r in 0..out.len() {
+        if w > 0 {
+            let (head, tail) = out.split_at_mut(r);
+            let merged = match (&mut head[w - 1], &tail[0]) {
+                (Delta::Reasoning(dst), Delta::Reasoning(src)) => {
+                    dst.push_str(src);
+                    true
+                }
+                (Delta::Content(dst), Delta::Content(src)) => {
+                    dst.push_str(src);
+                    true
+                }
+                (Delta::ToolCallArgs(di, dst), Delta::ToolCallArgs(si, src)) if *di == *si => {
+                    dst.push_str(src);
+                    true
+                }
+                _ => false,
+            };
+            if merged {
+                continue;
+            }
+        }
+        if w != r {
+            out.swap(w, r);
+        }
+        w += 1;
+    }
+    out.truncate(w);
 }
 
 impl Drop for Gen {
@@ -1623,7 +1747,13 @@ impl Drop for Gen {
                 self.app.sessions.lock().unwrap().abandon(self.session_id);
                 self.app.engine.release(self.session_id);
             } else if self.img_sigs.is_empty() {
-                self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+                let prep = PreparedSession::build(
+                    std::mem::take(&mut self.prompt_text),
+                    std::mem::take(&mut self.prompt_ids),
+                    &self.ids,
+                    &self.app.tok,
+                );
+                self.app.sessions.lock().unwrap().commit_prepared(self.session_id, prep);
             } else {
                 self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids);
             }
@@ -1647,7 +1777,7 @@ impl Drop for PlanGuard {
     }
 }
 
-async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError> {
+async fn start(app: &Arc<App>, p: &mut Prepared, pass: Pass) -> Result<Gen, ApiError> {
     let unavailable = |msg: String| ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), msg);
     let Some(info) = app.engine.info() else {
         return Err(unavailable("engine not connected".into()));
@@ -1655,11 +1785,11 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     if !p.images.is_empty() {
         return start_images(app, p, pass, info).await;
     }
-    let (plan, prediction, mut guard) = {
+    let (prompt_text, plan, prediction, mut guard) = {
         let app2 = app.clone();
-        let text = p.prompt.clone();
-        let spans = p.special_spans.clone();
-        let parts = p.prediction.clone();
+        let text = std::mem::take(&mut p.prompt);
+        let spans = std::mem::take(&mut p.special_spans);
+        let parts = std::mem::take(&mut p.prediction);
         let p_loop = p.loop_mode;
         let p_ablit = p.ablit_mode;
         tokio::task::spawn_blocking(move || {
@@ -1676,20 +1806,27 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
                 pred.extend(app2.tok.encode_plain_parallel(part, app2.cfg.tokenize_threads));
             }
             pred.truncate(app2.cfg.prediction_max);
-            let (plan, released) = {
-                let mut t = app2.sessions.lock().unwrap();
-                if p_loop {
-                    t.plan_fresh_with_spans_for(&text, &spans, &app2.tok, app2.cfg.tokenize_threads, p_ablit)
-                } else {
-                    t.plan_with_spans_for(&text, &spans, &app2.tok, app2.cfg.tokenize_threads, p_ablit)
+            let (plan, released) = if p_loop {
+                let (sid, released) = app2.sessions.lock().unwrap().reserve_fresh_for(p_ablit);
+                let ids = app2.tok.encode_spans(&text, &spans, app2.cfg.tokenize_threads);
+                (Plan { session_id: sid, base_session_id: 0, reused: 0, ids, matched: 0, shared: 0, common: 0 }, released)
+            } else {
+                // Phase 1 (microseconds under lock): prefix lookup + session reservation.
+                let reserved = app2.sessions.lock().unwrap().reserve_plan_for(&text, &spans, p_ablit);
+                // Phase 2 (100% lock-free): BPE tokenization runs concurrently across requests.
+                let mut encoded = encode_reserved(reserved, &text, &app2.tok, app2.cfg.tokenize_threads);
+                // Phase 3 (microseconds under lock): count extra common tokens from `reused` onward.
+                if encoded.plan.matched != 0 {
+                    app2.sessions.lock().unwrap().finalize_plan(&mut encoded.plan);
                 }
+                (encoded.plan, encoded.released)
             };
             // Released inside spawn_blocking so a cancelled caller never leaks evicted engine sessions.
             for s in released {
                 app2.engine.release(s);
             }
             let guard = PlanGuard { app: app2, session_id: plan.session_id, active: true };
-            (plan, pred, guard)
+            (text, plan, pred, guard)
         })
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
@@ -1752,16 +1889,16 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         }
     };
     // where it starts (counts only); rank 0's "serve: req N restart:" line says what the engine found
-    eprintln!("req {req_id} plan: {}", plan.describe(p.prompt.len()));
+    eprintln!("req {req_id} plan: {}", plan.describe(prompt_text.len()));
     log_max_tokens_trim(req_id, &p, ctx, plan.ids.len());
     let mut parser = StreamParser::with_prefill(p.mode, p.tools, p.tool_prefill.clone());
-    parser.set_control_marks(p.stops.is_empty());
+    parser.set_control_marks(app.think_end_id.is_some() && app.dsml_id.is_some());
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
         req_id,
         session_id: plan.session_id,
-        prompt_text: p.prompt.clone(),
+        prompt_text,
         prompt_ids: plan.ids,
         img_sigs: Vec::new(),
         rx,
@@ -1769,6 +1906,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         stopper: StopMatcher::new(p.stops.clone()),
         parser,
         dec: StreamDecoder::default(),
+        tok_scratch: String::new(),
         want_logprobs: p.logprobs,
         n_top_logprobs: p.top_logprobs,
         reserve_left,
@@ -1893,7 +2031,7 @@ async fn encode_images_cached(
 /// A request with images (docs/vision.md): its images through the cached ViT encoder, the placeholders
 /// expanded into their spans, and collision-free vision prefix reuse via `SessionTable::plan_images`
 /// + `FLAG_KEEP` (exact `(start, rows, hash)` verification on both frontend and engine).
-async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine) -> Result<Gen, ApiError> {
+async fn start_images(app: &Arc<App>, p: &mut Prepared, pass: Pass, info: crate::protocol::HelloEngine) -> Result<Gen, ApiError> {
     let bad = |msg: String| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), msg);
     let Some(addr) = app.cfg.vision_addr.clone() else {
         return Err(bad("image, audio and video input are not supported".into()));
@@ -1903,11 +2041,16 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     let (enc, cached_imgs) = encode_images_cached(app, &addr, &p.images, image_timeout, app.cfg.max_image_rows).await.map_err(|e| {
         if crate::vision::is_request_error(&e) { bad(e) } else { ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e) }
     })?;
-    let raw_ids = {
-        let (app2, text, spans) = (app.clone(), p.prompt.clone(), p.special_spans.clone());
-        tokio::task::spawn_blocking(move || app2.tok.encode_spans(&text, &spans, app2.cfg.tokenize_threads))
-            .await
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
+    let (prompt_text, raw_ids) = {
+        let app2 = app.clone();
+        let text = std::mem::take(&mut p.prompt);
+        let spans = std::mem::take(&mut p.special_spans);
+        tokio::task::spawn_blocking(move || {
+            let ids = app2.tok.encode_spans(&text, &spans, app2.cfg.tokenize_threads);
+            (text, ids)
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
     };
     let (ids, starts) = crate::vision::expand(&raw_ids, &enc.rows).map_err(bad)?;
     let (n_images, n_rows, encoder_ms) = (enc.rows.len(), enc.rows.iter().sum::<u32>(), enc.ms);
@@ -1978,13 +2121,13 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     );
     log_max_tokens_trim(req_id, &p, ctx, ids.len());
     let mut parser = StreamParser::with_prefill(p.mode, p.tools, p.tool_prefill.clone());
-    parser.set_control_marks(p.stops.is_empty());
+    parser.set_control_marks(app.think_end_id.is_some() && app.dsml_id.is_some());
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
         req_id,
         session_id: plan.session_id,
-        prompt_text: p.prompt.clone(),
+        prompt_text,
         prompt_ids: ids,
         img_sigs,
         rx,
@@ -1992,6 +2135,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         stopper: StopMatcher::new(p.stops.clone()),
         parser,
         dec: StreamDecoder::default(),
+        tok_scratch: String::new(),
         want_logprobs: p.logprobs,
         n_top_logprobs: p.top_logprobs,
         reserve_left: 0,
@@ -2076,7 +2220,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     if p.stream {
         return stream(app, p, req, Some(pass));
     }
-    let mut gen = match start(&app, &p, pass).await {
+    let mut gen = match start(&app, &mut p, pass).await {
         Ok(g) => g,
         Err(e) => return e.response(),
     };
@@ -2174,9 +2318,9 @@ fn log_max_tokens_trim(req_id: u64, p: &Prepared, ctx: usize, prompt_len: usize)
 }
 
 /// The request's record, with --dump-dir.
-fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
+fn dump(app: &App, req: &Value, _p: &Prepared, gen: &Gen) {
     if let Some(dir) = &app.cfg.dump_dir {
-        let rec = json!({"request": req, "prompt": p.prompt, "ids": gen.prompt_ids, "session": gen.session_id, "req_id": gen.req_id});
+        let rec = json!({"request": req, "prompt": gen.prompt_text, "ids": gen.prompt_ids, "session": gen.session_id, "req_id": gen.req_id});
         if let Err(e) = std::fs::write(dir.join(format!("{:06}.json", gen.req_id)), rec.to_string()) {
             eprintln!("dump: {e}");
         }
@@ -2228,7 +2372,7 @@ impl UrgentPrefix {
 /// A streamed answer. Without a pass it waits at the gate first: the stream starts at once with a
 /// comment saying why, and a refusal (the hold limit, a shutdown) is its error event. Any stream gets
 /// a comment after KEEP_ALIVE without an event (waiting at the gate, or for a long prefill).
-fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Response {
+fn stream(app: Arc<App>, mut p: Prepared, req: Value, pass: Option<Pass>) -> Response {
     let (tx, rx) = mpsc::channel::<Event>(256);
     let max_tokens_asked = p.max_tokens_asked;
     let max_tokens_capped = p.max_tokens_capped;
@@ -2263,7 +2407,7 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
         let mut gen = tokio::select! {
             biased;
             _ = tx.closed() => return,
-            r = start(&app, &p, pass) => match r {
+            r = start(&app, &mut p, pass) => match r {
                 Ok(g) => g,
                 Err(e) => return last(e).await,
             },
@@ -2340,11 +2484,11 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                 let delta = match d {
                     Delta::Reasoning(s) => json!({"reasoning_content": s}),
                     Delta::Content(s) => {
-                        let clean = jfilter.push(&s);
+                        let clean = jfilter.push_cow(&s);
                         if clean.is_empty() {
                             continue;
                         }
-                        json!({"content": clean})
+                        json!({"content": clean.as_ref()})
                     }
                     Delta::ToolCall(i, name, args) => {
                         if !p.parallel_tool_calls && emitted_calls >= 1 {
@@ -3356,6 +3500,110 @@ pub(crate) mod tests {
         assert!(!p_off.ablit_mode);
         assert!(p_ab.ablit_mode);
         assert_eq!(p_ab.requested_model, "m-a4.0");
+    }
 
+    #[test]
+    fn stopper_control_token_holdback_preserves_control_marks() {
+        // User stop strings that partially overlap `</think>`, `<` + `｜DSML｜`, and EOS must NEVER
+        // drop or misalign `control_marks` in `StreamParser`.
+        let mut stopper = StopMatcher::new(vec![
+            "</think>STOP".into(),
+            "<STOP>".into(),
+            "<｜DSML｜ABORT".into(),
+            format!("{EOS}TAIL"),
+            "HALT".into(),
+        ]);
+        let mut parser = StreamParser::with_tools(ThinkingMode::Thinking, true);
+        parser.set_stream_tools(true);
+        parser.set_control_marks(true);
+        let mut out = Vec::new();
+
+        // Plain literal `</think>` inside reasoning stays reasoning (no control mark).
+        assert!(!feed_token_through_stopper(&mut stopper, &mut parser, "Think about </think> literal.", None, &mut out));
+        assert!(parser.in_reasoning());
+
+        // Real `</think>` token is held back by `"</think>STOP"` in StopMatcher, so
+        // `feed_token_through_stopper` flushes `stopper.finish()` atomically and closes reasoning.
+        assert!(!feed_token_through_stopper(&mut stopper, &mut parser, THINK_END, Some(THINK_END), &mut out));
+        assert!(!parser.in_reasoning());
+
+        // Prefix `<` held back by `"<STOP>"`, then real `｜DSML｜` held back by `"<｜DSML｜ABORT"`:
+        // flushing and splitting `(prefix, marker)` places the control mark at the exact `DSML` offset.
+        assert!(!feed_token_through_stopper(&mut stopper, &mut parser, "Calling tool.\n<", None, &mut out));
+        assert!(!feed_token_through_stopper(&mut stopper, &mut parser, DSML, Some(DSML), &mut out));
+        assert!(!feed_token_through_stopper(&mut stopper, &mut parser, " calls>\n<", None, &mut out));
+        assert!(!feed_token_through_stopper(&mut stopper, &mut parser, DSML, Some(DSML), &mut out));
+        assert!(!feed_token_through_stopper(&mut stopper, &mut parser, " invoke name=\"ping\">\n<", None, &mut out));
+        assert!(!feed_token_through_stopper(&mut stopper, &mut parser, DSML, Some(DSML), &mut out));
+        assert!(!feed_token_through_stopper(&mut stopper, &mut parser, " parameter name=\"x\" string=\"true\">ok</", None, &mut out));
+        assert!(!feed_token_through_stopper(&mut stopper, &mut parser, DSML, Some(DSML), &mut out));
+        assert!(!feed_token_through_stopper(&mut stopper, &mut parser, " parameter>\n</", None, &mut out));
+        assert!(!feed_token_through_stopper(&mut stopper, &mut parser, DSML, Some(DSML), &mut out));
+        assert!(!feed_token_through_stopper(&mut stopper, &mut parser, " invoke>\n</", None, &mut out));
+        assert!(!feed_token_through_stopper(&mut stopper, &mut parser, DSML, Some(DSML), &mut out));
+        assert!(!feed_token_through_stopper(&mut stopper, &mut parser, " calls>", None, &mut out));
+
+        // Real EOS held back by `"{EOS}TAIL"` still flushes atomically and marks `saw_eos`.
+        assert!(!feed_token_through_stopper(&mut stopper, &mut parser, EOS, Some(EOS), &mut out));
+        parser.finish(&mut out);
+        assert!(parser.saw_eos);
+
+        let mut reas = String::new();
+        let mut cont = String::new();
+        let mut tname = String::new();
+        let mut targs = String::new();
+        for d in out {
+            match d {
+                Delta::Reasoning(s) => reas.push_str(&s),
+                Delta::Content(s) => cont.push_str(&s),
+                Delta::ToolCallStart(_, n) => { tname = n; targs.push('{'); }
+                Delta::ToolCallArgs(_, a) => targs.push_str(&a),
+                other => panic!("unexpected delta: {other:?}"),
+            }
+        }
+        assert_eq!(reas, "Think about </think> literal.");
+        assert_eq!(cont, "Calling tool.");
+        assert_eq!(tname, "ping");
+        assert_eq!(serde_json::from_str::<Value>(&targs).unwrap(), json!({"x": "ok"}));
+
+        // When a user stop sequence actually matches, return `true` and pass pre-stop text cleanly.
+        let mut s2 = StopMatcher::new(vec!["HALT".into()]);
+        let mut p2 = StreamParser::with_tools(ThinkingMode::Chat, false);
+        p2.set_control_marks(true);
+        let mut out2 = Vec::new();
+        assert!(!feed_token_through_stopper(&mut s2, &mut p2, "hello HA", None, &mut out2));
+        assert!(feed_token_through_stopper(&mut s2, &mut p2, "LT world", None, &mut out2));
+        p2.finish(&mut out2);
+        let c2: String = out2.into_iter().filter_map(|d| match d { Delta::Content(s) => Some(s), _ => None }).collect();
+        assert_eq!(c2, "hello ");
+    }
+
+    #[test]
+    fn coalesce_deltas_merges_adjacent_same_variant_only() {
+        let mut out = vec![
+            Delta::Reasoning("step ".into()),
+            Delta::Reasoning("1".into()),
+            Delta::Content("hi ".into()),
+            Delta::Content("there".into()),
+            Delta::ToolCallStart(0, "ping".into()),
+            Delta::ToolCallArgs(0, "\"a\":".into()),
+            Delta::ToolCallArgs(0, "1}".into()),
+            Delta::ToolCallArgs(1, "\"b\":2}".into()),
+            Delta::ToolCall(2, "pong".into(), "{}".into()),
+            Delta::Content("done".into()),
+        ];
+        coalesce_deltas(&mut out);
+        assert_eq!(
+            out,
+            vec![
+                Delta::Reasoning("step 1".into()),
+                Delta::Content("hi there".into()),
+                Delta::ToolCallStart(0, "ping".into()),
+                Delta::ToolCallArgs(0, "\"a\":1}".into()),
+                Delta::ToolCallArgs(1, "\"b\":2}".into()),
+                Delta::ToolCall(2, "pong".into(), "{}".into()),
+                Delta::Content("done".into()),
+            ]
+        );
     }
 }

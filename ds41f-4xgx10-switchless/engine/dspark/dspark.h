@@ -355,6 +355,7 @@ class Draft {
   int vrows_ = kVocabRank;
   float *cf_w_ = nullptr, *cf_rec_ = nullptr, *cf_grec_ = nullptr, *cf_raw_ = nullptr;  // stack4: the confidence MLP (enable_cf)
   int cf_dbg_ = 0;
+  bool cf_batch_on_ = false;  // Wave 1E Branch B (DSGB10_CF_MLP_BATCH): fuse CF-MLP into batch markov_wide_kernel
   int nd_cur_ = 0;  // blk7: the rows of the draft() being captured (mix())
   const NoiseSamp* samp_ = nullptr; // per-session sampling metadata (always set by spec.cu for kNoiseNoCjk)
   const NoiseSamp* cpl_ = nullptr;  // couple: null = off

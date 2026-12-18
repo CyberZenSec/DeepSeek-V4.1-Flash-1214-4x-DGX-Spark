@@ -41,7 +41,7 @@ __host__ __device__ inline int copy_fit(int n, int xb) {
     const int R = 1 + n;
     if (R <= kDecodeRows) return kLowRows - 1;
     const int b = spec_body(R) - kDecodeRows;
-    if ((xb >> b) & 1) return n;
+    if (b < 24 && ((xb >> b) & 1)) return n;
     n = (b > 0 ? wide_bucket_rows(b - 1) : kDecodeRows) - 1;
   }
   return n;
@@ -95,7 +95,7 @@ __host__ __device__ inline int spec_batch_layout(StepIn& d, const SpecState* ss,
     if (d.copy_on) {
       base -= nk;
       int at = 0;
-      const int nc = spec_copy_pick(d, k, ss[k], cap - R - base - 1, &at);
+      int nc = spec_copy_pick(d, k, ss[k], cap - R - base - 1, &at);
       if (nc > 0) {
         if (ncopy) ncopy[k] = nc;
         for (int j = 0; j <= nc && R < kMaxRows; ++j, ++R) {

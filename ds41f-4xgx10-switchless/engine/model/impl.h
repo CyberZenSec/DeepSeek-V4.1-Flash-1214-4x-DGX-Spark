@@ -296,11 +296,13 @@ struct Model::Impl {
   // cross-rank threshold per step row, and the exact head kernel on the CTAs that the bound cannot exclude. The
   // sampler then finds the token the full head gives (cert_head, model.cu).
   struct Cert {
-    bool on = false, sampled = false, check = false, relax_ok = false;
+    bool on = false, sampled = false, check = false, relax_ok = false, wide = false;
     int force = 0;        // DSGB10_CERT_FORCE=N: every Nth step runs every CTA (the fallback, exercised)
     float bscale = 1.f;   // DSGB10_CERT_BSCALE: the bound scaled up (more survivors; measurement)
     const uint8_t *h8 = nullptr, *h8s = nullptr;  // the FP8 copy and its scales (dspark's)
-    float *B = nullptr, *clog = nullptr, *xn = nullptr, *logits2 = nullptr;
+    float *B = nullptr, *Bw8 = nullptr, *clog = nullptr, *xn = nullptr, *xd = nullptr, *htile = nullptr, *logits2 = nullptr;
+    dsk::CertWideRow* wrow = nullptr;
+    uint64_t *cand64 = nullptr, *mask2d = nullptr;
     comm::ArgMax *cand = nullptr, *gcand = nullptr;
     uint8_t* mask = nullptr;
     uint32_t* stats = nullptr;  // steps, rows checked, mismatches, surviving CTAs (sum), max ratio bits, max CTAs, forced
@@ -308,6 +310,7 @@ struct Model::Impl {
   bool cert_cap = false;  // capturing a certified body
   void cert_setup(const uint8_t* head_raw, const uint8_t* q, const uint8_t* s);
   void cert_head(int R);
+  void cert_head_wide(int R);
 
   Impl(int r, const Options& op);
   ~Impl();
@@ -391,6 +394,7 @@ struct Model::Impl {
   // compressor ran in the encoder chunks)
   void attention_p(int L, int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1);
   void ffn_p(int L, int M);
+  void last_layer_m1_p(int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1);
   void wave_probe(int L, int a, int M);
   // positions [p0, p1) between layer L's ring and the linear window buffer that starts at position base
   void ring_copy(int L, int p0, int p1, int base, bool to_lin);
@@ -454,6 +458,7 @@ struct Model::Impl {
   uint64_t launch_spec_batch(const SpecBatch& b);
   uint64_t launch_verify_batch(const SpecBatch& b);
   void engram_late_rows(int R, const int32_t* tok, const int32_t* pos, const int32_t* slot);
+  void engram_prefetch_tokens(int slot, int pos0, const int32_t* tok, int n);
 };
 
 }  // namespace model

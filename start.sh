@@ -89,7 +89,7 @@ ARGS=(
   "--setenv" "DSGB10_BUDGET=1" "--setenv" "DSGB10_DRAFT1=6" "--setenv" "DSGB10_WIDE=$WIDE_ROWS"
   "--setenv" "DSGB10_BATCH_PREFILL=1024,4" "--setenv" "DSGB10_BATCH_PREFILL_WAIT_MS=6,5,35"
   "--draft-head4" "--draft-markov8" "--setenv" "DSGB10_HEAD4_C1=1"
-  "--setenv" "DSGB10_CF_ALPHA=1.0" "--setenv" "DSGB10_CERT=2" "--setenv" "DSGB10_WIDE_MOE_BM=auto"
+  "--setenv" "DSGB10_CF_ALPHA=1.0" "--setenv" "DSGB10_CERT=2" "--setenv" "DSGB10_WIDE_CERT=1" "--setenv" "DSGB10_WIDE_MOE_BM=auto"
   "--setenv" "DSGB10_WIDE_SH=1" "--setenv" "DSGB10_WIDE_AR=2"
   "--setenv" "DSGB10_PF_TUNE=${PICO_PF_TUNE:-hc,small,down}"
   "--setenv" "DSGB10_PF_DP=1" "--setenv" "DSGB10_PF_SH=1"
@@ -101,9 +101,12 @@ ARGS=(
   "--setenv" "DSGB10_GSAMPLE=1" "--setenv" "DSGB10_GCOUPLE=0.8"
   "--setenv" "DSGB10_GCOUPLE_CF=0.835,-0.044" "--setenv" "DSGB10_CF_TAIL=0.355,0.473"
   "--setenv" "DSGB10_GATE_SEP=1"
-  "--setenv" "DSGB10_DRAFT_FP4=79"
-  "--setenv" "DSGB10_COPY=1" "--setenv" "DSGB10_COPY_ROWS=64" "--setenv" "DSGB10_COPY_SHARED=0"
-  "--setenv" "DSGB10_COPY_ENTER=16" "--setenv" "DSGB10_COPY_SW=1" "--setenv" "DSGB10_COPY_DELTA=1"
+  "--setenv" "DSGB10_ENGRAM_PREFETCH=1"
+  "--setenv" "DSGB10_DRAFT_FP4=127"
+  "--setenv" "DSGB10_COPY=1" "--setenv" "DSGB10_COPY_SELF=1" "--setenv" "DSGB10_COPY_SAM=1"
+  "--setenv" "DSGB10_COPY_ROWS=64" "--setenv" "DSGB10_COPY_SHARED=0"
+  "--setenv" "DSGB10_COPY_N0=31" "--setenv" "DSGB10_COPY_RESET=1" "--setenv" "DSGB10_COPY_MODE=1"
+  "--setenv" "DSGB10_COPY_MATCH=6" "--setenv" "DSGB10_COPY_ENTER=10" "--setenv" "DSGB10_COPY_SW=1" "--setenv" "DSGB10_COPY_DELTA=1"
   "--setenv" "DSGB10_EXACT_SOLO=136" "--setenv" "DSGB10_NORM_EXACT=1" "--setenv" "DSGB10_WIDE_EXACT=95"
   "--setenv" "DSGB10_WIDE_EXACT_MT=2"
   "--setenv" "DSGB10_END_EARLY=1"
@@ -219,7 +222,7 @@ case "$PROFILE" in
     ;;
   balanced)
     # Exact FP8 decode (DEC_FP4=0, DEC_GATE=0) + exact FP8 wide (WIDE_FP4=0) + MiaAI-Lab lossless-accuracy
-    # OEA=4,12,9 (keeps top-4 experts exact, FQ_RENORM=0, THINK_EXACT=3, THINK_OEA=4,12) + Wave 12 16K prefill
+    # OEA=4,12,9 (keeps top-4 experts exact, FQ_RENORM=0, THINK_EXACT=3, THINK_OEA=4,12, DSML_EXACT=1) + Wave 12 16K prefill
     # + 100%-lossless ratio draft gate (cfmlp_wave12.bin): ~154 tok/s c=1, ~15.4-16K cold prefill, lossless quality.
     test -f "$CF_MLP_FILE" || { echo "ERROR: Missing $CF_MLP_FILE"; exit 1; }
     ARGS+=(
@@ -241,11 +244,17 @@ case "$PROFILE" in
       "--setenv" "DSGB10_PF_MOE_AT=10"
       "--setenv" "DSGB10_PF_MOE_AT_BF16=1"
       "--setenv" "DSGB10_PF_MOE_BF16RS=1"
+      "--setenv" "DSGB10_PF_IDX_PRUNE=2"
+      "--setenv" "DSGB10_PF_AG_SPLIT=1"
+      "--setenv" "DSGB10_PF_AG_CHUNK=1048576"
+      "--setenv" "DSGB10_PF_AG_SLICES=2"
+      "--setenv" "DSGB10_PF_ZERO_ON_CONSUME=0"
       "--setenv" "DSGB10_DRAFT_DYN=2"
       "--spec-gate" "ratio"
       "--spec-row-ms" "19.94,22.97,26.20,29.49,34.34,37.73,42.51,44.84"
       "--setenv" "DSGB10_THINK_EXACT=3"
       "--setenv" "DSGB10_THINK_OEA=4,12"
+      "--setenv" "DSGB10_DSML_EXACT=1"
       "--setenv" "DSGB10_THINK_EXACT_WIDE_MAXR=0"
       "--setenv" "DSGB10_OEA=4,12,9"
       "--setenv" "DSGB10_FQ_RENORM=0"

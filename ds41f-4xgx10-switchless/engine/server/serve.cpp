@@ -377,6 +377,7 @@ struct Session {
   std::vector<int32_t> hist;   // the tokens whose state the session holds: positions [0, size)
   uint64_t used = 0;           // LRU clock
   int pe_snap = -1;            // the snapshot at its last prompt's end (when not a multiple of snap_every)
+  int tail_snap = -1;          // CED tail encoder-only snapshot near (n - 192) & ~1 for shared-prefix/even-len reuse
   int lo = 0, clo = 0, w = 0;  // the live state's exact ranges (the comment at the top)
   int end_lo = 0, end_clo = 0, end_w = 0;  // the end snapshot's
   // CED: the decoder layers' rings hold valid positions from dec_lo on (kNever: none), the end
@@ -456,19 +457,38 @@ const Interleave& interleave_cfg() {
   return v;
 }
 
-// Wave 4A: DSGB10_BATCH_PREFILL=MAX_TOK[,MIN_N] (e.g. 512,9 or 512,6):
-// Batch >= MIN_N simultaneous short cold prompts (<= MAX_TOK) through kCmdBatchTf in parallel wide steps.
-std::pair<int, int> batch_prefill_cfg() {
-  static const std::pair<int, int> v = [] {
-    int mx = 0, mn = 9;
+// Wave 4A/4D: Unified batch-prefill env options (parsed once, shared by coalesce_ready and try_batch_start).
+struct BatchPrefillOpts {
+  int max_tok = 0, min_n = 9;
+  int wait_probe_ms = 0, wait_gap_ms = 0, wait_max_ms = 0;
+  bool warm = true, packed = true, accept = true;
+  int max_len = 1024, min_tok = 384;
+};
+
+const BatchPrefillOpts& batch_prefill_opts() {
+  static const BatchPrefillOpts o = [] {
+    BatchPrefillOpts x;
     if (const char* e = getenv("DSGB10_BATCH_PREFILL")) {
-      std::sscanf(e, "%d,%d", &mx, &mn);
-      if (mn < 2) mn = 2;
-      if (mx > 0) std::printf("serve: DSGB10_BATCH_PREFILL=%d,%d (batch >=%d short prompts <=%d tok via kCmdBatchTf)\n", mx, mn, mn, mx);
+      std::sscanf(e, "%d,%d", &x.max_tok, &x.min_n);
+      if (x.min_n < 2) x.min_n = 2;
+      if (x.max_tok > 0)
+        std::printf("serve: DSGB10_BATCH_PREFILL=%d,%d (batch >=%d short prompts <=%d tok via kCmdBatchTf)\n",
+                    x.max_tok, x.min_n, x.min_n, x.max_tok);
     }
-    return std::make_pair(mx, mn);
+    if (const char* e = getenv("DSGB10_BATCH_PREFILL_WAIT_MS"); e && *e) {
+      int a = 0, b = 0, c = 0;
+      const int n = std::sscanf(e, "%d,%d,%d", &a, &b, &c);
+      if (n == 3 && c > 0) x.wait_probe_ms = a, x.wait_gap_ms = b, x.wait_max_ms = c;
+      else if (n >= 1 && a > 0) x.wait_probe_ms = std::min(8, a), x.wait_gap_ms = std::min(12, a), x.wait_max_ms = a;
+    }
+    x.warm = !getenv("DSGB10_BATCH_PREFILL_WARM") || atoi(getenv("DSGB10_BATCH_PREFILL_WARM")) != 0;
+    x.packed = !getenv("DSGB10_BATCH_PREFILL_PACKED") || atoi(getenv("DSGB10_BATCH_PREFILL_PACKED")) != 0;
+    x.accept = !getenv("DSGB10_BATCH_PREFILL_ACCEPT") || atoi(getenv("DSGB10_BATCH_PREFILL_ACCEPT")) != 0;
+    if (const char* s = getenv("DSGB10_BATCH_PREFILL_MAXLEN")) x.max_len = std::max(128, std::min(4096, atoi(s)));
+    if (const char* s = getenv("DSGB10_BATCH_PREFILL_MINTOK")) x.min_tok = atoi(s);
+    return x;
   }();
-  return v;
+  return o;
 }
 
 // The server's index of a planned stop's kept sessions (keep(); keepfile.h: 0600 in a 0700 directory,
@@ -610,43 +630,42 @@ class Server {
     }
   }
 
-  void coalesce_ready(const std::pair<int, int>& bp, uint64_t& last_req) {
-    // Wave 7A: adaptive burst coalescing when idle so simultaneous short prompts batch together
+  void coalesce_ready(const BatchPrefillOpts& bp, uint64_t& last_req) {
+    // Wave 7A/4D: adaptive burst coalescing when idle so simultaneous short prompts batch together
     // instead of stranding req #0 in a solo prefill (~165 ms penalty to reqs 1..N-1).
-    // Format: DSGB10_BATCH_PREFILL_WAIT_MS=max_ms  or  probe_ms,gap_ms,max_ms
-    static const std::tuple<int, int, int> bp_w = [] {
-      const char* e = getenv("DSGB10_BATCH_PREFILL_WAIT_MS");
-      if (!e || !*e) return std::make_tuple(0, 0, 0);
-      int a = 0, b = 0, c = 0;
-      const int n = std::sscanf(e, "%d,%d,%d", &a, &b, &c);
-      if (n == 3 && c > 0) return std::make_tuple(a, b, c);
-      if (n >= 1 && a > 0) return std::make_tuple(std::min(8, a), std::min(12, a), a);
-      return std::make_tuple(0, 0, 0);
-    }();
-    if (std::get<2>(bp_w) <= 0 || ready_.empty()) return;
+    if (bp.wait_max_ms <= 0 || ready_.empty() || reuse_exact() >= 2) return;
     const bool paused_rot = !rot_.empty();
-    if (paused_rot && (int)ready_.size() >= bp.second) return;
+    if (paused_rot && (int)ready_.size() >= bp.min_n) return;
     if (ready_.front().h.req_id == last_req) return;
-    static const bool bp_warm = !getenv("DSGB10_BATCH_PREFILL_WARM") || atoi(getenv("DSGB10_BATCH_PREFILL_WARM")) != 0;
     const Request& rf = ready_.front();
-    bool coal_ok = (int)rf.prompt.size() <= bp.first;
-    if (!coal_ok && bp_warm && (int)rf.prompt.size() < o_.max_ctx) {
-      const Session* s0 = find(rf.h.session_id);
-      if (!s0 && rf.h.base_session_id) s0 = find(rf.h.base_session_id);
-      if (s0) {
-        const int p = std::min(lcp(s0->hist, rf.prompt), (int)rf.prompt.size() - 1);
-        if ((int)rf.prompt.size() - p <= bp.first) coal_ok = true;
+    // Skip coalescing sleep immediately for requests try_batch_start unconditionally rejects.
+    const int rf_n = (int)rf.prompt.size();
+    if (rf_n < 1 || rf_n >= o_.max_ctx || !rf.spans.empty() || (rf.h.flags & fe::kFlagLoop) || Io::cancelled(rf)) return;
+    bool coal_ok = rf_n <= bp.max_tok && rf_n < o_.snap_every;
+    const Session* s0 = find(rf.h.session_id);
+    if (!s0 && rf.h.base_session_id) s0 = find(rf.h.base_session_id);
+    if (s0) {
+      const int p = std::min(lcp(s0->hist, rf.prompt), rf_n - 1);
+      const bool s0_live = s0->slot >= 0;
+      const Plan pl = choose(*s0, s0_live, p, rf_n);
+      const int new_tok = rf_n - pl.q;
+      // Fast c=1 warm hit (<= small_rows new tokens, e.g. cached Agentic/Chat/JSON turn):
+      // never pay a 14 ms coalescing sleep when solo prefill is already ~45 ms.
+      if (ready_.size() == 1 && pl.how != kCold && new_tok <= o_.small_rows) return;
+      if (!coal_ok && bp.warm && rf_n < o_.max_ctx && !m_.state_info(s0->h).on_disk &&
+          pl.how != kCold && new_tok <= bp.max_tok) {
+        coal_ok = true;
       }
     }
     if (!coal_ok) return;
     last_req = ready_.front().h.req_id;
     const int cap_n = std::min<int>((int)slot_.size(), model::ops::kMaxSess);
     const double t0 = now_s();
-    const double max_s = (paused_rot ? std::min(4, std::get<2>(bp_w)) : std::get<2>(bp_w)) * 1e-3;
+    const double max_s = (paused_rot ? std::min(4, bp.wait_max_ms) : bp.wait_max_ms) * 1e-3;
     while ((int)ready_.size() < cap_n) {
       const double rem = max_s - (now_s() - t0);
       if (rem <= 0) break;
-      const int step_ms = ready_.size() == 1 ? std::get<0>(bp_w) : std::get<1>(bp_w);
+      const int step_ms = ready_.size() == 1 ? bp.wait_probe_ms : bp.wait_gap_ms;
       const int wms = std::max(1, std::min<int>(step_ms, (int)std::ceil(rem * 1e3)));
       Event ev;
       if (!io_.pop(ev, wms)) break;
@@ -686,7 +705,7 @@ class Server {
   }
 
   void loop() {
-    const auto bp = batch_prefill_cfg();
+    const BatchPrefillOpts& bp = batch_prefill_opts();
     uint64_t coalesced_req = 0;
     while (!g_stop) {
       sweep();
@@ -701,14 +720,14 @@ class Server {
           suppress_run = true;
         }
       }
-      if (bp.first > 0) drain_io();
-      if (bp.first > 0) {
+      if (bp.max_tok > 0) drain_io();
+      if (bp.max_tok > 0) {
         while (!wait_.empty() && can_acquire_slot({}, need_clamped(wait_.front()))) {
           ready_.push_back(std::move(wait_.front()));
           wait_.pop_front();
         }
         coalesce_ready(bp, coalesced_req);
-        if ((int)ready_.size() >= bp.second && try_batch_start(bp.first, bp.second)) continue;
+        if ((int)ready_.size() >= bp.min_n && try_batch_start(bp.max_tok, bp.min_n)) continue;
       }
       Event e;
       if (!ready_.empty()) {
@@ -724,11 +743,11 @@ class Server {
           if (flying_.count(e.session)) later_.insert(e.session);
           else release(e.session);
         } else if (!e.rq.conn->dead) {  // a gone front-end's requests need no answer
-          if (bp.first > 0) {
+          if (bp.max_tok > 0) {
             ready_.push_back(std::move(e.rq));
             drain_io();
             coalesce_ready(bp, coalesced_req);
-            if ((int)ready_.size() >= bp.second && try_batch_start(bp.first, bp.second)) continue;
+            if ((int)ready_.size() >= bp.min_n && try_batch_start(bp.max_tok, bp.min_n)) continue;
             Request rq = std::move(ready_.front());
             ready_.pop_front();
             admit(std::move(rq));
@@ -794,6 +813,8 @@ class Server {
         for (int32_t& t : s.hist) t = r.get<int32_t>();
         s.enc_snaps.resize(ne);
         for (int& e : s.enc_snaps) e = r.get<int32_t>();
+        for (const int e : s.enc_snaps)
+          if (e != s.pe_snap && e % o_.snap_every != 0) s.tail_snap = e;
         bool ok = r.ok && id && !kept.count(id) && s.h > 0 && wall - s.t_used <= o_.keep_age_s;
         for (const int32_t t : s.hist) ok = ok && t >= 0 && t < model::kVocab;
         const model::Model::StateInfo si = m_.state_info(s.h);
@@ -980,7 +1001,11 @@ class Server {
   void thin(Session& s) {
     if (!o_.snap_thin) return;
     const int E = (int)s.hist.size();
-    auto gone = [&](int sn) { return sn != s.pe_snap && !keep_snap(sn, E, o_.snap_every); };
+    const bool keep_tail = s.tail_snap >= 0 && (E - s.tail_snap) < 8 * o_.snap_every;
+    auto gone = [&](int sn) {
+      return sn != s.pe_snap && !(keep_tail && sn == s.tail_snap) && !keep_snap(sn, E, o_.snap_every);
+    };
+    if (s.tail_snap >= 0 && !keep_tail) s.tail_snap = -1;
     std::vector<StateOp> v;
     for (const int sn : m_.state_info(s.h).snaps)
       if (gone(sn)) v.push_back({kStDropSnap, s.h, sn, 0});
@@ -1211,7 +1236,9 @@ class Server {
   bool try_batch_start(int max_tok, int min_n) {
     if (reuse_exact() >= 2) return false;
     const int kBatchWarmMaxCtx = o_.max_ctx - 1;  // prefill_batch supports full 1M ctx via L=20 pool + reindex
-    static const bool bp_warm = !getenv("DSGB10_BATCH_PREFILL_WARM") || atoi(getenv("DSGB10_BATCH_PREFILL_WARM")) != 0;
+    const BatchPrefillOpts& bpo = batch_prefill_opts();
+    const bool bp_warm = bpo.warm, bp_accept = bpo.accept, bp_packed = bpo.packed;
+    const int bp_max_len = bpo.max_len, bp_min_tok = bpo.min_tok;
     const int cap_n = std::min<int>((int)slot_.size(), model::ops::kMaxSess);
     struct Cand {
       Request rq;
@@ -1223,14 +1250,6 @@ class Server {
       Plan pl{};
     };
     forget_evicted();
-    static const bool bp_accept = !getenv("DSGB10_BATCH_PREFILL_ACCEPT") || atoi(getenv("DSGB10_BATCH_PREFILL_ACCEPT")) != 0;
-    static const bool bp_packed = !getenv("DSGB10_BATCH_PREFILL_PACKED") || atoi(getenv("DSGB10_BATCH_PREFILL_PACKED")) != 0;
-    static const int bp_max_len = [] {
-      const char* s = getenv("DSGB10_BATCH_PREFILL_MAXLEN");
-      int v = s ? atoi(s) : 1024;
-      return std::max(128, std::min(4096, v));
-    }();
-    static const int bp_min_tok = getenv("DSGB10_BATCH_PREFILL_MINTOK") ? atoi(getenv("DSGB10_BATCH_PREFILL_MINTOK")) : 384;
     std::vector<char> own_res(slot_.size(), 0);
     std::vector<char> ref_src_slot(slot_.size(), 0);
     if (bp_warm) {
@@ -1442,8 +1461,8 @@ class Server {
     const double t_batch0 = now_s();
     forget_evicted();
     std::vector<Flight> fl(N);
-    std::vector<Session*> S(N, nullptr);
     std::vector<int> src_pfs(N, 0);
+    std::vector<char> needs_ced(N, 0);
     std::vector<BatchEntry> e(N);
     std::vector<std::vector<int32_t>> toks(N);
     int total_tok = 0, n_warm = 0;
@@ -1481,9 +1500,8 @@ class Server {
         state({{kStBindSlot, s, cand_unit[k], cand_span[k]}});
       }
       const int n = (int)f.rq.prompt.size();
-      const Plan pl = cands[k].pl;
-      const int q = pl.q;
-      if (q > 0) ++n_warm;
+      Plan pl = cands[k].pl;
+      int q = pl.q;
       Session* sp = cands[k].is_existing ? find(h.session_id) : nullptr;
       Session* src = cands[k].src_id ? find(cands[k].src_id) : nullptr;
       src_pfs[k] = src ? src->pf : 0;
@@ -1500,13 +1518,36 @@ class Server {
         ns.h = next_h_++;
         sp = &sess_.emplace(h.session_id, std::move(ns)).first->second;
       }
-      if (src && pl.how != kCold) {
-        if (!cands[k].src_live && q > 0) v.push_back({kStLoad, src->h, q, 0});
-        if (pl.how == kSnap) v.push_back({kStRestore, src->h, pl.snap, 0});
-        if (pl.how == kEnd) v.push_back({kStRestoreEnd, src->h, 0, 0});
-        if (src != sp) v.push_back({kStCopySnaps, src->h, sp->h, q});
-        else v.push_back({kStDrop, sp->h, q, 0});
+      if (pl.how != kCold && !src) {
+        pl = Plan{0, kCold, -1};
+        q = 0;
+        needs_ced[k] = 0;
       }
+      if (src && pl.how != kCold) {
+        // Bug #1 invariant guard: an earlier candidate's persist_ops/kStCopySnaps in this batch can evict
+        // or spill src->h under VRAM pressure. Verify the full stored contract (pages, on_disk, snap, end_pos >= q)
+        // without falsely downgrading valid kEnd reuses where q < end_pos within the 128-token ring tail.
+        const model::Model::StateInfo si = m_.state_info(src->h);
+        const bool need_store = !cands[k].src_live || pl.how == kSnap || pl.how == kEnd;
+        const bool snap_ok = pl.how != kSnap ||
+                             std::find(si.snaps.begin(), si.snaps.end(), pl.snap) != si.snaps.end();
+        const bool end_ok = pl.how != kEnd || (si.end_pos >= q && si.end_pos >= 0);
+        const bool saved_ok = (cands[k].src_live || si.saved >= q) && (!need_store || !si.on_disk);
+        if (!saved_ok || !snap_ok || !end_ok) {
+          pl = Plan{0, kCold, -1};
+          q = 0;
+          needs_ced[k] = 0;
+          if (src == sp) v.push_back({kStDrop, sp->h, 0, 0});
+        } else {
+          needs_ced[k] = plan_dec_ok(*src, pl) ? 0 : 1;
+          if (!cands[k].src_live && q > 0) v.push_back({kStLoad, src->h, q, 0});
+          if (pl.how == kSnap) v.push_back({kStRestore, src->h, pl.snap, 0});
+          if (pl.how == kEnd) v.push_back({kStRestoreEnd, src->h, 0, 0});
+          if (src != sp) v.push_back({kStCopySnaps, src->h, sp->h, q});
+          else v.push_back({kStDrop, sp->h, q, 0});
+        }
+      }
+      if (q > 0) ++n_warm;
       if (pl.how == kCold) sp->lo = sp->clo = sp->w = 0;
       else if (pl.how == kSnap) sp->lo = pl.snap - 128, sp->clo = q, sp->w = q;
       else if (pl.how == kEnd) sp->lo = src->end_lo, sp->clo = src->end_clo, sp->w = src->end_w;
@@ -1517,16 +1558,17 @@ class Server {
       sp->t_used = unix_now();
       sp->hist.assign(f.rq.prompt.begin(), f.rq.prompt.begin() + q);
       if (sp->pe_snap > q) sp->pe_snap = -1;
+      if (sp->tail_snap > q) sp->tail_snap = -1;
       if (src && src != sp && pl.how != kCold) sp->enc_snaps = src->enc_snaps;
       sp->enc_snaps.erase(std::remove_if(sp->enc_snaps.begin(), sp->enc_snaps.end(), [q](int x) { return x > q; }),
                           sp->enc_snaps.end());
       sp->dec_lo = !src || pl.how == kCold ? 0
+                 : needs_ced[k]            ? kNever
                  : pl.how == kSnap         ? std::max(0, q - 127)
                  : pl.how == kEnd          ? src->end_dec_lo
                                            : src->dec_lo;
       f.q = q;
       f.pl = pl;
-      S[k] = sp;
 
       Cmd c{};
       c.op = kCmdTokens;
@@ -1549,6 +1591,7 @@ class Server {
       issue(c);
       bcast_payload(ring_, f.rq.prompt.data() + c.pos0, (size_t)c.n * 4, 0);
       m_.set_tokens(c.pos0, c.n, f.rq.prompt.data() + c.pos0);
+      if (c.n > 0) m_.engram_prefetch_tokens(s, c.pos0, f.rq.prompt.data() + c.pos0, std::min(c.n, 2048));
       if (copy_on) {
         if (c.n_pred > 0) bcast_payload(ring_, f.rq.pred.data(), f.rq.pred.size() * 4, 0);
         set_prediction(s, f.rq.pred.data(), c.n_pred);
@@ -1565,28 +1608,84 @@ class Server {
     }
 
     int max_len = 0, min_len = e[0].max_new, n_ced_need = 0;
+    bool any_needs_ced = false;
     for (int k = 0; k < N; ++k) {
       max_len = std::max(max_len, e[k].max_new);
       min_len = std::min(min_len, e[k].max_new);
       if (o_.ced && e[k].max_new >= kReplay) ++n_ced_need;
+      if (needs_ced[k]) any_needs_ced = true;
     }
     const int eff_min_tok = n_warm > 0 ? std::min(bp_min_tok, 64) : bp_min_tok;
-    const bool use_packed = bp_packed && N >= 2 && (n_warm > 0 || min_len >= 4) &&
-                            (total_tok >= eff_min_tok || n_ced_need > 0) && max_len <= bp_max_len;
+    // Bug #14C invariant: any candidate admitted on an encoder-only CED snapshot (needs_ced[k]) MUST run via
+    // packed CED prefill even if a sibling was downgraded to kCold with max_new > bp_max_len.
+    const bool use_packed = bp_packed && (any_needs_ced ||
+                            (N >= 2 && (n_warm > 0 || min_len >= 4) &&
+                             (total_tok >= eff_min_tok || n_ced_need > 0) && max_len <= bp_max_len));
 
     std::vector<int32_t> tok0(N, 0);
     std::vector<char> sent(N, 0);
     std::vector<char> used_ced(N, 0);
+    std::vector<char> used_packed(N, 0);
+    auto run_tf_group = [&](const std::vector<int>& idxs) {
+      const int sub_n = (int)idxs.size();
+      if (sub_n <= 0) return;
+      std::vector<BatchEntry> sub_e(sub_n);
+      std::vector<std::vector<int32_t>> sub_t(sub_n);
+      for (int i = 0; i < sub_n; ++i) {
+        const int gk = idxs[i];
+        if (needs_ced[gk])
+          die("serve: Bug #14C invariant violation: encoder-only snapshot entry %d routed to kCmdBatchTf (pos0=%d len=%d)",
+              gk, e[gk].pos0, e[gk].max_new);
+        sub_e[i] = e[gk];
+        sub_t[i] = toks[gk];
+      }
+      const int G = std::max(1, std::min<int>(model::kMaxSessRows, model::kMaxRows / sub_n));
+      Cmd bc{};
+      bc.op = kCmdBatchTf;
+      bc.rows = G;
+      bc.n = sub_n;
+      bc.slot = sub_e[0].slot;
+      bc.flags = model::kFlagNoHead | (bp_accept && m_.spec_batch_entries() >= 2 ? model::kFlagSpecAccept : 0) |
+                 (batch_ablit ? kCmdAblit : 0);
+      issue(bc);
+      bcast_tf(ring_, bc, sub_e, sub_t, 0);
+      std::vector<int> seen(sub_n, 0);
+      batch_tf_loop(m_, bc, sub_e, sub_t, wd_, [&](int i, const model::SampleOut& o, int row) {
+        if (++seen[i] == sub_e[i].max_new) {
+          const int gk = idxs[i];
+          Flight& f = fl[gk];
+          f.t_first = now_s();
+          if (!Io::cancelled(f.rq)) {
+            tok0[gk] = o.row[row].token;
+            tokens(f.rq, o, row);
+            f.out.push_back(tok0[gk]);
+            sent[gk] = 1;
+          }
+        }
+      });
+    };
     if (use_packed) {
       const int pcap = m_.prefill_cap();
-      std::vector<int> idx_ced, idx_ex;
+      std::vector<int> idx_ced, idx_ex, idx_tf;
       for (int k = 0; k < N; ++k) {
-        if (o_.ced && e[k].max_new >= kReplay) idx_ced.push_back(k);
-        else idx_ex.push_back(k);
+        const int end_k = e[k].pos0 + e[k].max_new;
+        const bool fits_packed = e[k].max_new <= pcap && end_k < e[k].limit;
+        if (needs_ced[k]) {
+          if (!o_.ced || e[k].max_new < kReplay || !fits_packed)
+            die("serve: Bug #14C invariant violation: needs_ced entry %d cannot fit packed CED (pos0=%d len=%d pcap=%d)",
+                k, e[k].pos0, e[k].max_new, pcap);
+          idx_ced.push_back(k);
+        } else if (o_.ced && e[k].max_new >= kReplay && fits_packed) {
+          idx_ced.push_back(k);
+        } else if (e[k].max_new <= bp_max_len && fits_packed) {
+          idx_ex.push_back(k);
+        } else {
+          idx_tf.push_back(k);
+        }
       }
       auto run_packed_group = [&](const std::vector<int>& idxs, bool do_ced) {
         const int G_n = (int)idxs.size();
-        const int max_sub_n = do_ced ? std::max(1, pcap / kReplay) : G_n;
+        const int max_sub_n = std::min<int>(model::ops::kMaxSess, do_ced ? std::max(1, pcap / kReplay) : G_n);
         for (int b0 = 0; b0 < G_n; ) {
           int b1 = b0, sub_tok = 0;
           while (b1 < G_n && (b1 == b0 || (sub_tok + e[idxs[b1]].max_new <= pcap && (b1 - b0) < max_sub_n))) {
@@ -1594,13 +1693,14 @@ class Server {
             ++b1;
           }
           const int sub_n = b1 - b0;
-          std::vector<BatchEntry> sub_e(sub_n);
-          std::vector<std::vector<int32_t>> sub_t(sub_n);
-          for (int i = 0; i < sub_n; ++i) {
-            sub_e[i] = e[idxs[b0 + i]];
-            sub_t[i] = toks[idxs[b0 + i]];
-          }
+          std::vector<int> sub_idx(idxs.begin() + b0, idxs.begin() + b1);
           if (sub_tok >= 4) {
+            std::vector<BatchEntry> sub_e(sub_n);
+            std::vector<std::vector<int32_t>> sub_t(sub_n);
+            for (int i = 0; i < sub_n; ++i) {
+              sub_e[i] = e[sub_idx[i]];
+              sub_t[i] = toks[sub_idx[i]];
+            }
             Cmd bc{};
             bc.op = kCmdBatchPrefill;
             bc.rows = sub_tok;
@@ -1611,9 +1711,10 @@ class Server {
             issue(bc);
             bcast_tf(ring_, bc, sub_e, sub_t, 0);
             batch_prefill_packed(m_, bc, sub_e, sub_t, wd_, [&](int i, const model::SampleOut& o, int row) {
-              const int gk = idxs[b0 + i];
+              const int gk = sub_idx[i];
               Flight& f = fl[gk];
               f.t_first = now_s();
+              used_packed[gk] = 1;
               if (do_ced) used_ced[gk] = 1;
               if (!Io::cancelled(f.rq)) {
                 tok0[gk] = o.row[row].token;
@@ -1623,61 +1724,22 @@ class Server {
               }
             });
           } else {
-            const int G = std::max(1, std::min<int>(model::kMaxSessRows, model::kMaxRows / sub_n));
-            Cmd bc{};
-            bc.op = kCmdBatchTf;
-            bc.rows = G;
-            bc.n = sub_n;
-            bc.slot = sub_e[0].slot;
-            bc.flags = model::kFlagNoHead | (bp_accept && m_.spec_batch_entries() >= 2 ? model::kFlagSpecAccept : 0) | (batch_ablit ? kCmdAblit : 0);
-            issue(bc);
-            bcast_tf(ring_, bc, sub_e, sub_t, 0);
-            std::vector<int> seen(sub_n, 0);
-            batch_tf_loop(m_, bc, sub_e, sub_t, wd_, [&](int i, const model::SampleOut& o, int row) {
-              if (++seen[i] == sub_e[i].max_new) {
-                const int gk = idxs[b0 + i];
-                Flight& f = fl[gk];
-                f.t_first = now_s();
-                if (!Io::cancelled(f.rq)) {
-                  tok0[gk] = o.row[row].token;
-                  tokens(f.rq, o, row);
-                  f.out.push_back(tok0[gk]);
-                  sent[gk] = 1;
-                }
-              }
-            });
+            run_tf_group(sub_idx);
           }
           b0 = b1;
         }
       };
       if (!idx_ced.empty()) run_packed_group(idx_ced, true);
       if (!idx_ex.empty()) run_packed_group(idx_ex, false);
+      if (!idx_tf.empty()) run_tf_group(idx_tf);
       const double dt_ms = 1e3 * (now_s() - t_batch0);
-      std::printf("serve: batch_prefill_packed %d requests (%d warm, %zu ced, %d new tokens, max_len=%d) in %.1f ms (%.0f tok/s)\n",
-                  N, n_warm, idx_ced.size(), total_tok, max_len, dt_ms, total_tok / std::max(1e-6, dt_ms * 1e-3));
+      std::printf("serve: batch_prefill_packed %d requests (%d warm, %zu ced, %zu tf, %d new tokens, max_len=%d) in %.1f ms (%.0f tok/s)\n",
+                  N, n_warm, idx_ced.size(), idx_tf.size(), total_tok, max_len, dt_ms, total_tok / std::max(1e-6, dt_ms * 1e-3));
     } else {
+      std::vector<int> all_idx(N);
+      for (int k = 0; k < N; ++k) all_idx[k] = k;
+      run_tf_group(all_idx);
       const int G = std::max(1, std::min<int>(model::kMaxSessRows, model::kMaxRows / N));
-      Cmd bc{};
-      bc.op = kCmdBatchTf;
-      bc.rows = G;
-      bc.n = N;
-      bc.slot = e[0].slot;
-      bc.flags = model::kFlagNoHead | (bp_accept && m_.spec_batch_entries() >= 2 ? model::kFlagSpecAccept : 0) | (batch_ablit ? kCmdAblit : 0);
-      issue(bc);
-      bcast_tf(ring_, bc, e, toks, 0);
-      std::vector<int> seen(N, 0);
-      batch_tf_loop(m_, bc, e, toks, wd_, [&](int k, const model::SampleOut& o, int row) {
-        if (++seen[k] == e[k].max_new) {
-          Flight& f = fl[k];
-          f.t_first = now_s();
-          if (!Io::cancelled(f.rq)) {
-            tok0[k] = o.row[row].token;
-            tokens(f.rq, o, row);
-            f.out.push_back(tok0[k]);
-            sent[k] = 1;
-          }
-        }
-      });
       const double dt_ms = 1e3 * (now_s() - t_batch0);
       std::printf("serve: batch_prefill %d requests (%d warm, %d new tokens, G=%d) in %.1f ms (%.0f tok/s)\n",
                   N, n_warm, total_tok, G, dt_ms, total_tok / std::max(1e-6, dt_ms * 1e-3));
@@ -1686,13 +1748,30 @@ class Server {
     for (int k = 0; k < N; ++k) {
       Flight& f = fl[k];
       const int n = (int)f.rq.prompt.size();
-      S[k]->hist.assign(f.rq.prompt.begin(), f.rq.prompt.end());
-      S[k]->w = std::max(S[k]->w, n);
-      S[k]->pf = use_packed && f.q <= src_pfs[k] ? n : std::min(src_pfs[k], f.q);
-      if (used_ced[k]) S[k]->dec_lo = n - kReplay;
+      Session* sk = find(f.rq.h.session_id);
+      if (!sk) {
+        ended(f, fe::kCancelled);
+        continue;
+      }
+      sk->hist.assign(f.rq.prompt.begin(), f.rq.prompt.end());
+      sk->w = std::max(sk->w, n);
+      sk->pf = used_packed[k] && f.q <= src_pfs[k] ? n : std::min(src_pfs[k], f.q);
+      if (used_ced[k]) sk->dec_lo = n - kReplay;
       if (!sent[k] || Io::cancelled(f.rq)) {
         ended(f, fe::kCancelled);
         continue;
+      }
+      // Save prompt-end window snapshot (matching go()) so multi-turn follow-ups that drop reasoning
+      // hit kSnap at `n` instead of restarting cold after a batched prefill.
+      if (((bp_accept && m_.spec_batch_entries() >= 2) || !m_.spec()) && n >= 128 &&
+          n % o_.snap_every != 0 && n != sk->pe_snap) {
+        Cmd sc{};
+        sc.op = kCmdState;
+        sc.slot = e[k].slot;
+        if (sk->pe_snap >= 0) sc.ops[sc.n_ops++] = {kStDropSnap, sk->h, sk->pe_snap, 0};
+        sc.ops[sc.n_ops++] = {kStSnap, sk->h, n, 0};
+        sk->pe_snap = n;
+        issue(sc);
       }
       if (stop_id(f, tok0[k])) {
         ended(f, fe::kStop);
@@ -1886,6 +1965,7 @@ class Server {
     S->hist.assign(prompt.begin(), prompt.begin() + q);
     S->img_spans = f.rq.spans;
     if (S->pe_snap > q) S->pe_snap = -1;  // dropped
+    if (S->tail_snap > q) S->tail_snap = -1;
     // CED: S's encoder-only snapshots up to q (a fork's are src's), where its decoder rings are valid
     if (src && src != S) S->enc_snaps = src->enc_snaps;
     S->enc_snaps.erase(std::remove_if(S->enc_snaps.begin(), S->enc_snaps.end(), [q](int x) { return x > q; }),
@@ -1944,6 +2024,7 @@ class Server {
         for (int k = std::max<int>(sp.start, c.pos0); k < (int)(sp.start + sp.rows); ++k) t[k - c.pos0] = -1;
       bcast_payload(ring_, t.data(), t.size() * 4, 0);
       m_.set_tokens(c.pos0, c.n, t.data());
+      if (c.n > 0) m_.engram_prefetch_tokens(s, c.pos0, t.data(), std::min(c.n, 2048));
       if (copy_on) {  // the request's prediction, to every rank (none: the slot's earlier one is dropped)
         if (c.n_pred > 0) bcast_payload(ring_, f.rq.pred.data(), f.rq.pred.size() * 4, 0);
         set_prediction(s, f.rq.pred.data(), c.n_pred);
@@ -1992,6 +2073,21 @@ class Server {
     model::SampleOut first{};
     int first_row = 0;
     bool cancelled = false;
+    // Wave 4D: For a CED prefill whose latest snap_every multiple is >256 tokens behind n, schedule one
+    // encoder-only tail snapshot near (n - 192) & ~1 on whichever chunk contains it. Slashes shared-system-prompt
+    // agentic re-prefill (e.g. 753 -> 185 tokens) and recovers prefix reuse on repeated even-length prompts,
+    // while staying above snap_test's d >= 300 forks and obeying Bug #14C's enc_snaps invariant.
+    int want_tail_snap = -1;
+    if (!resume && ced && n >= 256) {
+      const int last_reg = ((n - kReplay) / o_.snap_every) * o_.snap_every;
+      if (n - last_reg > 256) {
+        const int sn_tail = std::max(128, (n - 192) & ~1);
+        if (sn_tail > q && sn_tail < n && (n - sn_tail) >= kReplay &&
+            (sn_tail % o_.snap_every) != 0 && sn_tail != S->pe_snap)
+          want_tail_snap = sn_tail;
+      }
+    }
+    int taken_tail_snap = -1;
     while (pos < n) {
       if (Io::cancelled(f.rq)) {
         cancelled = true;
@@ -2008,6 +2104,12 @@ class Server {
       for (int sn = (pos / o_.snap_every + 1) * o_.snap_every; sn <= pos + R; sn += o_.snap_every)
         if (sn >= 128 && c.n_snaps < kMaxSnaps && (!o_.snap_thin || keep_snap(sn, n, o_.snap_every)))
           c.snaps[c.n_snaps++] = sn;  // none that the prompt's end would thin at once
+      if (want_tail_snap > pos && want_tail_snap <= pos + R && c.n_snaps < kMaxSnaps &&
+          std::find(c.snaps, c.snaps + c.n_snaps, want_tail_snap) == c.snaps + c.n_snaps) {
+        c.snaps[c.n_snaps++] = want_tail_snap;
+        std::sort(c.snaps, c.snaps + c.n_snaps);
+        taken_tail_snap = want_tail_snap;
+      }
       wd_.started = now_s();
       if (step_path(pos, R)) {
         all_pf = false;
@@ -2081,15 +2183,28 @@ class Server {
     tu.tail_ms = 1e3 * (now_s() - t_first);
     // the window snapshot at the prompt's end (a first run's): a later request that keeps the prompt but
     // not what was generated after it (an agent dropping the reasoning, say) restarts there
-    if (!resume && n >= 128 && n % o_.snap_every != 0 && n != S->pe_snap) {
+    const bool want_pe = !resume && n >= 128 && n % o_.snap_every != 0 && n != S->pe_snap;
+    const int drop_old_tail =
+        (taken_tail_snap >= 0 && S->tail_snap >= 0 && S->tail_snap != taken_tail_snap &&
+         S->tail_snap != S->pe_snap && S->tail_snap % o_.snap_every != 0)
+            ? S->tail_snap
+            : -1;
+    if (want_pe || drop_old_tail >= 0) {
       Cmd c{};
       c.op = kCmdState;
       c.slot = s;
-      if (S->pe_snap >= 0) c.ops[c.n_ops++] = {kStDropSnap, S->h, S->pe_snap, 0};
-      c.ops[c.n_ops++] = {kStSnap, S->h, n, 0};
-      S->pe_snap = n;
+      if (drop_old_tail >= 0) {
+        c.ops[c.n_ops++] = {kStDropSnap, S->h, drop_old_tail, 0};
+        S->enc_snaps.erase(std::remove(S->enc_snaps.begin(), S->enc_snaps.end(), drop_old_tail), S->enc_snaps.end());
+      }
+      if (want_pe) {
+        if (S->pe_snap >= 0) c.ops[c.n_ops++] = {kStDropSnap, S->h, S->pe_snap, 0};
+        c.ops[c.n_ops++] = {kStSnap, S->h, n, 0};
+        S->pe_snap = n;
+      }
       issue(c);
     }
+    if (taken_tail_snap >= 0) S->tail_snap = taken_tail_snap;
     if (stop_id(f, tok0)) return ended(f, fe::kStop);
     if ((int)f.out.size() >= (int)h.max_new_tokens) return ended(f, fe::kLength);
     return true;
