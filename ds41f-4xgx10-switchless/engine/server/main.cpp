@@ -625,6 +625,23 @@ int main(int argc, char** argv) {
   ro.rank = a.rank;
   if (a.ring_cap) ro.cap = a.ring_cap;
   comm::Ring ring(ro);
+  {
+    const model::RankConfig my_cfg = model::rank_config(ring.dev().cap, m.spec_batch_rows());
+    model::RankConfig all_cfg[comm::kRanks] = {};
+    ring.allgather_host(&my_cfg, all_cfg, sizeof my_cfg);
+    for (int r = 1; r < comm::kRanks; ++r) {
+      if (std::memcmp(&all_cfg[0], &all_cfg[r], sizeof my_cfg) != 0)
+        die("rank %d: startup config mismatch vs rank 0 (r0: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d; "
+            "r%d: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d)",
+            a.rank, all_cfg[0].wide_ar, all_cfg[0].wide_ar2, all_cfg[0].bulk_min_ffn, all_cfg[0].bulk_min_attn,
+            all_cfg[0].fuse_mask, all_cfg[0].attn_elide, all_cfg[0].draft_bulk_ffn, all_cfg[0].draft_bulk_attn,
+            all_cfg[0].pf_toa, all_cfg[0].wide_rows, all_cfg[0].channel_cap, all_cfg[0].pf_segment,
+            all_cfg[0].verified_publish, r, all_cfg[r].wide_ar, all_cfg[r].wide_ar2, all_cfg[r].bulk_min_ffn,
+            all_cfg[r].bulk_min_attn, all_cfg[r].fuse_mask, all_cfg[r].attn_elide, all_cfg[r].draft_bulk_ffn,
+            all_cfg[r].draft_bulk_attn, all_cfg[r].pf_toa, all_cfg[r].wide_rows, all_cfg[r].channel_cap,
+            all_cfg[r].pf_segment, all_cfg[r].verified_publish);
+    }
+  }
   std::unique_ptr<comm::Ring> ring2;
   if (a.wave_probe) {
     comm::Options r2 = ro;
@@ -763,12 +780,30 @@ int main(int argc, char** argv) {
         attic_avail};
     uint64_t all[4][4];
     ring.allgather_host(mine, all, sizeof mine);
-    uint64_t sys_min = UINT64_MAX, attic_min = UINT64_MAX;
-    for (const auto& r : all) {
-      sys_min = std::min(sys_min, r[2]);
-      attic_min = std::min(attic_min, r[3]);
-    }
+    uint64_t attic_min = UINT64_MAX;
+    for (const auto& r : all) attic_min = std::min(attic_min, r[3]);
     attic_min = attic_min / model::attic::kSlice * model::attic::kSlice;
+    auto sys_for = [&](uint64_t m) {
+      uint64_t sm = UINT64_MAX;
+      for (const auto& r : all) {
+        const uint64_t d = r[0] > m ? r[0] - m : 0;
+        const uint64_t h = r[1] > m + cache ? r[1] - m - cache : 0;
+        sm = std::min(sm, std::min(d, h));
+      }
+      return sm;
+    };
+    uint64_t eff_margin = margin;
+    uint64_t sys_min = sys_for(eff_margin);
+    const uint64_t floor_margin = (uint64_t)(2.0 * gib);
+    const uint64_t want_pool = (uint64_t)(1.0 * gib);
+    if (sys_min + attic_min < want_pool && eff_margin > floor_margin) {
+      const uint64_t deficit = want_pool - (sys_min + attic_min);
+      eff_margin -= std::min(deficit, eff_margin - floor_margin);
+      sys_min = sys_for(eff_margin);
+      if (a.rank == 0)
+        std::printf("session store: relaxed margin from %.1f to %.1f GiB to keep headroom for the session store\n",
+                    margin / gib, eff_margin / gib);
+    }
     uint64_t pool = std::min((uint64_t)(a.session_gib * gib), sys_min + attic_min);
     uint64_t attic_use = std::min(attic_min, pool) / model::attic::kSlice * model::attic::kSlice;
     if (attic_use > 0) pool = pool / model::attic::kSlice * model::attic::kSlice;
@@ -779,7 +814,11 @@ int main(int argc, char** argv) {
         std::printf(", including %.2f GiB from spark-attic display carveout", m.state_attic_capacity() / gib);
       std::printf("; free device / available host memory before it, ranks 0-3:");
       for (const auto& r : all) std::printf(" %.2f / %.2f", r[0] / gib, r[1] / gib);
-      std::printf(" GiB, less a margin of %.1f and the Engram cache's %.1f)\n", margin / gib, cache / gib);
+      std::printf(" GiB, less a margin of %.1f and the Engram cache's %.1f)\n", eff_margin / gib, cache / gib);
+      if (m.state_capacity() == 0)
+        std::fprintf(stderr,
+                     "WARN: session store is 0.00 GiB — KV snapshots/reuse will be skipped "
+                     "(consider SESSION_MARGIN_GIB=2, ENGINE_EXTRA_ARGS=\"--prefill-rows 8192\", or spark-attic)\n");
     }
   }
   ring.barrier();
@@ -813,6 +852,7 @@ int main(int argc, char** argv) {
     std::copy(a.spec_cost, a.spec_cost + 3, so.spec_cost);
     so.spec_gate = a.spec_gate;
     so.profile_from_req = a.profile_from_req;
+    so.bgraph_check = a.bgraph_check;
     std::copy(a.spec_row_ms, a.spec_row_ms + model::ops::kDrafts + 1, so.spec_row_ms);
     const int rc = serve(m, ring, wd, so);
     mem_report(a.rank, "stopped");

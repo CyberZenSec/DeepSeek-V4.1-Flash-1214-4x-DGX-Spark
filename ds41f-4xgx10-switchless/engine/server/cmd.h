@@ -277,9 +277,12 @@ struct SpecBatchStats {
 // entry ends with kEndSwitch; ext: its copy state, kept by the caller.
 struct CopySrc;
 using OnBatchFlush = std::function<void(int k)>;
+// Transport-only early publication at ver_seq (before DSpark draft/accept): returns true if emitted.
+using OnBatchEarly = std::function<bool(uint64_t step, int k, const model::SampleOut& o, int row0, int count)>;
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st = nullptr, CopySrc* ext = nullptr,
-                                       int solo = 0, const OnBatchFlush& on_flush = nullptr);
+                                       int solo = 0, const OnBatchFlush& on_flush = nullptr,
+                                       const OnBatchEarly& on_early = nullptr);
 
 // Host timeline of the last decode loop (diagnostics): per step, when its sample arrived, when the
 // next step's Engram lookups were submitted, and when the step after was launched.

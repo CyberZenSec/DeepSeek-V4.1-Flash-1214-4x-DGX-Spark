@@ -126,7 +126,7 @@ case "$PROFILE" in
       "--setenv" "DSGB10_WIDE_WOA_FP8=1"
       "--setenv" "DSGB10_WIDE_THRESH=0.12"
       "--setenv" "DSGB10_WIDE_COST=24,2.2,70,0.24"
-      "--setenv" "DSGB10_L2PF=d:d0=30,da=25,db=35,dh=25/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=60,w2=30,w3=15,w3i=30,w4=35"
+      "--setenv" "DSGB10_L2PF=d:d0=30,da=25,db=35,dh=25/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=60,w2=30,w3=15,w3i=30,w4=35/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32"
       "--setenv" "DSGB10_PF_ATTN32=3"
       "--setenv" "DSGB10_PF_WOA_FP8=1"
       "--setenv" "DSGB10_PF_DENSE_FP4=12"
@@ -182,11 +182,11 @@ case "$PROFILE" in
     fi
     if ms_keep decfp4; then
       ARGS+=(
-        "--setenv" "DSGB10_L2PF=d:d0=30,da=25,db=35,dh=25/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=60,w2=30,w3=15,w3i=30,w4=35"
+        "--setenv" "DSGB10_L2PF=d:d0=30,da=25,db=35,dh=25/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=60,w2=30,w3=15,w3i=30,w4=35/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32"
         "--setenv" "DSGB10_DEC_FP4=15" "--setenv" "DSGB10_DEC_FP4_SKIP=2" "--setenv" "DSGB10_DEC_GATE=1"
       )
     else
-      ARGS+=("--setenv" "DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60")
+      ARGS+=("--setenv" "DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32")
     fi
     if ms_keep prefill; then
       ARGS+=(
@@ -228,7 +228,7 @@ case "$PROFILE" in
       "--setenv" "DSGB10_WIDE_WOA_FP8=1"
       "--setenv" "DSGB10_WIDE_THRESH=0.12"
       "--setenv" "DSGB10_WIDE_COST=24,2.2,70,0.24"
-      "--setenv" "DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60"
+      "--setenv" "DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32"
       "--setenv" "DSGB10_PF_ATTN32=3"
       "--setenv" "DSGB10_PF_WOA_FP8=1"
       "--setenv" "DSGB10_PF_DENSE_FP4=12"
@@ -259,7 +259,7 @@ case "$PROFILE" in
     ARGS+=(
       "--setenv" "DSGB10_CF_MLP=$CF_MLP_LOSSLESS_FILE"
       "--setenv" "DSGB10_WIDE_COST=24,2.2,57,1.1"
-      "--setenv" "DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60"
+      "--setenv" "DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32"
       "--setenv" "DSGB10_PF_ATTN32=1"
       "--setenv" "DSGB10_PF_MOE_AT=0"
       "--setenv" "DSGB10_DRAFT_DYN=5"

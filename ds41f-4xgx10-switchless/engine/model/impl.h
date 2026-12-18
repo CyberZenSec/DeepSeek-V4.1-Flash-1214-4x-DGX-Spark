@@ -283,6 +283,12 @@ struct Model::Impl {
   std::unique_ptr<detail::Prefill> pf;
   std::unique_ptr<detail::Store> store_s;
   std::unique_ptr<detail::Spec> spec;
+  uint8_t* skip_ix_d = nullptr;  // device [2]: [0] ratio-1 (pos<=511), [1] ratio-2 (pos<=1024)
+  struct alignas(64) VerSeq { uint32_t v; };
+  static_assert(sizeof(VerSeq) == 64, "VerSeq stride must be 64B (16 u32s)");
+  VerSeq* ver_seq_h = nullptr;   // pinned [ops::kOutSlots], stride 64B (16 u32s)
+  const uint8_t* skip_ix_ptr(int ratio) const { return skip_ix_d ? skip_ix_d + (ratio > 1 ? 1 : 0) : nullptr; }
+  bool skip_ix_on = false;       // true only while capturing spec_graph / spec_batch_graph
   bool mh_on = false;  // capturing a spec step: main_hidden at the inputs of layers 37-39
   void spec_copy_save(int k, int R, cudaStream_t s);  // copy drafts: a wide spec body keeps kv source k's projections
   // stack4, the certified head (DSGB10_CERT=1; one-session spec steps whose rows are all greedy without top logprobs):

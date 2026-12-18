@@ -2518,10 +2518,35 @@ class Server {
     // in flight until the run returns, so a request that arrives pauses the run for them as it does for a free slot.
     const bool early = end_early();
     const bool burst_on = tokens_burst_on();
+    struct EarlyEm {
+      bool active = false;
+      int row0 = 0;
+      int count = 0;
+      int rem = 0;
+    };
+    std::vector<EarlyEm> early_em(n);
+    const OnBatchEarly on_early = [&](uint64_t, int k, const model::SampleOut& o, int row0, int count) -> bool {
+      if (!burst_on || !drafts || budget > 0 || cancel[k] || early_em[k].active) return false;
+      Flight& f = fl[k];
+      if (f.t_done > 0 || Io::cancelled(f.rq) || (f.rq.h.flags & fe::kFlagLogprobs)) return false;
+      if ((ctl_hi & kCtlPauseHi) != 0 || io_.submit_waiting() || !wait_.empty() || !ready_.empty()) return false;
+      if ((int)f.out.size() + count >= (int)f.rq.h.max_new_tokens) return false;
+      if (count < 1 || count > model::kMaxRows) return false;
+      int32_t tmp[model::kMaxRows];
+      for (int j = 0; j < count; ++j) {
+        const int32_t t = o.row[row0 + j].token;
+        if (stop_id(f, t)) return false;
+        tmp[j] = t;
+      }
+      tokens_burst(f.rq, tmp, count);
+      early_em[k] = {true, row0, count, count};
+      return true;
+    };
     std::vector<std::vector<int32_t>> bursts(n);
     if (burst_on && drafts)
       for (int k = 0; k < n; ++k) bursts[k].reserve(model::ops::kSessTok);
     auto flush_k = [&](int k) {
+      early_em[k].active = false;
       if (!bursts[k].empty()) {
         tokens_burst(fl[k].rq, bursts[k].data(), (int)bursts[k].size());
         bursts[k].clear();
@@ -2536,11 +2561,32 @@ class Server {
     };
     uint32_t seq = 0;  // the step of the last sample (SampleOut::seq), to count the steps the callback saw
     int n_steps = 0;
+    static const double batch_min_s = getenv("DSGB10_BATCH_MIN_MS") ? 1e-3 * atof(getenv("DSGB10_BATCH_MIN_MS")) : 0.0;
     const OnBatch cb = [&](int k, const model::SampleOut& o, int row) {
       if (!n_steps || o.seq != seq) seq = o.seq, ++n_steps;
       Flight& f = fl[k];
       samples[k].push_back(o.row[row].token);
       if (f.tu.dec1_ms < 0) f.tu.dec1_ms = 1e3 * (now_s() - t_dec);
+      const bool was_early = early_em[k].active && row >= early_em[k].row0 && row < early_em[k].row0 + early_em[k].count;
+      if (was_early) {
+        f.out.push_back(o.row[row].token);
+        if (--early_em[k].rem > 0) return;
+        early_em[k].active = false;
+        if (!cancel[k] && Io::cancelled(f.rq)) {
+          cancel[k] = 1;
+          if (e[k].slot < 64) ctl |= 1ull << e[k].slot;
+          else ctl_hi |= 1ull << (e[k].slot - 64);
+          m_.set_ctl(ctl, ctl_hi);
+          if (early && f.t_done <= 0) end_now(k, f, fe::kCancelled);
+          return;
+        }
+        const bool min_ok = (n < 16) || batch_min_s <= 0.0 || (now_s() - t_dec >= batch_min_s) || (gone >= std::max(4, n / 4));
+        if (!(ctl_hi & kCtlPauseHi) &&
+            (budget > 0 ? n_steps >= budget
+                        : min_ok && (io_.submit_waiting() || !wait_.empty()) && (gone > 0 || admissible())))
+          m_.set_ctl(ctl, ctl_hi |= kCtlPauseHi);
+        return;
+      }
       if (cancel[k]) return;
       if (Io::cancelled(f.rq)) {  // its slot's bit: it ends after the step that reads it
         cancel[k] = 1;
@@ -2559,7 +2605,6 @@ class Server {
       // ends, which frees one (its session no longer in flight)
       const bool ends = stop_id(f, t) || (int)f.out.size() >= (int)f.rq.h.max_new_tokens;
       if (early && ends) end_now(k, f, stop_id(f, t) ? fe::kStop : fe::kLength);  // the reasons the run's end gives it
-      static const double batch_min_s = getenv("DSGB10_BATCH_MIN_MS") ? 1e-3 * atof(getenv("DSGB10_BATCH_MIN_MS")) : 0.0;
       const bool min_ok = (n < 16) || batch_min_s <= 0.0 || (now_s() - t_dec >= batch_min_s) || (gone >= std::max(4, n / 4));
       // (in a prefill's gap: after `budget` steps, whatever waits)
       if (!(ctl_hi & kCtlPauseHi) &&
@@ -2571,7 +2616,8 @@ class Server {
     std::vector<DecodeEnd> dend;
     SpecBatchStats st;
     if (drafts) {
-      dend = spec_batch_loop(m_, c, e, wd_, cb, &st, nullptr, 0, burst_on ? OnBatchFlush(flush_k) : OnBatchFlush());
+      dend = spec_batch_loop(m_, c, e, wd_, cb, &st, nullptr, 0, burst_on ? OnBatchFlush(flush_k) : OnBatchFlush(),
+                             burst_on && budget <= 0 ? on_early : OnBatchEarly());
       for (int k = 0; k < n; ++k) flush_k(k);
       for (int k = 0; k < n; ++k) end[k].sampled = dend[k].sampled, end[k].fed = dend[k].fed, end[k].why = dend[k].why;
     } else {

@@ -102,7 +102,7 @@ ops::StepSamp samp_of(const Sampling& s) { return ops::StepSamp{s.seed, s.temper
 // stack4: cert_bodies > 0: the certified bodies follow the plain ones; a step takes them when every row's session is
 // greedy and asks no top logprobs (the sampler then needs the argmax alone).
 __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
-                          cudaGraphConditionalHandle h, int cert_bodies, int cert_sampled) {
+                          cudaGraphConditionalHandle h, int cert_bodies, int cert_sampled, uint8_t* skip_ix) {
   constexpr int n = sizeof(ops::StepIn) / 4;
   static_assert(sizeof(ops::StepIn) % 4 == 0, "StepIn");
   const uint32_t slot = *counter % ops::kInSlots;
@@ -117,6 +117,18 @@ __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops:
         d->tokens[r] = r < R ? ss->next_tok[r] : 0;
         d->pos[r] = ss->next_pos0 + min(r, R - 1);
       }
+    }
+    if (skip_ix) {
+      bool all_valid = true;
+      int max_pos = 0;
+      const int npos = d->rows < 1 ? 1 : (d->rows > kMaxRows ? kMaxRows : d->rows);
+      for (int r = 0; r < npos; ++r) {
+        const int p = d->pos[r];
+        if (p < 0) all_valid = false;
+        else if (p > max_pos) max_pos = p;
+      }
+      skip_ix[0] = (uint8_t)(all_valid && max_pos <= 511);
+      skip_ix[1] = (uint8_t)(all_valid && max_pos <= 1024);
     }
     *counter += 1;
     int cv = 0;
@@ -251,9 +263,19 @@ WideNd parse_wide_nd(int def_nd) {
   }
   return w;
 }
+__global__ void k_spec_publish_ver(const ops::StepIn* in, uint32_t* ver_seq) {
+  if (threadIdx.x != 0) return;
+  __threadfence_system();
+  st_release_sys_u32(ver_seq + (in->step % ops::kOutSlots) * 16, in->step + 1);
+}
+
 __global__ void k_accept_wide_prep(const ops::StepIn* in, const ops::SpecState* ss, int* acc_pos, int* bstart,
-                                   int R_body) {
+                                   int R_body, uint32_t* ver_seq) {
   const int t = threadIdx.x;
+  if (t == 0 && ver_seq) {
+    __threadfence_system();
+    st_release_sys_u32(ver_seq + (in->step % ops::kOutSlots) * 16, in->step + 1);
+  }
   if (t < ops::kMaxSess && t < in->nsess && in->sess_on[t]) bstart[t] = ss[t].pos0 + ss[t].count - 1;
   for (int r = t; r < R_body; r += blockDim.x) {
     int p = -1;
@@ -272,7 +294,8 @@ __global__ void k_prefill_acc_pos(const ops::StepIn* in, int* acc_pos, int R_bod
 __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
                                 int* row0, int* stab, int* bent, int* pstab, cudaGraphConditionalHandle hsw,
                                 IfHandles hif, cudaGraphConditionalHandle hpass, IfHandles hchk, int ndb, WideNd wn,
-                                int xmask, int xbase, int cgm, int wide_acc) {
+                                int xmask, int xbase, int cgm, int wide_acc, int skip_zero, int pass_skip,
+                                uint8_t* skip_ix) {
   constexpr int n = sizeof(ops::StepIn) / 4;
   const uint32_t slot = *counter % ops::kInSlots;
   for (int i = threadIdx.x; i < n; i += blockDim.x)
@@ -281,6 +304,18 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
   if (threadIdx.x == 0) {
     if (d->spec == ops::kSpecVerify) ops::spec_batch_layout(*d, ss, row0);  // spec_batch.h
     else ops::spec_batch_row0(*d, row0);  // a given step: the host's layout, one row per entry on
+    if (skip_ix) {
+      bool all_valid = true;
+      int max_pos = 0;
+      const int npos = d->rows < 1 ? 1 : (d->rows > kMaxRows ? kMaxRows : d->rows);
+      for (int r = 0; r < npos; ++r) {
+        const int p = d->pos[r];
+        if (p < 0) all_valid = false;
+        else if (p > max_pos) max_pos = p;
+      }
+      skip_ix[0] = (uint8_t)(all_valid && max_pos <= 511);
+      skip_ix[1] = (uint8_t)(all_valid && max_pos <= 1024);
+    }
     for (int k = 0; k < ops::kMaxSess; ++k)
       for (int j = 0; j < dspark::kMaxAcc; ++j) stab[k * dspark::kMaxAcc + j] = d->sess_slot[k];
     int s_cnt = 0;
@@ -313,7 +348,16 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
     cudaGraphSetConditional(hsw, (unsigned)body);
     const bool skip_if = wide_acc && !cgm && d->rows > kDecodeRows && body < xbase;
     for (int k = 0; k < hif.n; ++k) cudaGraphSetConditional(hif.h[k], (!skip_if && d->sess_on[k]) ? 1u : 0u);
-    cudaGraphSetConditional(hpass, (unsigned)(S - 1));
+    bool need_draft = !skip_zero;
+    if (skip_zero) {
+      for (int k = 0; k < ns; ++k)
+        if (d->sess_on[k] && d->scap[k] > 0) {
+          need_draft = true;
+          break;
+        }
+      if (d->rbudget > 0 && d->rbudget <= S) need_draft = false;
+    }
+    cudaGraphSetConditional(hpass, need_draft ? (unsigned)(S - 1) : (unsigned)pass_skip);
     for (int k = 0; k < hchk.n; ++k) cudaGraphSetConditional(hchk.h[k], d->sess_on[k] ? 1u : 0u);
   }
 }
@@ -1234,7 +1278,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   // the step's rows, and the switch's value
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
   const int cert_bodies = cert.on && head_coded ? kMaxSessRows : 0;  // stack4 + Wave 12 CERT=2
-  k_spec_in<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, h, cert_bodies, cert.sampled ? 1 : 0);
+  k_spec_in<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, h, cert_bodies, cert.sampled ? 1 : 0, skip_ix_d);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -1255,6 +1299,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   cudaGraphNode_t sw;
   CUDA_CHECK(cudaGraphAddNode(&sw, g, head.data(), nullptr, head.size(), &cp));
   mh_on = true;
+  skip_ix_on = true;
   for (int i = 0; i < kBodies + cert_bodies; ++i) {  // stack4: bodies kBodies.. are the certified ones of R = i - kBodies + 1
     const int R = i % kBodies + 1;
     cert_cap = i >= kBodies;
@@ -1264,6 +1309,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     cert_cap = false;
   }
   mh_on = false;
+  skip_ix_on = false;
   size_t nodes = 0;
   for (int i = 0; i < kBodies + cert_bodies; ++i) {
     size_t k = 0;
@@ -1399,8 +1445,12 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     for (int i = 0; i < wn.n; ++i) std::fprintf(stderr, " S>=%d->%d", wn.t[i], wn.nd[i]);
     std::fprintf(stderr, "\n");
   }
+  static const bool skip_zero_env =
+      !getenv("DSGB10_DSPARK_SKIP_ZERO") || atoi(getenv("DSGB10_DSPARK_SKIP_ZERO")) != 0;
+  const bool skip_zero = skip_zero_env && !check;
   k_spec_in_batch<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, sp.row0, sp.stab, sp.bent, sp.pstab, hsw, hif, hpass,
-                                     hchk, dspark::draft_rows_batch(), wn, xmask, pb, cg ? 1 : 0, wide_acc ? 1 : 0);
+                                     hchk, dspark::draft_rows_batch(), wn, xmask, pb, cg ? 1 : 0, wide_acc ? 1 : 0,
+                                     skip_zero ? 1 : 0, nbents, skip_ix_d);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -1417,6 +1467,8 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   cudaGraphNode_t sw;
   CUDA_CHECK(cudaGraphAddNode(&sw, g, head.data(), nullptr, head.size(), &cp));
   mh_on = true;
+  skip_ix_on = true;
+  uint32_t* const ver_seq = (ver_seq_h && verified_publish() > 0) ? &ver_seq_h[0].v : nullptr;
   for (int b = 0; b < pb + xbodies; ++b) {  // body b: b + 1 rows, or a wide bucket's rows (pad rows past the step's)
     const int R = b >= pb ? xrows[b - pb] : b < kDecodeRows ? b + 1 : ops::wide_bucket_rows(b - kDecodeRows);
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, cp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
@@ -1428,13 +1480,17 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
                 R > kDecodeRows ? kMaxRows : kDecodeRows, dsml_state);
     if (wide_acc && b < pb && R > kDecodeRows) {
-      k_accept_wide_prep<<<1, 256, 0, st>>>(in_d, sp.ss, sp.acc_pos, sp.draft->batch_start(), R);
+      k_accept_wide_prep<<<1, 256, 0, st>>>(in_d, sp.ss, sp.acc_pos, sp.draft->batch_start(), R, ver_seq);
       CUDA_CHECK(cudaGetLastError());
       sp.draft->accept_wide(sp.mh, R, sp.acc_pos, in_d->slot, st);
+    } else if (ver_seq) {
+      k_spec_publish_ver<<<1, 32, 0, st>>>(in_d, ver_seq);
+      CUDA_CHECK(cudaGetLastError());
     }
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   }
   mh_on = false;
+  skip_ix_on = false;
   size_t nodes = 0;
   if (xbodies && rank == 0 && gmap.empty()) {
     std::fprintf(stderr, "model: DSGB10_EXACT_SOLO=%d: %d exact bodies (", xmask, xbodies);
