@@ -98,7 +98,7 @@ struct Prefill {
   uint8_t* iqf;  // the dense scans' queries (attn::IndexQ): codes, scales, head weights of this rank's rows
   uint32_t* iqsc;
   float* iqw;
-  void* moe_ws;
+  uint8_t* moe_ws;
   uint8_t* ymoe_strip[2]{};   // ping-pong L2-resident strip buffers [M4][kDim/moe_at] (fp32 or bf16)
   uint8_t *shq_dp = nullptr, *shs_dp = nullptr;  // dp_sh intermediate [Q][2304], scales
   bf16* sh_sub = nullptr;                        // dp_sh output [Q][5120]

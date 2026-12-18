@@ -57,6 +57,8 @@ ATTIC="${ATTIC:-auto}"
 SPARK_ATTIC_SOCK="${SPARK_ATTIC_SOCK:-/run/spark-attic/attic.sock}"
 SPARK_ATTIC_KEY_FILE="${SPARK_ATTIC_KEY_FILE:-/etc/spark-attic/key}"
 NON_BOS_GUARD="${NON_BOS_GUARD:-1}"
+PF_SCRATCH="${PF_SCRATCH:-1}"
+ENGRAM_PREFAULT="${ENGRAM_PREFAULT:-0}"
 # Local additions (.env): the chat encoding (1017, or v41 for the first DeepSeek-V4.1-Flash release),
 # another tokenizer file, and more dsfront arguments (e.g. --thinking --effort 25).
 ENCODING="${ENCODING:-1017}"
@@ -83,6 +85,7 @@ if [ "${KV_UNITS:-0}" -gt 0 ]; then
 fi
 ARGS=(
   "--max-ctx" "$MAX_CTX" "--slots" "$SLOTS" "${SLOT_ARGS[@]}" "--session-margin-gib" "$SESSION_MARGIN_GIB"
+  "--setenv" "DSGB10_PF_SCRATCH=$PF_SCRATCH"
   "--setenv" "DSGB10_BUDGET=1" "--setenv" "DSGB10_DRAFT1=6" "--setenv" "DSGB10_WIDE=$WIDE_ROWS"
   "--setenv" "DSGB10_BATCH_PREFILL=1024,4" "--setenv" "DSGB10_BATCH_PREFILL_WAIT_MS=6,5,35"
   "--draft-head4" "--draft-markov8" "--setenv" "DSGB10_HEAD4_C1=1"
@@ -282,6 +285,9 @@ if [ "$NON_BOS_GUARD" = "1" ]; then
   ARGS+=("--setenv" "DSGB10_NON_BOS_GUARD=1")
 else
   ARGS+=("--setenv" "DSGB10_NON_BOS_GUARD=0")
+fi
+if [ "$ENGRAM_PREFAULT" = "1" ]; then
+  ARGS+=("--engram-prefault")
 fi
 
 # Local addition: MS_SET="NAME=VALUE ..." (from .env or the environment) sets more engine variables after the

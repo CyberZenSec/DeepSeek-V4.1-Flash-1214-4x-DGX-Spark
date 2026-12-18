@@ -70,7 +70,7 @@ This repository combines and builds directly on several open-source projects and
 - Native FP8 DWM (`α = 4.0`, zero SFT) `layers.14..39.attn.wo_b` sparse overlay & `hard32` direction bank used by `./prepare-weights.sh --abliterated` and simultaneous dual-model serving (`DeepSeek-V4.1-Flash-1214` + `DeepSeek-V4.1-Flash-1214-a4.0`).
 
 ### Upstream Community PR Contributors (`Picom-code/pico-dgx-ds4` & `MiaAI-Lab`)
-- Thank you to **`@cawilliamson`** (PR #37 Engram `io-wq` affinity), **`@njs-io`** (`serve.cpp` spin-wait fix `537b29f`), **`@habituallyidle`**, **`@imadcat`**, **`@thkempka`**, **`@grisetio`**, **`@ajclark`**, **`@meanaverage`**, **`@piresbruno`**, **`@nickharris808`** (`certhead`), and all `pico-dgx-ds4` PR authors (`#2`, `#9`, `#11`, `#13`, `#14`, `#15`, `#16`, `#17`, `#18`, `#19`, `#21`, `#25`, `#26`, `#32`, `#34`).
+- Thank you to **`@cawilliamson`** (PR #37 Engram `io-wq` affinity), **`@njs-io`** (`serve.cpp` spin-wait fix `537b29f`), **`@aleka07`** (Mia PR #46 `ScratchArena` prefill scratch reuse `DSGB10_PF_SCRATCH=1`, reclaiming `~783 MiB/rank` at `8192` prefill rows), **`@cryptobandit-builds`** (Picom PR #55 opt-in `--engram-prefault`), **`@habituallyidle`**, **`@imadcat`**, **`@thkempka`**, **`@grisetio`**, **`@ajclark`**, **`@meanaverage`**, **`@piresbruno`**, **`@nickharris808`** (`certhead`), and all `pico-dgx-ds4` PR authors (`#2`, `#9`, `#11`, `#13`, `#14`, `#15`, `#16`, `#17`, `#18`, `#19`, `#21`, `#25`, `#26`, `#32`, `#34`, `#55`).
 
 ### CyberZenSec (`@CyberZenSec`) — Standalone `1214` `PROFILE=balanced` Recipe
 - Repository: https://github.com/CyberZenSec/DeepSeek-V4.1-Flash-1214-4x-DGX-Spark (MIT)
