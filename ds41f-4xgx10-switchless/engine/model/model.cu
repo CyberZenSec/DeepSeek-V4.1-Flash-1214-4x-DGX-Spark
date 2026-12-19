@@ -2575,6 +2575,7 @@ __global__ void __launch_bounds__(512) k_cert_wide_init(const float* __restrict_
   uint32_t my_fb = 0u, my_gum = 0u, my_live = 0u;
   for (int b = t; b < R; b += blockDim.x) {
     bool use_gum = false;
+    bool no_cjk = false;
     bool fb = forced;
     bool is_live = true;
     float invT = 1.f;
@@ -2585,11 +2586,11 @@ __global__ void __launch_bounds__(512) k_cert_wide_init(const float* __restrict_
         const ops::StepSamp sp = in_d->samp[min(max(in_d->sess[b], 0), ops::kMaxSess - 1)];
         const float T = sp.temperature;
         const bool greedy = !(T > 0.f);
-        const bool no_cjk = sp.top_k > 0 && (sp.top_k & ops::kSampNoCjk) != 0;
+        no_cjk = sp.top_k > 0 && (sp.top_k & ops::kSampNoCjk) != 0;
         const int top_k = sp.top_k > 0 ? (sp.top_k & (ops::kSampNoCjk - 1)) : 0;
         const bool trunc = !greedy && (top_k > 0 || sp.top_p < 1.f);
         const int n_top = min(max(sp.n_top, 0), ops::kTopLogprobs);
-        if (no_cjk || trunc || n_top > 0 || (!greedy && !sampled) || (relax_ok && in_d->spec == ops::kSpecVerify)) {
+        if (trunc || n_top > 0 || (!greedy && !sampled) || (relax_ok && in_d->spec == ops::kSpecVerify)) {
           fb = true;
         } else if (!greedy) {
           use_gum = true;
@@ -2610,7 +2611,7 @@ __global__ void __launch_bounds__(512) k_cert_wide_init(const float* __restrict_
     rm.invT = invT;
     rm.eps = eps;
     rm.base = base;
-    rm.flags = (use_gum ? 1u : 0u) | (fb ? 2u : 0u);
+    rm.flags = (use_gum ? 1u : 0u) | (fb ? 2u : 0u) | (no_cjk ? 4u : 0u);
     rm.pad = 0u;
     wrow[b] = rm;
     if (is_live) {
@@ -2817,6 +2818,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32, 2)
         const dsk::CertWideRow rm = row_meta[r];
         const bool skip_fb = (rm.flags & 2u) != 0u;
         const bool use_gum = (rm.flags & 1u) != 0u;
+        const bool no_cjk = (rm.flags & 4u) != 0u;
         if (clog_out) {
 #pragma unroll
           for (int ni = 0; ni < NI; ++ni) {
@@ -2834,17 +2836,28 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32, 2)
             const float c0 = (h == 0) ? acc[mi][ni][0] : acc[mi][ni][2];
             const float c1 = (h == 0) ? acc[mi][ni][1] : acc[mi][ni][3];
             const int v0 = n_base + wn * WN + ni * 8 + 2 * t;
-            float s0 = c0, s1 = c1;
-            if (use_gum) {
-              s0 = c0 * rm.invT + ops::gumbel_noise(ops::mix64(rm.base + (uint64_t)(vocab0 + v0) * 0xD1B54A32D192ED03ull));
-              s1 = c1 * rm.invT + ops::gumbel_noise(ops::mix64(rm.base + (uint64_t)(vocab0 + v0 + 1) * 0xD1B54A32D192ED03ull));
+            const bool ban0 = no_cjk && cjk_mask::is_banned(vocab0 + v0);
+            const bool ban1 = no_cjk && cjk_mask::is_banned(vocab0 + v0 + 1);
+            float h0 = -INFINITY, h1 = -INFINITY;
+            if (!ban0) {
+              const float s0 = use_gum
+                  ? (c0 * rm.invT + ops::gumbel_noise(ops::mix64(rm.base + (uint64_t)(vocab0 + v0) * 0xD1B54A32D192ED03ull)))
+                  : c0;
+              const float e0 = fmaf(rm.xn, bw_v[ni].x, rm.xd * b8_v[ni].x);
+              const float lo0 = s0 - e0;
+              if (lo0 > best_lo || (lo0 == best_lo && vocab0 + v0 < best_id)) best_lo = lo0, best_id = vocab0 + v0;
+              h0 = s0 + e0 + rm.eps;
             }
-            const float e0 = fmaf(rm.xn, bw_v[ni].x, rm.xd * b8_v[ni].x);
-            const float e1 = fmaf(rm.xn, bw_v[ni].y, rm.xd * b8_v[ni].y);
-            const float lo0 = s0 - e0, lo1 = s1 - e1;
-            if (lo0 > best_lo || (lo0 == best_lo && vocab0 + v0 < best_id)) best_lo = lo0, best_id = vocab0 + v0;
-            if (lo1 > best_lo || (lo1 == best_lo && vocab0 + v0 + 1 < best_id)) best_lo = lo1, best_id = vocab0 + v0 + 1;
-            float hi_t = fmaxf(s0 + e0 + rm.eps, s1 + e1 + rm.eps);
+            if (!ban1) {
+              const float s1 = use_gum
+                  ? (c1 * rm.invT + ops::gumbel_noise(ops::mix64(rm.base + (uint64_t)(vocab0 + v0 + 1) * 0xD1B54A32D192ED03ull)))
+                  : c1;
+              const float e1 = fmaf(rm.xn, bw_v[ni].y, rm.xd * b8_v[ni].y);
+              const float lo1 = s1 - e1;
+              if (lo1 > best_lo || (lo1 == best_lo && vocab0 + v0 + 1 < best_id)) best_lo = lo1, best_id = vocab0 + v0 + 1;
+              h1 = s1 + e1 + rm.eps;
+            }
+            float hi_t = fmaxf(h0, h1);
             hi_t = fmaxf(hi_t, __shfl_xor_sync(qmask, hi_t, 1));
             hi_t = fmaxf(hi_t, __shfl_xor_sync(qmask, hi_t, 2));
             if (t == 0) htile[(size_t)r * n_tiles_tot + nt_base + ni] = hi_t;

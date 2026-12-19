@@ -165,7 +165,7 @@ struct CertWideRow {
   float invT;     // 1.f (greedy) or 1.f / T (Gumbel-max)
   float eps;      // rounding slack (1e-3 or max(2e-3, 2e-3 * invT))
   uint64_t base;  // Gumbel seed hash base
-  uint32_t flags; // bit 0: use_gum, bit 1: fallback_all (trunc / n_top>0 / forced / non-finite)
+  uint32_t flags; // bit 0: use_gum, bit 1: fallback_all (trunc / n_top>0 / forced / non-finite), bit 2: no_cjk
   uint32_t pad;
 };
 void rmsnorm_5120_cert_fp8(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, float eps, float bscale,

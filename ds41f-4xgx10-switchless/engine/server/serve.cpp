@@ -1396,8 +1396,14 @@ class Server {
             pl = choose(*ex, src_live, p, n);
             const int new_len = n - pl.q;
             const bool ced_ok = o_.ced && bp_packed && new_len >= kReplay && new_len <= bp_max_len;
-            if (pl.how == kCold || pl.q <= 0 || new_len < 1 || new_len > max_tok ||
-                (!plan_dec_ok(*ex, pl) && !ced_ok)) {
+            const bool cold_ok = (pl.how == kCold) && n <= max_tok && n < o_.snap_every;
+            if (cold_ok) {
+              pl = Plan{0, kCold, -1};
+              src_id = h.session_id;
+              s = src_live ? ex->slot : pick_free(need, cu, csp, cv);
+              if (s < 0) ok = false;
+            } else if (pl.how == kCold || pl.q <= 0 || new_len < 1 || new_len > max_tok ||
+                       (!plan_dec_ok(*ex, pl) && !ced_ok)) {
               ok = false;
             } else {
               src_id = h.session_id;
@@ -1546,6 +1552,8 @@ class Server {
           if (src != sp) v.push_back({kStCopySnaps, src->h, sp->h, q});
           else v.push_back({kStDrop, sp->h, q, 0});
         }
+      } else if (sp && cands[k].is_existing && pl.how == kCold) {
+        v.push_back({kStDrop, sp->h, 0, 0});
       }
       if (q > 0) ++n_warm;
       if (pl.how == kCold) sp->lo = sp->clo = sp->w = 0;
