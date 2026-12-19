@@ -141,7 +141,7 @@ def _effort_from_budget(budget_tokens: int) -> str:
         return "low"
     if budget_tokens <= 8192:
         return "medium"
-    if budget_tokens <= 24576:
+    if budget_tokens <= 32768:
         return "high"
     return "xhigh"
 
