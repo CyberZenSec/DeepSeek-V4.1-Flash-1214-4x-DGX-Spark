@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash-1214 Production Recipe (4× NVIDIA DGX Spark)
 
-This repository packages the validated **DeepSeek-V4.1-Flash-1214** stack on a 4× NVIDIA DGX Spark (GB10 `sm_121a`, 128 GiB unified each, TP=4, switchless 2×200G ConnectX-7 hairpin) ring, built first on **Patrick Moorhead's [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) (Pico v2)** (over Andy Shu's `blaesus/dsgx10`), together with `bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark` Wave 12 (`3448989`), `MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks` `v1.4` + PR #24 / PR #21 / PR #18 / PR #19 upgrades, and live `bertholomus/spark-attic v0.1.9` (`+8.0 GiB` cluster VMM).
+This repository packages the validated **DeepSeek-V4.1-Flash-1214** stack on a 4× NVIDIA DGX Spark (GB10 `sm_121a`, 128 GiB unified each, TP=4, switchless 2×200G ConnectX-7 hairpin) ring, built first on **Patrick Moorhead's [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) (Pico v2)** (over Andy Shu's `blaesus/dsgx10`), together with Bonelli Systems Wave 12 & Waves 1E–4 lossless upgrades (`0d00e7b`), `MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks` `v1.4`–`v1.6` + PR #46 `ScratchArena` / PR #24 / PR #21 / PR #18 / PR #19 upgrades, and live `bertholomus/spark-attic v0.1.9` (`+8.0 GiB` cluster VMM).
 
 ![Architecture & Specs Overview](assets/01-overview-specs.png)
 
@@ -40,13 +40,13 @@ Measured live on the default **`PROFILE=balanced`** stack (`DEC_FP4=0` exact FP8
 | **`c=8`** | `311.8–342.3 tok/s` | `48.7–49.6 /u` | `0.248–0.298 s` | `+37%` (`3.6×` lower TTFT) |
 | **`c=16`** | `486.7–555.0 tok/s` | `35.5–39.5 /u` | `0.392–0.400 s` | `+66%` (`3.9×` lower TTFT) |
 | **`c=32`** | **`663.3–691.2 tok/s`** | **`26.6–27.5 /u`** | **`0.628–0.666 s`** | **`+47%` (`4.4×` lower TTFT)** |
-| **`c=64`** | **`856–870 tok/s`** *(Think OFF: **`921–929 tok/s`**)* | **`15.7–17.7 /u`** | **`0.98 s`** *(OFF: **`0.88 s`**)* | **`64/64 ok` (full 64-slot scale)** |
+| **`c=64`** | **`856–870 tok/s`** *(Think OFF `copies 64` on `0d00e7b`: **`1,178.9 tok/s`**)* | **`15.7–18.4 /u`** | **`0.98 s`** *(OFF: **`27.8 s` / `32.8K` tok**)* | **`64/64 ok` (`+28–38%` on `0d00e7b`)** |
 
-Single-user reference modes: **`429.5 tok/s`** Copy/Code Edit (`T=0`, `DSGB10_COPY=1`), **`169.7 tok/s`** Fast Non-Thinking Chat (`thinking=false`), **`126.9 tok/s`** 10-task Coding median (`effort=25`, `T=0.6`), **`108.1 tok/s`** Thinking (`T=1.0`, `0` CJK leaks).
+Single-user & idle `bench.py` (`0d00e7b`) modes: **`150.4 tok/s`** `c=1` code median (`153.8` peak), **`81.2 tok/s`** `c=1` chat median (`91.6` peak), **`459.1 tok/s`** `distinct 16` (`17.8s`), **`1,178.9 tok/s`** `copies 64` (`27.8s`), **`429.5 tok/s`** Copy/Code Edit (`T=0`, `DSGB10_COPY=1`), **`169.7 tok/s`** Fast Non-Thinking Chat (`thinking=false`).
 
-## Long-Context Prefill (`8K` → `256K`) & Dynamic Buddy KV Pool
+## Long-Context Prefill (`9.6K` → `390K`) & Dynamic Buddy KV Pool
 
-![Long-Context Prefill 8K to 256K & KV Cache](assets/03-prefill-256k-kv-cache.png)
+![Long-Context Prefill 9.6K to 390K & KV Cache](assets/03-prefill-256k-kv-cache.png)
 
 Raw end-to-end `prompt_tokens / TTFT` (no overhead subtraction, 0% cache hit on cold runs):
 
@@ -54,17 +54,24 @@ Raw end-to-end `prompt_tokens / TTFT` (no overhead subtraction, 0% cache hit on 
 |---:|---:|---:|---:|
 | `~8K` | `9,608` | `0.738 s` | `13,013 tok/s` |
 | `~32K` | `38,488` | `2.476 s` | `15,545 tok/s` |
-| `~64K` | `77,008` | `4.784 s` | **`16,097 tok/s`** |
-| `~128K` | `154,008` | `10.319 s` | `14,924 tok/s` |
-| **`~300K` (cold)** | **`308,048`** | **`19.413 s`** | **`15,868 tok/s`** |
-| **`~300K` (warm 99.7% hit)** | **`308,051` (`307,200` cached)** | **`0.252 s`** | **`77× faster` (`1.22M eff`)** |
+| `~64K` | `77,008` | `4.784 s` | `16,097 tok/s` |
+| **`~256K` (`0d00e7b`)** | **`~256K`** | **`14.7 s`** | **`17,400 tok/s`** (`+10.4%`) |
+| **`~271K` Needle (`0d00e7b`)** | **`~271K`** | **`15.4 s`** | **`17,600 tok/s`** (`+27%`, `PF_IDX_PRUNE=2`) |
+| **`~390K` Cold (`0d00e7b`)** | **`389,922`** | **`23.170 s`** | **`16,829 tok/s`** |
+| **`~390K` Warm (`0d00e7b`, `99.9997%` hit)** | **`389,922` (`389,921` cached)** | **`0.055 s`** | **`421× faster` (`7.06M eff`)** |
 
-## Quality, Effort Pareto Curve & Calibration A/B Results
+## Quality, Standardized Benchmarks & Calibration A/B Results
 
-![Quality, Effort U-Curve & Before/After A/B](assets/04-quality-effort-ab.png)
+![Quality & Standardized Benchmarks](assets/04-quality-effort-ab.png)
 
-Summary of our verified quality & calibration passes (raw artifacts in [`results/1214/`](../results/1214/) and [`results/1214/acceptance-and-perf-v14-pr24.md`](../results/1214/acceptance-and-perf-v14-pr24.md)):
-- **Exact-FP8 `PROFILE=balanced` (`DEC_FP4=0`, `WIDE_FP4=0`, `OEA=4,12,9`, `FQ_RENORM=0`, `THINK_OEA=4,12`, `NON_BOS_GUARD=1`):** Matches strict lossless quality across **298 paired `c=16` tasks** — **`160/164` (`97.56%`) HumanEval-164** (first `128/128` = `100%`, `337–358.6 tok/s`) and **`131/134` (`97.76%`) strict / `132–133/134` (`98.51–99.25%`) mathematically exact MATH-500 Level 5** (`355.5–358.2 tok/s`, `0/134` length cuts) — while holding **`0`** Han/CJK leaks and **`0`** DSML leaks.
+Summary of our verified quality & calibration passes on **`0d00e7b` + `93eddc6`** (raw artifacts in [`results/1214/`](../results/1214/) and [`results/1214/eval-and-perf-0d00e7b.json`](../results/1214/eval-and-perf-0d00e7b.json)):
+- **Full 5-Suite Reasoning & Coding Verification (`0d00e7b`, `c=16`, `T=0`, `effort=high`, `0` restarts):**
+  - **AIME 2025 + AIME 2026 (`60`):** **`60/60` (`100.00%`)** — `30/30` + `30/30` (`204.7 tok/s`, `0` misses, `0` cuts)
+  - **GPQA-Diamond (`198` PhD MCQs):** **`182/198` (`91.92%`)** (`330.5 tok/s`, `0/198` length cuts)
+  - **MATH-500 Level 5 (`134`):** **`133/134` (`99.25%`) exact** (`130/134` `97.01%` strict `math-verify`, **`360.0 tok/s`**, `0/134` cuts)
+  - **HumanEval-164 (`164`):** **`160/164` (`97.56%`)** Think ON (`292.7 tok/s`) & Think OFF (`337–358.6 tok/s`, first `128/128` = `100%`)
+  - **IFEval (`541`, official Google Research verifier):** **`90.39%` p-loose / `89.09%` p-strict / `91.01%` i-loose** (`305.6 tok/s`, `0/541` cuts; first `64` prompts: `96.88%` p-strict / `98.02%` i-strict)
+  - **`DSGB10_CERT_CHECK=1` (`WIDE_CERT=1`):** **`0 / 7,536` mismatches** vs exact `gemm_bf16x_head` (`max |coarse-exact|/bound = 0.0595`), **`wave12_gate.py` 6/6 PASS** (`0` CJK leaks, `0` DSML leaks).
 - **Exact-FP8 `--spec-row-ms` (`#1b`) + `--top-p 0.95` (`#2`):** Recalibrating `--spec-row-ms` to `19.94,22.97,26.20,29.49,34.34,37.73,42.51,44.84` (from `250K+` live `DEC_FP4=0` GPU steps) and switching `dsfront` default `--top-p` from `1.0 → 0.95` lifted live Claude Code agentic decode (`rank.0.log`, `prompt ≥ 10K`) by **`+8.2%`** (`57.0 → 61.7 tok/s`), `c=1..16` Think ON by `+6%`, and the 4-task Terminal-Bench 4.1 swing A/B from `0/4` (`75.4%` macro) → **`1/4` (`kv-live-surgery` `6/6`, `88.2%` macro, `+12.8 pts`)**.
 - **Default `--effort 25` for OpenAI chat + monotonic `EFFORT_LEVELS` (`13dfb9b`):** Sweeping `chat/0`, `10`, `15`, `25`, `35`, `50` showed a trained-anchor U-curve where `effort=25` cuts thinking tokens by **40.4%** (`1,925 → 1,146`) and mean coding wall time by **29.0%** (`19.60s → 13.91s`) while preserving coding pass@1. `server.rs` maps strictly monotonic anchors: `none=0`, `minimal=1`, **`low=25`**, **`medium=50`**, **`high=75`**, **`xhigh=90`**, `ultra=95`, `max=100` (Claude Code passes explicit `high` = `75`).
 - **`cfmlp_1214` empirical audit:** Testing a bespoke `1214` gate on `9,847` live exact-FP8 anchors confirmed shipped `cfmlp_wave12.bin` already beats it on sampled `T>0, p=0.95` (`0.3795` vs `0.3824` BCE, `99.01` vs `98.85 tok/s`) and trails by only `0.5%` on greedy, so `cfmlp_wave12.bin` stays the default.

@@ -1,0 +1,590 @@
+{
+  "benchmark": "IFEval (541 prompts, official Google verifier)",
+  "total_prompts": 541,
+  "total_instructions": 834,
+  "prompt_strict": 89.09,
+  "prompt_loose": 90.39,
+  "inst_strict": 90.05,
+  "inst_loose": 91.01,
+  "avg_4": 90.13,
+  "prompt_strict_n": 482,
+  "prompt_loose_n": 489,
+  "tokens": 866327,
+  "elapsed_s": 2835.08,
+  "agg_tps": 305.6,
+  "strict_fails": [
+    {
+      "key": 1069,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        true,
+        false,
+        true
+      ],
+      "loose_list": [
+        true,
+        false,
+        true
+      ],
+      "instructions": [
+        "keywords:existence",
+        "length_constraints:number_words",
+        "punctuation:no_comma"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 4686
+    },
+    {
+      "key": 1174,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false,
+        true,
+        true
+      ],
+      "loose_list": [
+        false,
+        true,
+        true
+      ],
+      "instructions": [
+        "keywords:letter_frequency",
+        "length_constraints:number_sentences",
+        "detectable_format:number_highlighted_sections"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 1128
+    },
+    {
+      "key": 1300,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        true,
+        false,
+        true
+      ],
+      "loose_list": [
+        true,
+        false,
+        true
+      ],
+      "instructions": [
+        "punctuation:no_comma",
+        "keywords:letter_frequency",
+        "length_constraints:number_words"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 4490
+    },
+    {
+      "key": 1389,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false,
+        false
+      ],
+      "loose_list": [
+        false,
+        false
+      ],
+      "instructions": [
+        "change_case:english_capital",
+        "keywords:letter_frequency"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 2231
+    },
+    {
+      "key": 1392,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false,
+        false,
+        false
+      ],
+      "loose_list": [
+        false,
+        false,
+        false
+      ],
+      "instructions": [
+        "detectable_format:title",
+        "length_constraints:number_sentences",
+        "length_constraints:number_words"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 2919
+    },
+    {
+      "key": 1518,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false
+      ],
+      "loose_list": [
+        false
+      ],
+      "instructions": [
+        "combination:repeat_prompt"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 2581
+    },
+    {
+      "key": 1627,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false,
+        true,
+        true
+      ],
+      "loose_list": [
+        false,
+        true,
+        true
+      ],
+      "instructions": [
+        "combination:repeat_prompt",
+        "detectable_format:title",
+        "punctuation:no_comma"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 4403
+    },
+    {
+      "key": 1653,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false,
+        true
+      ],
+      "loose_list": [
+        false,
+        true
+      ],
+      "instructions": [
+        "change_case:capital_word_frequency",
+        "length_constraints:number_sentences"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 2062
+    },
+    {
+      "key": 1670,
+      "strict_all": false,
+      "loose_all": true,
+      "strict_list": [
+        true,
+        false,
+        true
+      ],
+      "loose_list": [
+        true,
+        true,
+        true
+      ],
+      "instructions": [
+        "startend:quotation",
+        "length_constraints:number_paragraphs",
+        "change_case:capital_word_frequency"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 1491
+    },
+    {
+      "key": 1813,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false,
+        true
+      ],
+      "loose_list": [
+        false,
+        true
+      ],
+      "instructions": [
+        "change_case:english_capital",
+        "length_constraints:number_words"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 158
+    },
+    {
+      "key": 1825,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false,
+        false,
+        false
+      ],
+      "loose_list": [
+        false,
+        false,
+        false
+      ],
+      "instructions": [
+        "punctuation:no_comma",
+        "detectable_content:postscript",
+        "keywords:existence"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 1615
+    },
+    {
+      "key": 1879,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false,
+        false
+      ],
+      "loose_list": [
+        false,
+        false
+      ],
+      "instructions": [
+        "length_constraints:number_sentences",
+        "length_constraints:number_words"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 2266
+    },
+    {
+      "key": 1944,
+      "strict_all": false,
+      "loose_all": true,
+      "strict_list": [
+        false,
+        false
+      ],
+      "loose_list": [
+        true,
+        true
+      ],
+      "instructions": [
+        "punctuation:no_comma",
+        "combination:repeat_prompt"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 4747
+    },
+    {
+      "key": 1954,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false
+      ],
+      "loose_list": [
+        false
+      ],
+      "instructions": [
+        "length_constraints:nth_paragraph_first_word"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 811
+    },
+    {
+      "key": 1967,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false,
+        false
+      ],
+      "loose_list": [
+        false,
+        false
+      ],
+      "instructions": [
+        "change_case:english_lowercase",
+        "length_constraints:number_sentences"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 1908
+    },
+    {
+      "key": 201,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false
+      ],
+      "loose_list": [
+        false
+      ],
+      "instructions": [
+        "keywords:letter_frequency"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 4363
+    },
+    {
+      "key": 202,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false
+      ],
+      "loose_list": [
+        false
+      ],
+      "instructions": [
+        "change_case:english_lowercase"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 85
+    },
+    {
+      "key": 2180,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false,
+        false
+      ],
+      "loose_list": [
+        false,
+        false
+      ],
+      "instructions": [
+        "change_case:capital_word_frequency",
+        "length_constraints:number_paragraphs"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 1657
+    },
+    {
+      "key": 2209,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false
+      ],
+      "loose_list": [
+        false
+      ],
+      "instructions": [
+        "startend:quotation"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 1015
+    },
+    {
+      "key": 2216,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false,
+        false,
+        false
+      ],
+      "loose_list": [
+        false,
+        false,
+        false
+      ],
+      "instructions": [
+        "change_case:english_lowercase",
+        "punctuation:no_comma",
+        "detectable_content:postscript"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 2222
+    },
+    {
+      "key": 2475,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false
+      ],
+      "loose_list": [
+        false
+      ],
+      "instructions": [
+        "startend:end_checker"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 1383
+    },
+    {
+      "key": 2590,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false
+      ],
+      "loose_list": [
+        false
+      ],
+      "instructions": [
+        "length_constraints:nth_paragraph_first_word"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 1204
+    },
+    {
+      "key": 2677,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false
+      ],
+      "loose_list": [
+        false
+      ],
+      "instructions": [
+        "startend:end_checker"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 1341
+    },
+    {
+      "key": 2713,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false,
+        true
+      ],
+      "loose_list": [
+        false,
+        true
+      ],
+      "instructions": [
+        "combination:repeat_prompt",
+        "punctuation:no_comma"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 1639
+    },
+    {
+      "key": 2785,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        true,
+        false
+      ],
+      "loose_list": [
+        true,
+        false
+      ],
+      "instructions": [
+        "detectable_format:number_highlighted_sections",
+        "detectable_content:number_placeholders"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 2251
+    },
+    {
+      "key": 2787,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false,
+        false
+      ],
+      "loose_list": [
+        false,
+        false
+      ],
+      "instructions": [
+        "keywords:letter_frequency",
+        "length_constraints:number_sentences"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 2101
+    },
+    {
+      "key": 279,
+      "strict_all": false,
+      "loose_all": true,
+      "strict_list": [
+        false,
+        true,
+        true
+      ],
+      "loose_list": [
+        true,
+        true,
+        true
+      ],
+      "instructions": [
+        "change_case:english_lowercase",
+        "keywords:letter_frequency",
+        "detectable_format:title"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 1319
+    },
+    {
+      "key": 2820,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        false
+      ],
+      "loose_list": [
+        false
+      ],
+      "instructions": [
+        "change_case:capital_word_frequency"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 2906
+    },
+    {
+      "key": 2908,
+      "strict_all": false,
+      "loose_all": true,
+      "strict_list": [
+        true,
+        false
+      ],
+      "loose_list": [
+        true,
+        true
+      ],
+      "instructions": [
+        "detectable_content:postscript",
+        "change_case:english_capital"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 958
+    },
+    {
+      "key": 30,
+      "strict_all": false,
+      "loose_all": false,
+      "strict_list": [
+        true,
+        false,
+        true
+      ],
+      "loose_list": [
+        true,
+        false,
+        true
+      ],
+      "instructions": [
+        "startend:quotation",
+        "length_constraints:number_words",
+        "startend:quotation"
+      ],
+      "finish_reason": "stop",
+      "completion_tokens": 4820
+    }
+  ]
+}

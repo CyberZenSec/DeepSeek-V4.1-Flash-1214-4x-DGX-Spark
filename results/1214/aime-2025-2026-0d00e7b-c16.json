@@ -1,0 +1,16 @@
+{
+  "benchmark": "AIME 2025 + AIME 2026 (60 problems, effort=high)",
+  "aime25_passed": 30,
+  "aime25_total": 30,
+  "aime25_pct": 100.0,
+  "aime26_passed": 30,
+  "aime26_total": 30,
+  "aime26_pct": 100.0,
+  "total_passed": 60,
+  "total": 60,
+  "total_pct": 100.0,
+  "tokens": 249126,
+  "elapsed_s": 1216.87,
+  "agg_tps": 204.7,
+  "misses": []
+}
