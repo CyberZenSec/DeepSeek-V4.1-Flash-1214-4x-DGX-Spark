@@ -2392,9 +2392,9 @@ __device__ __forceinline__ uint4 cert_bf16x_dec(uint32_t s0, uint32_t s1, uint32
   const uint32_t e2 = e >> 8;
   uint4 o;
   o.x = (__byte_perm(s0, 0, 0x1100) & 0x807F807Fu) | cert_mad_imm<128>(e & 0x000F000Fu, hb);
-  o.y = (__byte_perm(s0, 0, 0x3322) & 0x807F807Fu) | cert_mad_imm<8>(e & 0x000F00F0u, hb);
+  o.y = (__byte_perm(s0, 0, 0x3322) & 0x807F807Fu) | cert_mad_imm<8>(e & 0x00F000F0u, hb);
   o.z = (__byte_perm(s1, 0, 0x1100) & 0x807F807Fu) | cert_mad_imm<128>(e2 & 0x000F000Fu, hb);
-  o.w = (__byte_perm(s1, 0, 0x3322) & 0x807F807Fu) | cert_mad_imm<8>(e2 & 0x000F00F0u, hb);
+  o.w = (__byte_perm(s1, 0, 0x3322) & 0x807F807Fu) | cert_mad_imm<8>(e2 & 0x00F000F0u, hb);
   return o;
 }
 __device__ __forceinline__ uint4 cert_ldg_bf16x(uint32_t h, const uint8_t* r, const uint8_t* s, const uint8_t* e,
