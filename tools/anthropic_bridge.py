@@ -35,6 +35,7 @@ Usage:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import uuid
@@ -55,6 +56,28 @@ MAX_OUTPUT_TOKENS = int(os.getenv("BRIDGE_MAX_OUTPUT_TOKENS", "262144"))
 BRIDGE_HOST = os.getenv("BRIDGE_HOST", "127.0.0.1")
 BRIDGE_PORT = int(os.getenv("BRIDGE_PORT", "18899"))
 LOG_REQUESTS = os.getenv("BRIDGE_LOG", "1") == "1"
+
+# Optional thinking-mode temperature clamp (off by default; A/B showed clamping T=1.0->0.6 + verify prompt
+# did not beat native Claude Code defaults on TB4.1). Set BRIDGE_THINK_TEMP=0.6 to opt in.
+_THINK_TEMP_RAW = os.getenv("BRIDGE_THINK_TEMP", "").strip().lower()
+THINK_TEMP: float | None = None if _THINK_TEMP_RAW in ("", "none", "off") else float(_THINK_TEMP_RAW)
+_THINK_TOP_P_RAW = os.getenv("BRIDGE_THINK_TOP_P", "").strip().lower()
+THINK_TOP_P: float | None = None if _THINK_TOP_P_RAW in ("", "none", "off") else float(_THINK_TOP_P_RAW)
+UPSTREAM_RETRIES = max(0, int(os.getenv("BRIDGE_UPSTREAM_RETRIES", "3")))
+VERIFY_PROMPT_ENABLED = os.getenv("BRIDGE_VERIFY_PROMPT", "0") == "1"
+
+_VERIFY_ADDENDUM = (
+    "\n\n[Completion Verification Discipline]\n"
+    "Before giving your final answer on an engineering or scientific task, independently verify every "
+    "requirement and edge case against the actual deliverables rather than trusting a single smoke check:\n"
+    "1. Numerical/scientific code: verify formulas, units, and error tolerances against first principles "
+    "and test convergence (e.g., refine step size/grid resolution and confirm the error is well below the target).\n"
+    "2. Web/frontend/performance tasks: verify real rendered behavior, lazy bundle loading, async timing, "
+    "and public API contracts end-to-end.\n"
+    "3. Parsers/streaming/protocols: test split-token/chunked boundaries, buffering, and error paths.\n"
+    "4. Re-read every item in the user's specification and fix any unmet constraint before stopping."
+)
+_RETRY_STATUSES = {429, 502, 503, 504}
 
 client: httpx.AsyncClient | None = None
 
@@ -351,6 +374,24 @@ def translate_request(body: dict[str, Any], upstream_model: str, *, fast_default
     elif DEFAULT_EFFORT:
         oai["reasoning_effort"] = DEFAULT_EFFORT
 
+    # Clamp Anthropic's mandatory thinking temperature=1.0 -> calibrated DeepSeek reasoning temperature (0.6).
+    is_thinking = oai.get("reasoning_effort") not in (None, "", "none")
+    if is_thinking:
+        if THINK_TEMP is not None:
+            cur_t = oai.get("temperature")
+            if cur_t is None or float(cur_t) >= 0.99:
+                oai["temperature"] = THINK_TEMP
+        if THINK_TOP_P is not None and oai.get("top_p") is None:
+            oai["top_p"] = THINK_TOP_P
+
+    # Append static verification discipline once on agentic (tool-bearing) sessions; stays 100% KV-cached.
+    if VERIFY_PROMPT_ENABLED and oai_tools and is_thinking:
+        if oai_msgs and oai_msgs[0].get("role") == "system":
+            if "[Completion Verification Discipline]" not in str(oai_msgs[0].get("content") or ""):
+                oai_msgs[0]["content"] = str(oai_msgs[0]["content"]) + _VERIFY_ADDENDUM
+        else:
+            oai_msgs.insert(0, {"role": "system", "content": _VERIFY_ADDENDUM.lstrip()})
+
     return oai
 
 
@@ -366,6 +407,10 @@ async def health():
         "model": UPSTREAM_MODEL,
         "ablit_model": ABLIT_MODEL,
         "default_effort": DEFAULT_EFFORT,
+        "think_temp": THINK_TEMP,
+        "think_top_p": THINK_TOP_P,
+        "verify_prompt": VERIFY_PROMPT_ENABLED,
+        "upstream_retries": UPSTREAM_RETRIES,
         "max_output_tokens": MAX_OUTPUT_TOKENS,
     }
 
@@ -418,7 +463,8 @@ async def messages(request: Request):
     if LOG_REQUESTS:
         print(
             f"[bridge] model={req_model} -> {oai['model']} msgs={len(oai['messages'])} "
-            f"tools={len(oai.get('tools', []))} effort={oai.get('reasoning_effort')} stream={oai['stream']}",
+            f"tools={len(oai.get('tools', []))} effort={oai.get('reasoning_effort')} "
+            f"temp={oai.get('temperature')} top_p={oai.get('top_p')} stream={oai['stream']}",
             flush=True,
         )
 
@@ -426,7 +472,26 @@ async def messages(request: Request):
     assert client is not None
 
     if not oai["stream"]:
-        r = await client.post(UPSTREAM_URL, json=oai, headers=headers)
+        r: httpx.Response | None = None
+        last_exc: Exception | None = None
+        for attempt in range(UPSTREAM_RETRIES + 1):
+            try:
+                r = await client.post(UPSTREAM_URL, json=oai, headers=headers)
+                if r.status_code not in _RETRY_STATUSES or attempt == UPSTREAM_RETRIES:
+                    break
+            except (httpx.TransportError, httpx.TimeoutException) as exc:
+                last_exc = exc
+                if attempt == UPSTREAM_RETRIES:
+                    return JSONResponse(
+                        {"type": "error", "error": {"type": "api_error", "message": f"upstream transport error: {exc}"}},
+                        status_code=502,
+                    )
+            await asyncio.sleep(0.5 * (2 ** attempt))
+        if r is None:
+            return JSONResponse(
+                {"type": "error", "error": {"type": "api_error", "message": f"upstream failed: {last_exc}"}},
+                status_code=502,
+            )
         if r.status_code != 200:
             return JSONResponse(
                 {"type": "error", "error": {"type": "api_error", "message": r.text}},
@@ -487,7 +552,29 @@ async def messages(request: Request):
         })
 
     async def event_stream():
-        async with client.stream("POST", UPSTREAM_URL, json=oai, headers=headers) as resp:
+        resp_cm = None
+        resp = None
+        for attempt in range(UPSTREAM_RETRIES + 1):
+            try:
+                cm = client.stream("POST", UPSTREAM_URL, json=oai, headers=headers)
+                r = await cm.__aenter__()
+                if r.status_code in _RETRY_STATUSES and attempt < UPSTREAM_RETRIES:
+                    await r.aread()
+                    await cm.__aexit__(None, None, None)
+                    await asyncio.sleep(0.5 * (2 ** attempt))
+                    continue
+                resp_cm, resp = cm, r
+                break
+            except (httpx.TransportError, httpx.TimeoutException) as exc:
+                if attempt == UPSTREAM_RETRIES:
+                    yield _sse(
+                        "error",
+                        {"type": "error", "error": {"type": "api_error", "message": f"upstream transport error: {exc}"}},
+                    )
+                    return
+                await asyncio.sleep(0.5 * (2 ** attempt))
+        assert resp_cm is not None and resp is not None
+        try:
             if resp.status_code != 200:
                 err_txt = (await resp.aread()).decode("utf-8", errors="replace")
                 yield _sse(
@@ -656,6 +743,8 @@ async def messages(request: Request):
                 },
             })
             yield _sse("message_stop", {"type": "message_stop"})
+        finally:
+            await resp_cm.__aexit__(None, None, None)
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
