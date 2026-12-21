@@ -1302,6 +1302,15 @@ struct Gen {
     n_top_logprobs: u32,
     /// Remaining answer-reserve token budget for Phase-2 `</think>` wrap-up (0 = disabled or already used)
     reserve_left: u32,
+    /// Original request `max_tokens` ceiling (for premature-EOS retry budget accounting).
+    max_tokens_total: u32,
+    /// Empty-reply hygiene: track non-empty reasoning & non-whitespace visible content so
+    /// premature EOS right after `</think>` triggers a clean 1-shot KV-cached retry.
+    has_reasoning_content: bool,
+    has_visible_content: bool,
+    premature_eos_retries: u8,
+    stopped_by_eos: bool,
+    stopped_by_user: bool,
     ctx_limit: usize,
     cont_temperature: f32,
     cont_top_p: f32,
@@ -1372,6 +1381,17 @@ fn feed_token_through_stopper(
 }
 
 impl Gen {
+    fn record_delta_presence(&mut self, deltas: &[Delta]) {
+        for d in deltas {
+            match d {
+                Delta::Reasoning(s) if !s.trim().is_empty() => self.has_reasoning_content = true,
+                Delta::Content(s) if !s.trim().is_empty() => self.has_visible_content = true,
+                Delta::ToolCallStart(_, _) | Delta::ToolCall(_, _, _) => self.has_visible_content = true,
+                _ => {}
+            }
+        }
+    }
+
     /// Feed engine events until something can be sent. Returns the deltas and, at the end, the
     /// finish reason and usage.
     async fn next(&mut self, out: &mut Vec<Delta>, out_lp: &mut Vec<Value>) -> Option<Result<(Finish, Usage), String>> {
@@ -1411,6 +1431,11 @@ impl Gen {
                             // a stop id ends the output; its text is not part of the answer
                             self.flush(out);
                             self.stopped = Some(Finish::Stop);
+                            if self.app.eos_id == Some(id) {
+                                self.stopped_by_eos = true;
+                            } else {
+                                self.stopped_by_user = true;
+                            }
                             continue;
                         }
                         if self.want_logprobs {
@@ -1454,9 +1479,11 @@ impl Gen {
                         };
                         if feed_token_through_stopper(&mut self.stopper, &mut self.parser, &self.tok_scratch, ctrl, out) {
                             self.stopped = Some(Finish::Stop);
+                            self.stopped_by_user = true;
                             self.app.engine.cancel(self.req_id);
                         }
                     }
+                    self.record_delta_presence(&out[out_before..]);
                     if self.stopped.is_none() {
                         if let Some(g) = &self.app.cfg.loop_guard {
                             let out_ids = &self.ids[..self.kept];
@@ -1466,6 +1493,7 @@ impl Gen {
                             if let Some(keep) = g.check(out_ids, &tail) {
                                 eprintln!("req {}: repetition loop after {} tokens; keeping {keep}", self.req_id, out_ids.len());
                                 self.stopped = Some(Finish::Stop);
+                                self.stopped_by_user = true;
                                 self.app.engine.cancel(self.req_id);
                             }
                         }
@@ -1539,6 +1567,7 @@ impl Gen {
                                 }
                                 if hit_stop {
                                     self.stopped = Some(Finish::Stop);
+                                    self.stopped_by_user = true;
                                 } else {
                                     let wrap_slice: &[u32] = if in_reas { &self.app.wrap_ids } else { &[] };
                                     let prefix_len = self.prompt_ids.len() + self.ids.len();
@@ -1559,6 +1588,9 @@ impl Gen {
                                         self.kept = self.ids.len();
                                         if in_reas {
                                             self.parser.push_marked(THINK_WRAP_PRE, false, out);
+                                            if !THINK_WRAP_PRE.trim().is_empty() {
+                                                self.has_reasoning_content = true;
+                                            }
                                             self.parser.push_marked(THINK_END, true, out);
                                             self.parser.push_marked("\n", false, out);
                                         }
@@ -1594,6 +1626,8 @@ impl Gen {
                                                 self.req_id = req_id2;
                                                 self.rx = rx2;
                                                 self.done = false;
+                                                self.stopped = None;
+                                                self.stopped_by_eos = false;
                                                 if !out.is_empty() {
                                                     return None;
                                                 }
@@ -1603,6 +1637,83 @@ impl Gen {
                                                 eprintln!("req {} session {}: thinking reserve submit failed ({e}); returning Phase 1", self.req_id, self.session_id);
                                             }
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Empty-reply hygiene: when the model samples premature EOS right after `</think>`
+                    // with non-empty reasoning, zero visible content, and zero tool calls, strip the
+                    // premature EOS and perform 1 clean KV-cached retry with a fresh seed.
+                    if d.reason == DoneReason::Stop
+                        && self.stopped_by_eos
+                        && !self.stopped_by_user
+                        && self.parser_was_thinking()
+                        && !self.parser.in_reasoning()
+                        && self.has_reasoning_content
+                        && !self.has_visible_content
+                        && self.parser.tool_calls_seen() == 0
+                        && self.premature_eos_retries > 0
+                        && self.img_sigs.is_empty()
+                    {
+                        self.premature_eos_retries -= 1;
+                        self.ids.truncate(self.kept);
+                        if self.ids.last().copied() == self.app.eos_id {
+                            self.ids.pop();
+                            self.kept = self.ids.len();
+                            if self.app.cfg.loop_guard.is_some() {
+                                self.gen_ends.pop();
+                                let new_bytes = self.gen_ends.last().copied().unwrap_or(0);
+                                self.gen_bytes.truncate(new_bytes);
+                            }
+                        }
+                        let rem_budget = self
+                            .max_tokens_total
+                            .saturating_sub(self.kept as u32)
+                            .max(self.app.cfg.thinking_reserve);
+                        if rem_budget >= 8 {
+                            let prefix_len = self.prompt_ids.len() + self.ids.len();
+                            if prefix_len < self.ctx_limit {
+                                self.cached_phase1.get_or_insert(d.cached_tokens);
+                                self.parser.reopen_after_premature_eos();
+                                let mut full_prompt = Vec::with_capacity(prefix_len);
+                                full_prompt.extend_from_slice(&self.prompt_ids);
+                                full_prompt.extend_from_slice(&self.ids);
+                                let retry_max = (rem_budget as usize).min(self.ctx_limit - prefix_len) as u32;
+                                let retry_temp = if self.cont_temperature < 0.3 { 0.4 } else { self.cont_temperature };
+                                let retry_seed = self.cont_seed.unwrap_or(1).wrapping_add(0x517c_c1b7);
+                                let submit_retry = Submit {
+                                    req_id: 0,
+                                    session_id: self.session_id,
+                                    base_session_id: 0,
+                                    seed: retry_seed,
+                                    temperature: retry_temp,
+                                    top_p: if self.cont_top_p <= 0.05 { 0.95 } else { self.cont_top_p },
+                                    top_k: self.cont_top_k,
+                                    max_new_tokens: retry_max,
+                                    flags: self.cont_flags | FLAG_SEED,
+                                    n_top_logprobs: if self.want_logprobs { self.n_top_logprobs } else { 0 },
+                                    prefix_hint: prefix_len as u32,
+                                    stop_ids: self.stop_ids.clone(),
+                                    prompt: full_prompt,
+                                    images: None,
+                                    prediction: Vec::new(),
+                                };
+                                match self.app.engine.submit(submit_retry) {
+                                    Ok((req_id2, rx2)) => {
+                                        eprintln!(
+                                            "req {} -> {} session {}: premature EOS after </think> with empty content; retrying (+{} tok)",
+                                            self.req_id, req_id2, self.session_id, retry_max
+                                        );
+                                        self.req_id = req_id2;
+                                        self.rx = rx2;
+                                        self.done = false;
+                                        self.stopped = None;
+                                        self.stopped_by_eos = false;
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        eprintln!("req {} session {}: premature-EOS retry submit failed ({e})", self.req_id, self.session_id);
                                     }
                                 }
                             }
@@ -1893,6 +2004,7 @@ async fn start(app: &Arc<App>, p: &mut Prepared, pass: Pass) -> Result<Gen, ApiE
     log_max_tokens_trim(req_id, &p, ctx, plan.ids.len());
     let mut parser = StreamParser::with_prefill(p.mode, p.tools, p.tool_prefill.clone());
     parser.set_control_marks(app.think_end_id.is_some() && app.dsml_id.is_some());
+    let premature_eos_retries = if p.mode == ThinkingMode::Thinking && p.max_tokens >= 16 { 1 } else { 0 };
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
@@ -1910,6 +2022,12 @@ async fn start(app: &Arc<App>, p: &mut Prepared, pass: Pass) -> Result<Gen, ApiE
         want_logprobs: p.logprobs,
         n_top_logprobs: p.top_logprobs,
         reserve_left,
+        max_tokens_total: p.max_tokens,
+        has_reasoning_content: false,
+        has_visible_content: false,
+        premature_eos_retries,
+        stopped_by_eos: false,
+        stopped_by_user: false,
         ctx_limit: ctx,
         cont_temperature: p.temperature,
         cont_top_p: p.top_p,
@@ -2139,6 +2257,12 @@ async fn start_images(app: &Arc<App>, p: &mut Prepared, pass: Pass, info: crate:
         want_logprobs: p.logprobs,
         n_top_logprobs: p.top_logprobs,
         reserve_left: 0,
+        max_tokens_total: p.max_tokens,
+        has_reasoning_content: false,
+        has_visible_content: false,
+        premature_eos_retries: 0,
+        stopped_by_eos: false,
+        stopped_by_user: false,
         ctx_limit: ctx,
         cont_temperature: p.temperature,
         cont_top_p: p.top_p,

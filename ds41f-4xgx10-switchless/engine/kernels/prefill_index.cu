@@ -53,12 +53,48 @@ struct SArgs {
 
 __device__ __forceinline__ uint32_t key_from_bf16(uint32_t b) { return (b & 0x8000u) ? (~b & 0xFFFFu) : (b | 0x8000u); }
 __device__ __forceinline__ uint16_t f2bf_ru(float x) {
-  if (isnan(x) || x >= 3.38953139e38f) return 0x7F80u;
-  if (x <= -3.38953139e38f) return 0xFF7Fu;
+  if (isnan(x)) return 0x7F80u;
+  if (x == 0.f) return 0x0000u;
   const uint32_t u = __float_as_uint(x);
+  if ((u & 0x80000000u) == 0u) {
+    if (u > 0x7F7F0000u) return 0x7F80u;
+    return (uint16_t)((u + 0xFFFFu) >> 16);
+  }
+  if (u >= 0xFF800000u) return 0xFF80u;
   const uint16_t hi = (uint16_t)(u >> 16);
-  if ((u & 0xFFFFu) == 0) return hi;
-  return (u & 0x80000000u) == 0 ? (uint16_t)(hi + 1u) : hi;
+  return (hi == 0x8000u) ? 0x0000u : hi;
+}
+
+// Underflow/overflow-safe warp L2 norm upper bound (32 lanes).
+// Zero overhead on normal inputs (sum(x^2) >= 2^-100 and finite); exact power-of-2 rescaling
+// covers subnormals down to 2^-149 and finite values up to FLT_MAX without collapsing to 0.
+__device__ __forceinline__ float safe_warp_norm_ru(float x) {
+  const float gsq = attn::warp_sum(x * x);
+  if (gsq >= 0x1p-100f && isfinite(gsq)) {
+    return __fmul_ru(sqrtf(gsq), 1.0005f);
+  }
+  if (!isfinite(gsq)) {
+    if (__any_sync(0xffffffffu, !isfinite(x))) return __int_as_float(0x7F800000);
+    const float sx = x * 0x1p-80f;
+    const float ssq = attn::warp_sum(sx * sx);
+    return __fmul_ru(__fmul_ru(sqrtf(fmaxf(ssq, 0.f)), 0x1p+80f), 1.0005f);
+  }
+  if (!__any_sync(0xffffffffu, x != 0.f)) return 0.f;
+  const float sx = x * 0x1p+100f;
+  const float ssq = attn::warp_sum(sx * sx);
+  return __fmul_ru(__fmul_ru(sqrtf(fmaxf(ssq, 0.f)), 0x1p-100f), 1.0005f);
+}
+
+__device__ __forceinline__ float safe_hypot4_ru(float a, float b, float c, float d) {
+  if (!isfinite(a) || !isfinite(b) || !isfinite(c) || !isfinite(d)) return __int_as_float(0x7F800000);
+  const float m = fmaxf(fmaxf(a, b), fmaxf(c, d));
+  if (!(m > 0.f)) return 0.f;
+  const float s = (m < 0x1p-50f) ? 0x1p+100f : (m > 0x1p+50f ? 0x1p-80f : 1.f);
+  const float inv_s = (m < 0x1p-50f) ? 0x1p-100f : (m > 0x1p+50f ? 0x1p+80f : 1.f);
+  const float sa = a * s, sb = b * s, sc = c * s, sd = d * s;
+  const float sq = __fadd_ru(__fadd_ru(__fmul_ru(sa, sa), __fmul_ru(sb, sb)),
+                             __fadd_ru(__fmul_ru(sc, sc), __fmul_ru(sd, sd)));
+  return __fmul_ru(__fmul_ru(sqrtf(fmaxf(sq, 0.f)), inv_s), 1.0005f);
 }
 // (lo, hi) -> bf16x2, round to nearest even
 __device__ __forceinline__ uint32_t bf16x2_rn(float lo, float hi) {
@@ -325,20 +361,24 @@ k_build_sb_bounds(const uint8_t* __restrict__ ik_k, const uint32_t* __restrict__
 
   const int kw = 4 * tk + grp;
   const int i_lo = qtr * 64, i_hi = min(cnt, i_lo + 64);
-  float sum = 0.f, vmin = 3.4e38f, vmax = -3.4e38f;
+  float sum = 0.f, vmin = __int_as_float(0x7F800000), vmax = __int_as_float(0xFF800000);
   uint32_t bad = 0u;
   for (int i = i_lo; i < i_hi; ++i) {
     const uint8_t eb = (uint8_t)((sm_sc[i] >> (8 * grp)) & 0xFFu);
     if (eb == 255u) bad = 1u;
-    const float v = __fmul_rn(attn::e2m1_to_f((sm_k[i][kw] >> (4 * sub)) & 0xFu), attn::ue8m0_to_f(eb));
+    const float m = attn::e2m1_to_f((sm_k[i][kw] >> (4 * sub)) & 0xFu);
+    const float sc = attn::ue8m0_to_f(eb);
+    const float v = __fmul_rn(m, sc);
     if (!isfinite(v)) bad = 1u;
     sum += v;
     if (sb_hw) {
       vmin = fminf(vmin, v);
       vmax = fmaxf(vmax, v);
     }
-    const float vsq = attn::warp_sum(v * v);
-    if (lane == 0) sm_vsq[i][grp] = vsq;
+    // Group norm = sc * sqrt(sum(m^2)): m in [-6, 6] so m*m never underflows or overflows!
+    const float msq = attn::warp_sum(m * m);
+    const float vnorm = __fmul_ru(__fmul_ru(sqrtf(fmaxf(msq, 0.f)), sc), 1.0005f);
+    if (lane == 0) sm_vsq[i][grp] = vnorm;
   }
   sm_s[qtr][d] = sum;
   if (sb_hw) {
@@ -362,24 +402,27 @@ k_build_sb_bounds(const uint8_t* __restrict__ ik_k, const uint32_t* __restrict__
       if (!isfinite(hw_f)) atomicOr(&sm_bad, 1u);
       sb_hw[(size_t)B * 128 + d] = f2bf_ru(hw_f);
     }
-    const float csq = attn::warp_sum(c_f * c_f);
-    if (lane == 0) sm_grp_sq[grp] = csq;
-    if (!isfinite(csq)) atomicOr(&sm_bad, 1u);
+    const float cnorm = safe_warp_norm_ru(c_f);
+    if (lane == 0) sm_grp_sq[grp] = cnorm;
+    if (!isfinite(cnorm)) atomicOr(&sm_bad, 1u);
   }
   __syncthreads();
 
   const float c_f = sm_c[d];
-  float max_grp_sq = 0.f;
+  float max_grp_r = 0.f;
   for (int i = i_lo; i < i_hi; ++i) {
     const uint8_t eb = (uint8_t)((sm_sc[i] >> (8 * grp)) & 0xFFu);
     const float v = __fmul_rn(attn::e2m1_to_f((sm_k[i][kw] >> (4 * sub)) & 0xFu), attn::ue8m0_to_f(eb));
     const float diff = v - c_f;
-    max_grp_sq = fmaxf(max_grp_sq, attn::warp_sum(diff * diff));
+    const float dnorm = safe_warp_norm_ru(diff);
+    if (!isfinite(dnorm)) atomicOr(&sm_bad, 1u);
+    max_grp_r = fmaxf(max_grp_r, dnorm);
   }
-  if (lane == 0) sm_r4[qtr][grp] = max_grp_sq;
+  if (lane == 0) sm_r4[qtr][grp] = max_grp_r;
 
   if (tid < 256) {
-    float local_max_tot = (tid < cnt) ? (sm_vsq[tid][0] + sm_vsq[tid][1] + sm_vsq[tid][2] + sm_vsq[tid][3]) : 0.f;
+    float local_max_tot =
+        (tid < cnt) ? safe_hypot4_ru(sm_vsq[tid][0], sm_vsq[tid][1], sm_vsq[tid][2], sm_vsq[tid][3]) : 0.f;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) local_max_tot = fmaxf(local_max_tot, __shfl_xor_sync(0xffffffffu, local_max_tot, o));
     if ((tid & 31) == 0) sm_tmax[tid >> 5] = local_max_tot;
@@ -387,18 +430,16 @@ k_build_sb_bounds(const uint8_t* __restrict__ ik_k, const uint32_t* __restrict__
   __syncthreads();
 
   if (tid < 4) {
-    const float mgs = fmaxf(fmaxf(sm_r4[0][tid], sm_r4[1][tid]), fmaxf(sm_r4[2][tid], sm_r4[3][tid]));
-    const float r4 = __fmul_ru(sqrtf(fmaxf(mgs, 0.f)), 1.0005f);
-    if (!isfinite(mgs) || !isfinite(r4)) atomicOr(&sm_bad, 1u);
+    const float r4 = fmaxf(fmaxf(sm_r4[0][tid], sm_r4[1][tid]), fmaxf(sm_r4[2][tid], sm_r4[3][tid]));
+    if (!isfinite(r4)) atomicOr(&sm_bad, 1u);
     sb_rad4[(size_t)B * 4 + tid] = r4;
   }
   __syncthreads();
   if (tid == 0) {
-    float max_tot_sq = 0.f;
+    float k_l2 = 0.f;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) max_tot_sq = fmaxf(max_tot_sq, sm_tmax[w]);
-    const float c_l2 = __fmul_ru(sqrtf(fmaxf(sm_grp_sq[0] + sm_grp_sq[1] + sm_grp_sq[2] + sm_grp_sq[3], 0.f)), 1.0005f);
-    const float k_l2 = __fmul_ru(sqrtf(fmaxf(max_tot_sq, 0.f)), 1.0005f);
+    for (int w = 0; w < 8; ++w) k_l2 = fmaxf(k_l2, sm_tmax[w]);
+    const float c_l2 = safe_hypot4_ru(sm_grp_sq[0], sm_grp_sq[1], sm_grp_sq[2], sm_grp_sq[3]);
     const float eps_tot = __fmul_ru(4e-5f, __fadd_ru(c_l2, k_l2));
     const uint32_t unp = (uint32_t)(sm_bad || !isfinite(c_l2) || !isfinite(k_l2) || !isfinite(eps_tot));
     sb_meta[B] = SbMeta{k_l2, c_l2, eps_tot, unp};
@@ -499,22 +540,25 @@ k_ub_l2_seed(const uint8_t* __restrict__ q_fp4, const uint32_t* __restrict__ q_s
       }
       const int tk = lane >> 3, sub = lane & 7;
       const uint4 qv = __ldg(reinterpret_cast<const uint4*>(q_fp4 + ((size_t)r * 32 + h) * 64) + tk);
-      float tot_sq = 0.f;
+      float gn4[4];
       uint32_t hbad = 0u;
 #pragma unroll
       for (int grp = 0; grp < 4; ++grp) {
         const uint8_t eb = (uint8_t)((sc_w >> (8 * grp)) & 0xFFu);
         if (eb == 255u) hbad = 1u;
-        const float v = __fmul_rn(attn::e2m1_to_f((pa::word_of(qv, grp) >> (4 * sub)) & 0xFu), attn::ue8m0_to_f(eb));
+        const float m = attn::e2m1_to_f((pa::word_of(qv, grp) >> (4 * sub)) & 0xFu);
+        const float sc = attn::ue8m0_to_f(eb);
+        const float v = __fmul_rn(m, sc);
         if (!isfinite(v)) hbad = 1u;
         const int seg = grp * 4 + tk;
         sm.q[rr][h][swz8(h, seg) + sub] = isfinite(v) ? attn::f2bf(v) : 0u;
-        const float gsq = attn::warp_sum(v * v);
-        if (lane == 0) sm.qn4[rr][h][grp] = __fmul_ru(sqrtf(fmaxf(gsq, 0.f)), 1.0005f);
-        tot_sq += gsq;
+        const float msq = attn::warp_sum(m * m);
+        const float gn = __fmul_ru(__fmul_ru(sqrtf(fmaxf(msq, 0.f)), sc), 1.0005f);
+        gn4[grp] = gn;
+        if (lane == 0) sm.qn4[rr][h][grp] = gn;
       }
       if (lane == 0) {
-        const float nt = __fmul_ru(sqrtf(fmaxf(tot_sq, 0.f)), 1.0005f);
+        const float nt = safe_hypot4_ru(gn4[0], gn4[1], gn4[2], gn4[3]);
         sm.qnt[rr][h] = nt;
         if (hbad || !isfinite(nt)) atomicOr(&sm.qbad[rr], 1u);
       }
@@ -572,18 +616,25 @@ k_ub_l2_seed(const uint8_t* __restrict__ q_fp4, const uint32_t* __restrict__ q_s
       const float* r4 = sm.rad4[st][bi];
       const float delta =
           __fmaf_ru(qn[0], r4[0], __fmaf_ru(qn[1], r4[1], __fmaf_ru(qn[2], r4[2], __fmul_ru(qn[3], r4[3]))));
-      const float tot_d = __fadd_ru(delta, __fmul_ru(sm.qnt[rr][h], sm.meta[st][bi].eps_tot));
+      const float eps_d =
+          __fmul_ru(4e-5f, __fmul_ru(sm.qnt[rr][h], __fadd_ru(sm.meta[st][bi].c_l2, sm.meta[st][bi].kmax_l2)));
+      const float tot_d = __fadd_ru(delta, eps_d);
+      if (!isfinite(d_val) || !isfinite(tot_d)) {
+        u_acc = __int_as_float(0x7F800000);
+        a_acc = __int_as_float(0x7F800000);
+        return;
+      }
       if (w > 0.f) {
-        const float hi_bf = bf2f_fast(f2bf_fast(__fadd_ru(d_val, tot_d)));
+        const float hi_bf = bf2f_fast(f2bf_ru(__fadd_ru(d_val, tot_d)));
         if (hi_bf > 0.f) {
-          const float u_head = bf2f_fast(f2bf_fast(__fmul_ru(hi_bf, w)));
+          const float u_head = bf2f_fast(f2bf_ru(__fmul_ru(hi_bf, w)));
           a_acc = __fadd_ru(a_acc, u_head);
           u_acc = __fadd_ru(u_acc, u_head);
         }
       } else if (w < 0.f) {
         const float lo_bf = bf2f_fast(f2bf_fast(__fsub_rd(d_val, tot_d)));
-        if (lo_bf > 0.f) u_acc = __fadd_ru(u_acc, bf2f_fast(f2bf_fast(__fmul_ru(lo_bf, w))));
-        const float hi_bf = bf2f_fast(f2bf_fast(__fadd_ru(d_val, tot_d)));
+        if (lo_bf > 0.f) u_acc = __fadd_ru(u_acc, bf2f_fast(f2bf_ru(__fmul_ru(lo_bf, w))));
+        const float hi_bf = bf2f_fast(f2bf_ru(__fadd_ru(d_val, tot_d)));
         if (hi_bf > 0.f) a_acc = __fadd_ru(a_acc, __fmul_ru(hi_bf, -w));
       }
     };
@@ -623,7 +674,7 @@ k_ub_l2_seed(const uint8_t* __restrict__ q_fp4, const uint32_t* __restrict__ q_s
               __fmul_ru(4e-6f, __fadd_ru(sm.red_a[rb_idx][r_pair * 2][lane], sm.red_a[rb_idx][r_pair * 2 + 1][lane]));
           const float best = __fadd_ru(
               __fadd_ru(sm.red_u[rb_idx][r_pair * 2][lane], sm.red_u[rb_idx][r_pair * 2 + 1][lane]), order_slack);
-          if (isfinite(best)) res = key_from_bf16(f2bf_fast(best));
+          if (isfinite(best)) res = key_from_bf16(f2bf_ru(best));
         }
         const bool is_fixed = (B < kPrefSbs) || (B >= r_act - 2) || (B == sb0 || B == sb1 || B == sb2 || B == sb3);
         ub_out[(size_t)r * n_sb + B] = is_fixed ? 0u : (uint16_t)res;
@@ -956,22 +1007,25 @@ k_ub_chord(const uint8_t* __restrict__ q_fp4, const uint32_t* __restrict__ q_sc,
       }
       const int tk = lane >> 3, sub = lane & 7;
       const uint4 qv = __ldg(reinterpret_cast<const uint4*>(q_fp4 + ((size_t)r * 32 + h) * 64) + tk);
-      float tot_sq = 0.f;
+      float gn4[4];
       uint32_t hbad = 0u;
 #pragma unroll
       for (int grp = 0; grp < 4; ++grp) {
         const uint8_t eb = (uint8_t)((sc_w >> (8 * grp)) & 0xFFu);
         if (eb == 255u) hbad = 1u;
-        const float v = __fmul_rn(attn::e2m1_to_f((pa::word_of(qv, grp) >> (4 * sub)) & 0xFu), attn::ue8m0_to_f(eb));
+        const float m = attn::e2m1_to_f((pa::word_of(qv, grp) >> (4 * sub)) & 0xFu);
+        const float sc = attn::ue8m0_to_f(eb);
+        const float v = __fmul_rn(m, sc);
         if (!isfinite(v)) hbad = 1u;
         const int seg = grp * 4 + tk;
         sm.q[rr][h][swz8(h, seg) + sub] = isfinite(v) ? attn::f2bf(v) : 0u;
-        const float gsq = attn::warp_sum(v * v);
-        if (lane == 0) sm.qn4[rr][h][grp] = __fmul_ru(sqrtf(fmaxf(gsq, 0.f)), 1.0005f);
-        tot_sq += gsq;
+        const float msq = attn::warp_sum(m * m);
+        const float gn = __fmul_ru(__fmul_ru(sqrtf(fmaxf(msq, 0.f)), sc), 1.0005f);
+        gn4[grp] = gn;
+        if (lane == 0) sm.qn4[rr][h][grp] = gn;
       }
       if (lane == 0) {
-        const float nt = __fmul_ru(sqrtf(fmaxf(tot_sq, 0.f)), 1.0005f);
+        const float nt = safe_hypot4_ru(gn4[0], gn4[1], gn4[2], gn4[3]);
         sm.qnt[rr][h] = nt;
         if (hbad || !isfinite(nt)) atomicOr(&sm.qbad[rr], 1u);
       }
@@ -1055,6 +1109,12 @@ k_ub_chord(const uint8_t* __restrict__ q_fp4, const uint32_t* __restrict__ q_sc,
         const float eps_mma = __fmul_ru(4e-5f, __fmul_ru(qnt, sm.meta[st][bi].kmax_l2));
         const float tot_d = __fadd_ru(delta, __fadd_ru(eps_dot, eps_mma));
         uint16_t gam_bf = 0u;
+        if (!isfinite(d_val) || !isfinite(tot_d)) {
+          b_acc = __int_as_float(0x7F800000);
+          a_acc = __int_as_float(0x7F800000);
+          sm.gamma[bi][h] = 0u;
+          return;
+        }
         if (w > 0.f) {
           const float hi = __fadd_ru(d_val, tot_d);
           if (hi > 0.f) {
@@ -1069,12 +1129,18 @@ k_ub_chord(const uint8_t* __restrict__ q_fp4, const uint32_t* __restrict__ q_sc,
             const float e_hi = __fsub_ru(t_hi > 0.f ? __fmul_ru(w_eff, t_hi) : 0.f, __fmul_rd(gam, t_hi));
             const float term = __fadd_ru(__fmaf_ru(gam, d_val, fmaxf(e_lo, e_hi)),
                                          __fadd_ru(__fmul_ru(gam, eps_dot), __fadd_ru(__fmul_ru(w_eff, eps_mma), 1e-30f)));
-            b_acc = __fadd_ru(b_acc, term);
+            if (!isfinite(w_eff) || !isfinite(e_lo) || !isfinite(e_hi) || !isfinite(term)) {
+              b_acc = __int_as_float(0x7F800000);
+              a_acc = __int_as_float(0x7F800000);
+              gam_bf = 0u;
+            } else {
+              b_acc = __fadd_ru(b_acc, term);
+            }
           }
         } else if (w < 0.f) {
           const float lo_bf = bf2f_fast(f2bf_fast(__fsub_rd(d_val, tot_d)));
-          if (lo_bf > 0.f) b_acc = __fadd_ru(b_acc, bf2f_fast(f2bf_fast(__fmul_ru(lo_bf, w))));
-          const float hi_bf = bf2f_fast(f2bf_fast(__fadd_ru(d_val, tot_d)));
+          if (lo_bf > 0.f) b_acc = __fadd_ru(b_acc, bf2f_fast(f2bf_ru(__fmul_ru(lo_bf, w))));
+          const float hi_bf = bf2f_fast(f2bf_ru(__fadd_ru(d_val, tot_d)));
           if (hi_bf > 0.f) a_acc = __fadd_ru(a_acc, __fmul_ru(hi_bf, -w));
         }
         sm.gamma[bi][h] = gam_bf;
@@ -1100,6 +1166,7 @@ k_ub_chord(const uint8_t* __restrict__ q_fp4, const uint32_t* __restrict__ q_sc,
       const int half_id = warp >> 2, b_half = half_id * 16, grp = warp & 3, d_base = grp * 32;
       if (((lmask >> b_half) & 0xFFFFu) != 0u) {
         float sq_b0 = 0.f, sq_b1 = 0.f, bx_b0 = 0.f, bx_b1 = 0.f;
+        float mx_b0 = 0.f, mx_b1 = 0.f;
         uint32_t ga0[4], ga1[4];
         pa::ldsm_x4(ga0, &sm.gamma[b_half + (lane & 15)][(lane >> 4) * 8]);
         pa::ldsm_x4(ga1, &sm.gamma[b_half + (lane & 15)][16 + (lane >> 4) * 8]);
@@ -1112,14 +1179,17 @@ k_ub_chord(const uint8_t* __restrict__ q_fp4, const uint32_t* __restrict__ q_sc,
           pa::mma_bf16(qe, ga0, qb0[0], qb0[1]);
           ldsm_x2_trans(qb1, &sm.q[rr][16 + r_lo][swz8(16 + r_lo, seg)]);
           pa::mma_bf16(qe, ga1, qb1[0], qb1[1]);
+          const float a0 = fabsf(qe[0]), a1 = fabsf(qe[1]), a2 = fabsf(qe[2]), a3 = fabsf(qe[3]);
+          mx_b0 = fmaxf(mx_b0, fmaxf(a0, a1));
+          mx_b1 = fmaxf(mx_b1, fmaxf(a2, a3));
           sq_b0 = __fmaf_ru(qe[0], qe[0], __fmaf_ru(qe[1], qe[1], sq_b0));
           sq_b1 = __fmaf_ru(qe[2], qe[2], __fmaf_ru(qe[3], qe[3], sq_b1));
           const uint32_t hw0 = *reinterpret_cast<const uint32_t*>(&sm.hw[b_half + g][swz8(b_half + g, seg) + 2 * t]);
           const uint32_t hw1 = *reinterpret_cast<const uint32_t*>(&sm.hw[b_half + g + 8][swz8(b_half + g + 8, seg) + 2 * t]);
-          bx_b0 = __fmaf_ru(fabsf(qe[0]), attn::bf2f((uint16_t)(hw0 & 0xFFFFu)),
-                            __fmaf_ru(fabsf(qe[1]), attn::bf2f((uint16_t)(hw0 >> 16)), bx_b0));
-          bx_b1 = __fmaf_ru(fabsf(qe[2]), attn::bf2f((uint16_t)(hw1 & 0xFFFFu)),
-                            __fmaf_ru(fabsf(qe[3]), attn::bf2f((uint16_t)(hw1 >> 16)), bx_b1));
+          bx_b0 = __fmaf_ru(a0, attn::bf2f((uint16_t)(hw0 & 0xFFFFu)),
+                            __fmaf_ru(a1, attn::bf2f((uint16_t)(hw0 >> 16)), bx_b0));
+          bx_b1 = __fmaf_ru(a2, attn::bf2f((uint16_t)(hw1 & 0xFFFFu)),
+                            __fmaf_ru(a3, attn::bf2f((uint16_t)(hw1 >> 16)), bx_b1));
         }
         sq_b0 = __fadd_ru(sq_b0, __shfl_xor_sync(0xffffffffu, sq_b0, 1));
         sq_b0 = __fadd_ru(sq_b0, __shfl_xor_sync(0xffffffffu, sq_b0, 2));
@@ -1129,13 +1199,27 @@ k_ub_chord(const uint8_t* __restrict__ q_fp4, const uint32_t* __restrict__ q_sc,
         bx_b0 = __fadd_ru(bx_b0, __shfl_xor_sync(0xffffffffu, bx_b0, 2));
         bx_b1 = __fadd_ru(bx_b1, __shfl_xor_sync(0xffffffffu, bx_b1, 1));
         bx_b1 = __fadd_ru(bx_b1, __shfl_xor_sync(0xffffffffu, bx_b1, 2));
+        mx_b0 = fmaxf(mx_b0, __shfl_xor_sync(0xffffffffu, mx_b0, 1));
+        mx_b0 = fmaxf(mx_b0, __shfl_xor_sync(0xffffffffu, mx_b0, 2));
+        mx_b1 = fmaxf(mx_b1, __shfl_xor_sync(0xffffffffu, mx_b1, 1));
+        mx_b1 = fmaxf(mx_b1, __shfl_xor_sync(0xffffffffu, mx_b1, 2));
         if (t == 0) {
-          sm.err_g[grp][b_half + g] =
-              fminf(__fmul_ru(__fmul_ru(sqrtf(fmaxf(sq_b0, 0.f)), sm.rad4[st][b_half + g][grp]), 1.0005f),
-                    __fmul_ru(bx_b0, 1.0005f));
-          sm.err_g[grp][b_half + g + 8] =
-              fminf(__fmul_ru(__fmul_ru(sqrtf(fmaxf(sq_b1, 0.f)), sm.rad4[st][b_half + g + 8][grp]), 1.0005f),
-                    __fmul_ru(bx_b1, 1.0005f));
+          auto safe_grp_err = [](float sq, float mx, float bx, float rad4) -> float {
+            if (isnan(sq) || isnan(bx) || isnan(mx) || isnan(rad4)) return __int_as_float(0x7F800000);
+            const float bx_u = __fmul_ru(bx, 1.0005f);
+            float l2_u;
+            if (mx == 0.f) {
+              l2_u = 0.f;
+            } else if (mx >= 0x1p-50f && mx <= 0x1p+50f && isfinite(sq)) {
+              l2_u = __fmul_ru(__fmul_ru(sqrtf(fmaxf(sq, 0.f)), rad4), 1.0005f);
+            } else {
+              // Guard against qe*qe FP32 underflow/overflow: ||qe||_2 <= sqrt(32) * max|qe| (no squaring!).
+              l2_u = __fmul_ru(__fmul_ru(5.66f, mx), rad4);
+            }
+            return fminf(l2_u, bx_u);
+          };
+          sm.err_g[grp][b_half + g] = safe_grp_err(sq_b0, mx_b0, bx_b0, sm.rad4[st][b_half + g][grp]);
+          sm.err_g[grp][b_half + g + 8] = safe_grp_err(sq_b1, mx_b1, bx_b1, sm.rad4[st][b_half + g + 8][grp]);
         }
       }
       __syncthreads();
@@ -1149,7 +1233,7 @@ k_ub_chord(const uint8_t* __restrict__ q_fp4, const uint32_t* __restrict__ q_sc,
           const float cerr = __fadd_ru(__fadd_ru(sm.err_g[0][lane], sm.err_g[1][lane]),
                                        __fadd_ru(sm.err_g[2][lane], sm.err_g[3][lane]));
           const float uchord = __fadd_ru(__fadd_ru(cbase, cerr), order_slack);
-          if (isfinite(uchord)) res = min(res, key_from_bf16(f2bf_fast(uchord)));
+          if (isfinite(uchord)) res = min(res, key_from_bf16(f2bf_ru(uchord)));
         }
         ub_io[(size_t)r * n_sb + B] = (res > rtau || (res == rtau && B * kSb < rtmax)) ? (uint16_t)res : 0u;
       }
