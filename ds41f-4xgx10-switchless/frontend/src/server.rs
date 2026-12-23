@@ -1326,6 +1326,7 @@ struct Gen {
     gen_bytes: Vec<u8>,
     gen_ends: Vec<usize>,
     stopped: Option<Finish>,
+    loop_aborted: bool,
     done: bool,
     t0: Instant,
     first_token: Option<Instant>,
@@ -1490,8 +1491,14 @@ impl Gen {
                             let from = out_ids.len().saturating_sub(LINE_WINDOW_TOKENS);
                             let start = if from == 0 { 0 } else { self.gen_ends[from - 1] };
                             let tail = String::from_utf8_lossy(&self.gen_bytes[start..]);
-                            if let Some(keep) = g.check(out_ids, &tail) {
+                            let hit_loop = if self.parser.in_tool_block() {
+                                g.check_in_tool(out_ids, &tail)
+                            } else {
+                                g.check(out_ids, &tail)
+                            };
+                            if let Some(keep) = hit_loop {
                                 eprintln!("req {}: repetition loop after {} tokens; keeping {keep}", self.req_id, out_ids.len());
+                                self.loop_aborted = true;
                                 self.stopped = Some(Finish::Stop);
                                 self.stopped_by_user = true;
                                 self.app.engine.cancel(self.req_id);
@@ -1722,7 +1729,14 @@ impl Gen {
                     if self.stopped.is_none() {
                         self.flush(out);
                     }
+                    let out_before_finish = out.len();
                     self.parser.finish(out);
+                    if self.loop_aborted && self.parser.had_incomplete_tool_call() {
+                        out.truncate(out_before_finish);
+                        self.app.sessions.lock().unwrap().abandon(self.session_id);
+                        self.app.engine.release(self.session_id);
+                        return Some(Err("repetition loop interrupted an incomplete tool call".into()));
+                    }
                     let finish = if self.parser.tool_calls_seen() > 0 {
                         Finish::ToolCalls
                     } else if let Some(f) = self.stopped {
@@ -2041,6 +2055,7 @@ async fn start(app: &Arc<App>, p: &mut Prepared, pass: Pass) -> Result<Gen, ApiE
         gen_bytes: Vec::new(),
         gen_ends: Vec::new(),
         stopped: None,
+        loop_aborted: false,
         done: false,
         t0: Instant::now(),
         first_token: None,
@@ -2276,6 +2291,7 @@ async fn start_images(app: &Arc<App>, p: &mut Prepared, pass: Pass, info: crate:
         gen_bytes: Vec::new(),
         gen_ends: Vec::new(),
         stopped: None,
+        loop_aborted: false,
         done: false,
         t0: Instant::now(),
         first_token: None,

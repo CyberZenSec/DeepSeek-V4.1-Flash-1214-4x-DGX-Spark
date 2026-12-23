@@ -250,10 +250,10 @@ void engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, cudaStre
 // the separate kernels.
 void allreduce_hc(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res, const float* post,
                   const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s);
-// Single-chunk FP32 reduce-scatter -> BF16 all-gather fused with hc_post/hc_pre (R <= 28, B <= chunk).
-void allreduce_hc_rs(const comm::DevChannel& ch, const void* part, int R, const bf16* res, const float* post,
-                     const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub, bool early_res,
-                     cudaStream_t s);
+// Single-chunk FP32/BF16 reduce-scatter -> BF16 all-gather fused with hc_post/hc_pre (R <= kMaxRows, B <= chunk).
+void allreduce_hc_rs(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res,
+                     const float* post, const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub,
+                     bool early_res, cudaStream_t s);
 // Wide bulk all-reduce fused with hc_post + hc_pre(norm_w=nullptr) in the gather phase (eliminates sub DRAM round-trip
 // and hc_post_pre launch). When f32 && bf16_wire, converts fp32 partial to bf16 on the wire for half RS bytes.
 void allreduce_bulk_hc(const comm::DevChannel& ch, const void* part, bool f32, bool bf16_wire, int R, const bf16* res,

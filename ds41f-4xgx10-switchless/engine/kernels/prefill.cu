@@ -1832,8 +1832,8 @@ __global__ void __launch_bounds__(128) k_moe_down_g(MoePArgs a) {
   pdl_launch_dependents();
   pdl_wait();
   const int tile = FUSED ? blockIdx.x : blockIdx.y;
-  const int4 te = a.tiles[tile];
   if (tile >= *a.ntiles) return;
+  const int4 te = a.tiles[tile];
   const int cb1 = a.cb0 + (FUSED ? blockIdx.y : blockIdx.x) * a.gcb, nb = min(a.gcb, a.cb0 + a.ncb - cb1);
   const int e = te.x, base = te.y, rows = te.z;
   const int mt = (rows + 15) / 16;

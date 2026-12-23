@@ -43,9 +43,84 @@ __global__ void __launch_bounds__(128) k_router_topk(const float* __restrict__ l
   pdl_launch_dependents();
 }
 
+// Adapted from knapcio/ds41-fast v0.9.0 (MIT) via MiaAI-Lab v1.7 (089faea).
+// Replaces the 6x scan in E=384 routing with 3x4 integer-key sorting networks while preserving exact
+// NaN, -inf/+inf, missing-ID, signed-zero tie semantics, and 6-term weight normalization (0-ULP).
+struct RouterSort4 {
+  static constexpr int kMissing = 1 << 30;
+
+  __device__ static __forceinline__ uint32_t order_key(float v) {
+    if (!(v > -INFINITY)) return 0;
+    if (v == 0.f) return 0x80000000u;
+    const uint32_t u = __float_as_uint(v);
+    return u & 0x80000000u ? ~u : u ^ 0x80000000u;
+  }
+
+  __device__ static __forceinline__ void compare(uint32_t& a, unsigned& ia, uint32_t& b, unsigned& ib) {
+    if (b > a || (b == a && ib < ia)) {
+      const uint32_t key = a;
+      const unsigned id = ia;
+      a = b;
+      ia = ib;
+      b = key;
+      ib = id;
+    }
+  }
+
+  __device__ static __forceinline__ void select(const float (&score)[12], int lane, int (&ids)[kTopK]) {
+    uint32_t key[3][4], perm[3];
+#pragma unroll
+    for (int g = 0; g < 3; ++g) {
+      auto& q = key[g];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) q[j] = order_key(score[4 * g + j]);
+      unsigned a = 0, b = 1, c = 2, d = 3;
+      compare(q[0], a, q[1], b);
+      compare(q[2], c, q[3], d);
+      compare(q[0], a, q[2], c);
+      compare(q[1], b, q[3], d);
+      compare(q[1], b, q[2], c);
+      perm[g] = a | (b << 2) | (c << 4) | (d << 6);
+    }
+#pragma unroll
+    for (int k = 0; k < kTopK; ++k) {
+      uint32_t best = key[0][0];
+      unsigned j = perm[0] & 3u;
+#pragma unroll
+      for (int g = 1; g < 3; ++g) {
+        if (key[g][0] > best) {
+          best = key[g][0];
+          j = 4 * g + (perm[g] & 3u);
+        }
+      }
+      const int id = lane + 32 * j;
+      const uint32_t peak = __reduce_max_sync(0xffffffffu, best);
+      const int win = __reduce_min_sync(0xffffffffu, best && best == peak ? id : kMissing);
+      ids[k] = win;
+#pragma unroll
+      for (int g = 0; g < 3; ++g) {
+        const bool advance = win == id && j / 4 == g;
+        key[g][0] = advance ? key[g][1] : key[g][0];
+        key[g][1] = advance ? key[g][2] : key[g][1];
+        key[g][2] = advance ? key[g][3] : key[g][2];
+        key[g][3] = advance ? 0u : key[g][3];
+        perm[g] = advance ? perm[g] >> 2 : perm[g];
+      }
+    }
+  }
+};
+
+bool router_sort4_enabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("DSGB10_ROUTER_SORT4");
+    return !v || !*v || std::atoi(v) != 0;
+  }();
+  return enabled;
+}
+
 // Fast E=384 router_topk: KPER=12 (25% fewer SFU ops & zero bounds checks), bias preloaded before pdl_wait,
 // preserves DSGB10_NON_BOS_GUARD (bias_bos when pos[warp] == 0), pdl_launch_dependents right before stores (0-bit diff).
-template <int WPC>
+template <int WPC, bool Sort4 = false>
 __global__ void __launch_bounds__(32 * WPC) k_router_topk_384(const float* __restrict__ logits,
                                                               const float* __restrict__ bias, int M,
                                                               int* __restrict__ idx, float* __restrict__ wts,
@@ -79,30 +154,44 @@ __global__ void __launch_bounds__(32 * WPC) k_router_topk_384(const float* __res
   }
   int my_id = 0;
   float my_sc = 0.f;
+  if constexpr (Sort4) {
+    int ids[kTopK];
+    RouterSort4::select(key, lane, ids);
 #pragma unroll
-  for (int k = 0; k < kTopK; ++k) {
-    float bv = -INFINITY, bs = 0.f;
-    int bj = 0;
-#pragma unroll
-    for (int j = 0; j < kPer; ++j)
-      if (key[j] > bv) {
-        bv = key[j];
-        bs = sc[j];
-        bj = j;
-      }
-    int be = bv == -INFINITY ? (1 << 30) : (lane + 32 * bj);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-      const int oe = __shfl_xor_sync(0xffffffffu, be, o);
-      if (ov > bv || (ov == bv && oe < be)) bv = ov, be = oe;
-    }
-    const float sb = (be < 384) ? __shfl_sync(0xffffffffu, bs, be & 31) : 0.f;
-    if (lane == k) my_id = be, my_sc = sb;
-    if (lane == (be & 31) && be < 384) {
+    for (int k = 0; k < kTopK; ++k) {
+      float s = 0.f;
 #pragma unroll
       for (int j = 0; j < kPer; ++j)
-        if (j == bj) key[j] = -INFINITY;
+        if (lane + 32 * j == ids[k]) s = sc[j];
+      const float sb = (ids[k] < 384) ? __shfl_sync(0xffffffffu, s, ids[k] & 31) : 0.f;
+      if (lane == k) my_id = ids[k], my_sc = sb;
+    }
+  } else {
+#pragma unroll
+    for (int k = 0; k < kTopK; ++k) {
+      float bv = -INFINITY, bs = 0.f;
+      int bj = 0;
+#pragma unroll
+      for (int j = 0; j < kPer; ++j)
+        if (key[j] > bv) {
+          bv = key[j];
+          bs = sc[j];
+          bj = j;
+        }
+      int be = bv == -INFINITY ? (1 << 30) : (lane + 32 * bj);
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oe = __shfl_xor_sync(0xffffffffu, be, o);
+        if (ov > bv || (ov == bv && oe < be)) bv = ov, be = oe;
+      }
+      const float sb = (be < 384) ? __shfl_sync(0xffffffffu, bs, be & 31) : 0.f;
+      if (lane == k) my_id = be, my_sc = sb;
+      if (lane == (be & 31) && be < 384) {
+#pragma unroll
+        for (int j = 0; j < kPer; ++j)
+          if (j == bj) key[j] = -INFINITY;
+      }
     }
   }
   const float p0 = __shfl_sync(0xffffffffu, my_sc, 0);
@@ -1083,12 +1172,16 @@ void router_topk(const float* logits, const float* bias, int M, int E, int* idx,
                  cudaStream_t st, const float* bias_bos, const int32_t* pos) {
   if (E > 512) die("router_topk: E=%d", E);
   if (E == 384) {
+    const bool s4 = router_sort4_enabled();
     if (M <= 48)
-      launch_pdl(k_router_topk_384<1>, dim3(M), dim3(32), 0, st, true, logits, bias, M, idx, wts, route_scale, bias_bos, pos);
+      launch_pdl(s4 ? k_router_topk_384<1, true> : k_router_topk_384<1, false>, dim3(M), dim3(32), 0, st, true, logits,
+                 bias, M, idx, wts, route_scale, bias_bos, pos);
     else if (M <= 256)
-      launch_pdl(k_router_topk_384<2>, dim3((M + 1) / 2), dim3(64), 0, st, true, logits, bias, M, idx, wts, route_scale, bias_bos, pos);
+      launch_pdl(s4 ? k_router_topk_384<2, true> : k_router_topk_384<2, false>, dim3((M + 1) / 2), dim3(64), 0, st,
+                 true, logits, bias, M, idx, wts, route_scale, bias_bos, pos);
     else
-      launch_pdl(k_router_topk_384<4>, dim3((M + 3) / 4), dim3(128), 0, st, true, logits, bias, M, idx, wts, route_scale, bias_bos, pos);
+      launch_pdl(s4 ? k_router_topk_384<4, true> : k_router_topk_384<4, false>, dim3((M + 3) / 4), dim3(128), 0, st,
+                 true, logits, bias, M, idx, wts, route_scale, bias_bos, pos);
     return;
   }
   launch_pdl(k_router_topk, dim3((M + 3) / 4), dim3(128), 0, st, true, logits, bias, E, M, idx, wts, route_scale,

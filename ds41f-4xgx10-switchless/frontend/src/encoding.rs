@@ -1815,6 +1815,7 @@ pub struct StreamParser {
     enforce_control: bool,
     control_marks: Vec<usize>,
     pub saw_eos: bool,
+    incomplete_tool: bool,
 }
 
 impl StreamParser {
@@ -1848,6 +1849,7 @@ impl StreamParser {
                 name: String::new(),
                 args: Vec::new(),
                 saw_eos: false,
+                incomplete_tool: false,
             },
             ToolPrefill::Invoke(name) if mode == ThinkingMode::Chat && tools => StreamParser {
                 tools,
@@ -1867,6 +1869,7 @@ impl StreamParser {
                 name,
                 args: Vec::new(),
                 saw_eos: false,
+                incomplete_tool: false,
             },
             _ => StreamParser {
                 tools,
@@ -1892,6 +1895,7 @@ impl StreamParser {
                 name: String::new(),
                 args: Vec::new(),
                 saw_eos: false,
+                incomplete_tool: false,
             },
         }
     }
@@ -1907,6 +1911,24 @@ impl StreamParser {
     /// pass through untouched.
     pub fn set_control_marks(&mut self, on: bool) {
         self.enforce_control = on;
+    }
+
+    /// True while parsing inside a DSML tool-call block (after the block-start marker).
+    pub fn in_tool_block(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::ExpectCall
+                | Phase::Name
+                | Phase::Param
+                | Phase::ParamStreamStr
+                | Phase::ParamBufRaw
+                | Phase::AfterParam
+        )
+    }
+
+    /// True after `finish()` if generation ended inside an incomplete DSML tool invocation.
+    pub fn had_incomplete_tool_call(&self) -> bool {
+        self.incomplete_tool
     }
 
     pub fn tool_calls_seen(&self) -> usize {
@@ -1950,6 +1972,7 @@ impl StreamParser {
             // Round 2 DSML hardening: truncated mid-invocation (e.g. max_tokens) — flush any
             // un-emitted string tail without fabricating a closing `"` / `}` or incrementing
             // `self.calls`, so `finish_reason` stays `"length"` instead of claiming a completed call.
+            self.incomplete_tool = true;
             let rest = std::mem::take(&mut self.buf);
             if self.phase == Phase::ParamStreamStr && !rest.is_empty() {
                 out.push(Delta::ToolCallArgs(idx, escape_json_str_inner(&rest)));
@@ -1969,6 +1992,7 @@ impl StreamParser {
                 let raw = self.unparsed(&rest);
                 let trimmed = raw.trim_start_matches(['>', '\n']);
                 if !raw.trim().is_empty() && !CALLS_END.starts_with(trimmed) && !CALLS_END_ALT.starts_with(trimmed) {
+                    self.incomplete_tool = true;
                     out.push(Delta::Content(raw));
                 }
             }

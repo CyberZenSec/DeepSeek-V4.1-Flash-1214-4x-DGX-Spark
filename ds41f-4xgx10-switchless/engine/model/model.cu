@@ -169,8 +169,8 @@ int attn_elide() {
 int ar_fuse_rs() {
   static const int m = [] {
     const int v = parse_strict_int_env("DSGB10_AR_FUSE_RS", 2);
-    if ((v & ~11) != 0 || ((v & 8) != 0 && (v & 2) == 0))
-      die("DSGB10_AR_FUSE_RS=%d: invalid mask (allowed bits 1,2,8; bit 4 reserved; bit 8 requires bit 2)", v);
+    if ((v & ~251) != 0 || ((v & 8) != 0 && (v & 2) == 0))
+      die("DSGB10_AR_FUSE_RS=%d: invalid mask (allowed bits 1,2,8,16,32,64,128; bit 4 reserved; bit 8 requires bit 2)", v);
     if (v != 2) fprintf(stderr, "comm: DSGB10_AR_FUSE_RS=%d\n", v);
     return v;
   }();
@@ -1534,7 +1534,14 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   l2pf(4, L, R);
   join(sa);
   if (!attn_ar_done) {
-    if (attn_bulk) {  // fused bulk all-reduce + hc_post_pre (same bits, zero sub round-trip)
+    const int fuse_rs = ar_fuse_rs();
+    const size_t cap_rs = (size_t)(ch.cap & ~(32u * comm::kRanks - 1));
+    const bool attn_rs = (fuse_rs & (64 | 128)) != 0 && R >= 3 && R <= kMaxRows &&
+                         (size_t)R * kDim * 2 <= cap_rs &&
+                         ((R <= kDecodeRows && (fuse_rs & 64)) || (R > kDecodeRows && (fuse_rs & 128)));
+    if (attn_rs) {
+      ops::allreduce_hc_rs(ch, part, false, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, false, st);
+    } else if (attn_bulk) {  // fused bulk all-reduce + hc_post_pre (same bits, zero sub round-trip)
       ops::allreduce_bulk_hc(ch, part, false, true, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st);
     } else {
       ops::allreduce_hc(ch, part, false, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st);
@@ -1843,13 +1850,17 @@ ffn_after_moe:
   join(sa);  // the mixes
   // the experts' partial sums all-reduced, hc_post into the next block's input, and its collapse
   const int fuse_rs = ar_fuse_rs();
-  const bool rs_elig = fuse_rs != 0 && wide_ar2() && R >= 9 && R <= 28 &&
-                       (size_t)R * kDim * 4 <= (size_t)(ch.cap & ~127u) &&
-                       ((R <= kDecodeRows && (fuse_rs & 1)) || (R > kDecodeRows && (fuse_rs & 2)));
+  const size_t cap_rs = (size_t)(ch.cap & ~(32u * comm::kRanks - 1));
+  const bool rs_elig = fuse_rs != 0 && wide_ar2() && R >= 3 && R <= kMaxRows &&
+                       (size_t)R * kDim * 4 <= cap_rs &&
+                       ((R <= dsk::kLowRows && (fuse_rs & 16)) ||
+                        (R > dsk::kLowRows && R <= kDecodeRows && (fuse_rs & 1)) ||
+                        (R > kDecodeRows && R <= 28 && (fuse_rs & 2)) ||
+                        (R > 28 && (fuse_rs & 32)));
   const bool ffn_bulk = (wide_ar() && R >= ar_bulk_min(0)) || ((size_t)R * kDim * 4 + (size_t)R * ops::kMixStride * 4 > ch.cap);
   if (rs_elig) {
-    const bool er = R <= kDecodeRows ? (fuse_rs & 4) != 0 : (fuse_rs & 8) != 0;
-    ops::allreduce_hc_rs(ch, ymoe, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, er, st);
+    const bool er = (R > kDecodeRows && R <= 28) && (fuse_rs & 8) != 0;
+    ops::allreduce_hc_rs(ch, ymoe, true, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, er, st);
   } else if (ffn_bulk) {  // fused bulk all-reduce + hc_post_pre (DSGB10_WIDE_BF16RS=1: bf16-wire RS like prefill)
     if (wide_ar2()) {
       static const bool bf16rs = !getenv("DSGB10_WIDE_BF16RS") || atoi(getenv("DSGB10_WIDE_BF16RS")) != 0;
