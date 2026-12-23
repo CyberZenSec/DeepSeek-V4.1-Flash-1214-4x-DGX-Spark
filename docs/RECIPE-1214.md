@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash-1214 Production Recipe (4× NVIDIA DGX Spark)
 
-This repository packages the validated **DeepSeek-V4.1-Flash-1214** stack on a 4× NVIDIA DGX Spark (GB10 `sm_121a`, 128 GiB unified each, TP=4, switchless 2×200G ConnectX-7 hairpin) ring, built first on **Patrick Moorhead's [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) (Pico v2)** (over Andy Shu's `blaesus/dsgx10`), together with Bonelli Systems Wave 12 & Waves 1E–4 lossless upgrades (`0d00e7b`), `MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks` `v1.4`–`v1.6` + PR #46 `ScratchArena` / PR #24 / PR #21 / PR #18 / PR #19 upgrades, and live `bertholomus/spark-attic v0.1.9` (`+8.0 GiB` cluster VMM).
+This repository packages the validated **DeepSeek-V4.1-Flash-1214** stack on a 4× NVIDIA DGX Spark (GB10 `sm_121a`, 128 GiB unified each, TP=4, switchless 2×200G ConnectX-7 hairpin) ring, built first on **Patrick Moorhead's [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) (Pico v2)** (over Andy Shu's `blaesus/dsgx10`), together with Bonelli Systems Wave 12 & Waves 1E–4 lossless upgrades (`0d00e7b` + pre-relicense MIT `bc8e1af`), `MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks` `v1.4`–`v1.7` lossless TP=4 & reliability ports (`37b342b`) + PR #46 `ScratchArena` / PR #24 / PR #21 / PR #18 / PR #19 upgrades, and live `bertholomus/spark-attic v0.1.9` (`+8.0 GiB` cluster VMM).
 
 ![Architecture & Specs Overview](assets/01-overview-specs.png)
 
@@ -40,31 +40,32 @@ Measured live on the default **`PROFILE=balanced`** stack (`DEC_FP4=0` exact FP8
 | **`c=8`** | `311.8–342.3 tok/s` | `48.7–49.6 /u` | `0.248–0.298 s` | `+37%` (`3.6×` lower TTFT) |
 | **`c=16`** | `486.7–555.0 tok/s` | `35.5–39.5 /u` | `0.392–0.400 s` | `+66%` (`3.9×` lower TTFT) |
 | **`c=32`** | **`663.3–691.2 tok/s`** | **`26.6–27.5 /u`** | **`0.628–0.666 s`** | **`+47%` (`4.4×` lower TTFT)** |
-| **`c=64`** | **`856–870 tok/s`** *(Think OFF `copies 64` on `0d00e7b`: **`1,178.9 tok/s`**)* | **`15.7–18.4 /u`** | **`0.98 s`** *(OFF: **`27.8 s` / `32.8K` tok**)* | **`64/64 ok` (`+28–38%` on `0d00e7b`)** |
+| **`c=64`** | **`856–870 tok/s`** *(Think OFF `copies 64` on `37b342b`: **`1,223.1 tok/s`**)* | **`15.7–19.1 /u`** | **`0.98 s`** *(OFF: **`26.8 s` / `32.8K` tok**)* | **`64/64 ok` (`+3.7%` vs `0d00e7b`)** |
 
-Single-user & idle `bench.py` (`0d00e7b`) modes: **`150.4 tok/s`** `c=1` code median (`153.8` peak), **`81.2 tok/s`** `c=1` chat median (`91.6` peak), **`459.1 tok/s`** `distinct 16` (`17.8s`), **`1,178.9 tok/s`** `copies 64` (`27.8s`), **`429.5 tok/s`** Copy/Code Edit (`T=0`, `DSGB10_COPY=1`), **`169.7 tok/s`** Fast Non-Thinking Chat (`thinking=false`).
+Single-user & idle `bench.py` (`37b342b`) modes: **`154.4 tok/s`** `c=1` code median (`159.5` peak), **`83.0 tok/s`** `c=1` chat median (`89.1` peak), **`480.5 tok/s`** `distinct 16` (`17.0s`), **`886.5 tok/s`** `copies 32` (`18.5s`), **`1,223.1 tok/s`** `copies 64` (`26.8s`), **`491.2 tok/s`** solo 64-row CopySam (`M=64`, `41.75` accepted/step on `k_moe_down_rg_compact64`), **`169.7 tok/s`** Fast Non-Thinking Chat (`thinking=false`).
 
-## Long-Context Prefill (`9.6K` → `390K`) & Dynamic Buddy KV Pool
+## Long-Context Prefill (`16K` → `735K`) & Dynamic Buddy KV Pool
 
-![Long-Context Prefill 9.6K to 390K & KV Cache](assets/03-prefill-256k-kv-cache.png)
+![Long-Context Prefill 16K to 735K & KV Cache](assets/03-prefill-256k-kv-cache.png)
 
-Raw end-to-end `prompt_tokens / TTFT` (no overhead subtraction, 0% cache hit on cold runs):
+Raw end-to-end `prompt_tokens / TTFT` (no overhead subtraction, 0% cache hit on cold runs; measured live on **`37b342b`**):
 
-| Target Context | Actual Prompt Tokens | Cold TTFT | Raw Cold Prefill Speed |
+| Target Context | Actual Prompt Tokens | Cold TTFT | Engine Prefill Speed |
 |---:|---:|---:|---:|
-| `~8K` | `9,608` | `0.738 s` | `13,013 tok/s` |
-| `~32K` | `38,488` | `2.476 s` | `15,545 tok/s` |
-| `~64K` | `77,008` | `4.784 s` | `16,097 tok/s` |
-| **`~256K` (`0d00e7b`)** | **`~256K`** | **`14.7 s`** | **`17,400 tok/s`** (`+10.4%`) |
-| **`~271K` Needle (`0d00e7b`)** | **`~271K`** | **`15.4 s`** | **`17,600 tok/s`** (`+27%`, `PF_IDX_PRUNE=2`) |
+| **`~16K` (`37b342b`)** | **`15,911`** | **`1.16 s`** (`1.14s` eng) | **`13,927 tok/s`** |
+| **`~64K` (`37b342b`)** | **`63,322`** | **`3.62 s`** (`3.61s` eng) | **`17,533 tok/s`** |
+| **`~128K` (`37b342b`)** | **`126,628`** | **`7.26 s`** (`7.25s` eng) | **`17,459 tok/s`** |
+| **`~128K` Warm (`37b342b`, `99.84%` hit)** | **`126,634` (`126,436` cached)** | **`0.178 s`** (`0.164s` eng) | **`41× faster` (`711K eff`)** |
+| **`~256K` (`37b342b`)** | **`253,175`** | **`14.51 s`** (`14.50s` eng) | **`17,466 tok/s`** |
 | **`~390K` Cold (`0d00e7b`)** | **`389,922`** | **`23.170 s`** | **`16,829 tok/s`** |
 | **`~390K` Warm (`0d00e7b`, `99.9997%` hit)** | **`389,922` (`389,921` cached)** | **`0.055 s`** | **`421× faster` (`7.06M eff`)** |
+| **`~735K` + `32` Images (`37b342b`, live)** | **`735,076`** | **`47.32 s`** (`47.24s` eng) | **`15,561 tok/s`** |
 
 ## Quality, Standardized Benchmarks & Calibration A/B Results
 
 ![Quality & Standardized Benchmarks](assets/04-quality-effort-ab.png)
 
-Summary of our verified quality & calibration passes on **`0d00e7b` + `93eddc6`** (raw artifacts in [`results/1214/`](../results/1214/) and [`results/1214/eval-and-perf-0d00e7b.json`](../results/1214/eval-and-perf-0d00e7b.json)):
+Summary of our verified quality & calibration passes on **`37b342b` + `93eddc6`** (raw artifacts in [`results/1214/`](../results/1214/) and [`results/1214/eval-and-perf-37b342b.json`](../results/1214/eval-and-perf-37b342b.json)):
 - **Full 5-Suite Reasoning & Coding Verification (`0d00e7b`, `c=16`, `T=0`, `effort=high`, `0` restarts):**
   - **AIME 2025 + AIME 2026 (`60`):** **`60/60` (`100.00%`)** — `30/30` + `30/30` (`204.7 tok/s`, `0` misses, `0` cuts)
   - **GPQA-Diamond (`198` PhD MCQs):** **`182/198` (`91.92%`)** (`330.5 tok/s`, `0/198` length cuts)
