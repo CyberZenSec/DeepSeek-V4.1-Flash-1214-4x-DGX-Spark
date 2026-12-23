@@ -2881,6 +2881,7 @@ struct UnionW64 {
 
 __device__ void build_union_w64(UnionW64& U, const Params& a, int M) {
   constexpr int K = kTopK;
+  const int E = a.E > 0 ? a.E : 32 * kMaskWords;
   const int tid = threadIdx.x, nt = blockDim.x, ne = M * kTopK;
   if (tid == 0) U.bad[0] = 0, U.bad[1] = 0, U.off[0] = 0;
   if (tid < kMaskWords) U.mask[tid] = 0;
@@ -2888,7 +2889,7 @@ __device__ void build_union_w64(UnionW64& U, const Params& a, int M) {
   __syncthreads();
   for (int i = tid; i < ne; i += nt) {
     const int id = __ldcg(a.idx + i);
-    if (unsigned(id) < unsigned(a.E)) {
+    if (unsigned(id) < unsigned(E)) {
       atomicOr(&U.mask[id >> 5], 1u << (id & 31));
     } else {
       const int m = i / kTopK;
@@ -2922,7 +2923,7 @@ __device__ void build_union_w64(UnionW64& U, const Params& a, int M) {
   __syncthreads();
   for (int i = tid; i < ne; i += nt) {
     const int id = __ldcg(a.idx + i);
-    if (unsigned(id) >= unsigned(a.E)) continue;
+    if (unsigned(id) >= unsigned(E)) continue;
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
     const unsigned bit = 1u << (m & 31);
@@ -2936,7 +2937,7 @@ __device__ void build_union_w64(UnionW64& U, const Params& a, int M) {
   __syncthreads();
   for (int i = tid; i < ne; i += nt) {
     const int id = __ldcg(a.idx + i);
-    if (unsigned(id) >= unsigned(a.E)) continue;
+    if (unsigned(id) >= unsigned(E)) continue;
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
     const int below =
@@ -3464,6 +3465,7 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
   if (M < 1 || M > kWRows) die("moe_rows: M=%d", M);
   uint8_t* hq = static_cast<uint8_t*>(ws);
   Params p{xq, xs, idx, wts, M, w, hq, hq + (size_t)(kWPicks + kWRows) * kInter, y};
+  p.E = 32 * kMaskWords;
   const bool raw = gq & 16;  // bit 16: the raw scales even when the weights carry their code
   gq &= 15;
   if (gq != 2 && gq != 4) gq = M <= 2 * kMaxRows ? 2 : 4;
