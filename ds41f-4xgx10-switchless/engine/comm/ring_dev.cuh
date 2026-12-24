@@ -45,6 +45,10 @@ __device__ __forceinline__ void st_release_gpu(unsigned long long* p, uint64_t v
 __device__ __forceinline__ void st_relaxed_sys_u64(uint64_t* p, uint64_t v) {
   asm volatile("st.relaxed.sys.global.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
 }
+__device__ __forceinline__ void publish(Flag* f, uint64_t s, uint32_t nbytes, Op op) {
+  st_relaxed_sys_u64(reinterpret_cast<uint64_t*>(&f->nbytes), (uint64_t)nbytes | ((uint64_t)op << 32));
+  st_release_sys(&f->seq, s);
+}
 
 // Sequence number of the collective about to run. Every block of the kernel reads the same value.
 __device__ __forceinline__ uint64_t next_seq(const DevChannel& ch) {
@@ -110,9 +114,15 @@ __device__ __forceinline__ void wait_all(const DevChannel& ch, uint64_t s, F bef
     if (threadIdx.x < 32 && threadIdx.y == 0 && threadIdx.z == 0) {
       const int lane = threadIdx.x;
       const uint64_t* f = lane < kNumWait ? &ch.wait[slot(s)][lane]->seq : lane == kNumWait ? &ch.post[slot(s)]->seq : nullptr;
-      bool ok = lane > kNumWait;
+      uint64_t expected = s;
+      if (lane == kNumWait + 1 && s > kSendLag) {
+        expected = s - kSendLag;
+        const Flag* sent = ch.sent[slot(expected)];
+        if (sent) f = &sent->seq;
+      }
+      bool ok = !f;
       while (!__all_sync(0xffffffffu, ok)) {
-        if (!ok) ok = ld_acquire_sys(f) == s;
+        if (!ok) ok = ld_acquire_sys(f) == expected;
       }
     }
     __syncthreads();
@@ -167,6 +177,11 @@ __device__ __forceinline__ void bf16x8_to_f32(uint4 v, float f[8]) {
 
 // Fixed-order sum of the 16-byte chunk at byte offset off: ((c0 + c1) + c2) + c3 in fp32.
 // Issue all 4 ranks ld.global.cv loads up front for 4x DRAM MLP, then accumulate in exact rank order 0,1,2,3.
+__device__ __forceinline__ void load_ranks(const DevChannel& ch, uint64_t s, size_t off, uint4 (&v)[kRanks]) {
+#pragma unroll
+  for (int k = 0; k < kRanks; ++k) v[k] = ld_cv16(src(ch, s, k) + off);
+}
+
 __device__ __forceinline__ void sum8_bf16(const DevChannel& ch, uint64_t s, size_t off, float out[8]) {
   const int p = slot(s);
   const uint4 v0 = ld_cv16(ch.src[p][0] + off);

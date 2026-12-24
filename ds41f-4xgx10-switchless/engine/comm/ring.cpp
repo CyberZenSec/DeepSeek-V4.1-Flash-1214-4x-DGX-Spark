@@ -46,7 +46,7 @@ namespace {
 
 // Flags per buffer set, one cache line each. A/B: first and second half of a neighbour's direct write
 // (A is the half this rank relays onward, so it is sent first).
-enum FlagIdx { kFromPrevA, kFromPrevB, kFromNextA, kFromNextB, kOpp0, kOpp1, kPost, kFlagsPerParity = 8 };
+enum FlagIdx { kFromPrevA, kFromPrevB, kFromNextA, kFromNextB, kOpp0, kOpp1, kPost, kSent, kFlagsPerParity = 8 };
 
 // Byte offsets inside the region; identical on every rank, so remote address = peer base + offset.
 struct Layout {
@@ -146,7 +146,7 @@ struct Link {
   int pending_cqe = 0;
 };
 
-enum WrKind : uint64_t { kWrDirect = 0, kWrRelayToPrev = 1, kWrRelayToNext = 2, kWrStat = 3 };
+enum WrKind : uint64_t { kWrRelayToPrev = 1, kWrRelayToNext = 2, kWrStat = 3, kWrDirect = 4 };
 inline uint64_t wr_id(WrKind k, uint64_t seq) { return (uint64_t(k) << 56) | seq; }
 
 // ---------------------------------------------------------------- TCP bootstrap
@@ -468,11 +468,12 @@ struct Ring::Impl {
     uint64_t gh[4], gs_ns;  // gaps under 25 us / 100 us / 1 ms / longer, and the sum of those under 1 ms
   } sb[2][33]{};
   uint64_t stat_arrival = 1, stat_fin = 1, stat_prev_last = 0, stat_last_print = 0, stat_printed_n = 0, stat_n = 0;
+  int pending[kSlots]{};
+  static constexpr uint32_t kHairpinDirectMax = 4u << 20;
+  bool use_direct_for(uint32_t nbytes) const { return direct && (!ring_opp || nbytes <= kHairpinDirectMax); }
   void stat_sig(ibv_send_wr& w, uint64_t seq) {
-    if (!stats_s) return;
     w.send_flags |= IBV_SEND_SIGNALED;
-    w.wr_id = wr_id(kWrStat, seq);
-    sp[seq % 16].chains++;
+    w.wr_id = wr_id(kWrDirect, seq);
   }
   void stat_step();
   void stat_print();
@@ -598,6 +599,7 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
     D.wait[p][kWaitOpp0] = I.flag(p, kOpp0);
     D.wait[p][kWaitOpp1] = I.flag(p, kOpp1);
     D.post[p] = I.flag(p, kPost);
+    D.sent[p] = net ? I.flag(p, kSent) : nullptr;
   }
   D.seq = I.d_seq;
   D.ready = I.d_seq + 1;
@@ -832,11 +834,16 @@ int Ring::Impl::poll(Link& l) {
       die("comm: rank %d work completion error %s (wr_id %lx)", rank, ibv_wc_status_str(wc[i].status),
           (unsigned long)wc[i].wr_id);
     uint64_t kind = wc[i].wr_id >> 56, seq = wc[i].wr_id & ((1ull << 56) - 1);
-    if (kind == kWrRelayToPrev) done_relay_prev = seq;
-    if (kind == kWrRelayToNext) done_relay_next = seq;
-    if (kind == kWrStat) {
-      StatPend& P = sp[seq % 16];
-      if (++P.cqes == P.chains) P.sent_ns = now_ns();
+    if (kind == kWrDirect) {
+      const int p = seq % kSlots;
+      if (--pending[p] == 0) {
+        if (stats_s) sp[seq % 16].sent_ns = now_ns();
+        __atomic_store_n(&flag(p, kSent)->seq, seq, __ATOMIC_RELEASE);
+      }
+    } else if (kind == kWrRelayToPrev) {
+      if (seq > done_relay_prev) done_relay_prev = seq;
+    } else if (kind == kWrRelayToNext) {
+      if (seq > done_relay_next) done_relay_next = seq;
     }
   }
   return n;
@@ -1037,12 +1044,14 @@ struct Chain {
 // relays part A onward to the opposite rank, so A is sent first, with its own flag. Large
 // contributions send A on domain 0 and B on domain 1 at the same time; consumers wait for both.
 void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
+  const int p = seq % kSlots;
+  const bool split = n >= opt.split_domains_from;
+  const bool use_dir = use_direct_for(n);
+  pending[p] = (use_dir ? (split ? 6 : 3) : (split ? 4 : 2));
   // In direct/hairpinned ring mode, the opposite rank traverses 2 hops (always the critical path).
   // Post to_opp first so it hits the wire ahead of 1-hop neighbor traffic (and runs domain 1 in parallel on small msgs).
-  if (direct) post_opp(seq, n, op);
-  const int p = seq % kSlots;
+  if (use_dir) post_opp(seq, n, op);
   const uint8_t* mine = base + L.send[p];
-  const bool split = n >= opt.split_domains_from;
   struct Side {
     Link* l[2];
     size_t buf, fa, fb;
@@ -1057,9 +1066,9 @@ void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
     direct_segs(op, rank, sd.to_next, n, opt.rs_slow_pct, a, b);
     // Direct mode: nobody relays. An all-exchange still sends each neighbour all of it (A and B); a
     // reduce-scatter sends a neighbour only its own quarter (B), with A's flag for the waiters.
-    if (direct && op == kOpReduceScatter) a.len = 0;
+    if (use_dir && op == kOpReduceScatter) a.len = 0;
     static_assert(kFromPrevB == kFromPrevA + 1 && kFromNextB == kFromNextA + 1, "the A and B flags must be neighbours");
-    if (direct && merge && !split) {
+    if (use_dir && merge && !split) {
       // nobody relays, so A need not go first: the neighbour's bytes in one write, both flags in one
       Chain c;
       if (op == kOpReduceScatter) c.write(*sd.l[0], mine + b.off, b.len, sd.buf + b.off);
@@ -1077,7 +1086,7 @@ void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
       post_chain(*sd.l[0], c.wr, c.n);
     } else {
       Chain ca, cb;
-      if (direct && op == kOpReduceScatter && rs_bal) {
+      if (use_dir && op == kOpReduceScatter && rs_bal) {
         // nobody relays, so A is empty and today's B (the neighbour's whole quarter) loads domain 1 with 2.5 quarters
         // against domain 0's 0.5. Spread it: in halves (1), or next's on domain 0 and prev's on domain 1 (2). The
         // bytes land where they did; flag A follows what domain 0 carries, flag B what domain 1 carries.
@@ -1287,12 +1296,19 @@ void Ring::Impl::proxy_loop() {
         worked = rw = true;
       }
     }
-    if (!direct) {
+    if (!direct || ring_opp) {
       Flag* f = flag(next_relay_prev % kSlots, kFromNextA);
       if (load_acquire(&f->seq) == next_relay_prev) {
-        if (done_relay_next + 1 >= next_relay_prev) {
+        const uint32_t nb = load_relaxed(&f->nbytes);
+        if (use_direct_for(nb)) {
+          if (done_relay_prev + 1 >= next_relay_prev) {
+            done_relay_prev = next_relay_prev;
+            next_relay_prev++;
+            worked = rw = true;
+          }
+        } else if (done_relay_next + 1 >= next_relay_prev) {
           io_fence();
-          post_relay(true, next_relay_prev, load_relaxed(&f->nbytes), load_relaxed(&f->op));
+          post_relay(true, next_relay_prev, nb, load_relaxed(&f->op));
           if (next_relay_prev < tr.size()) tr[next_relay_prev].relay[0] = now_ns();
           next_relay_prev++;
           worked = rw = true;
@@ -1302,12 +1318,19 @@ void Ring::Impl::proxy_loop() {
         }
       }
     }
-    if (!direct) {
+    if (!direct || ring_opp) {
       Flag* f = flag(next_relay_next % kSlots, kFromPrevA);
       if (load_acquire(&f->seq) == next_relay_next) {
-        if (done_relay_prev + 1 >= next_relay_next) {
+        const uint32_t nb = load_relaxed(&f->nbytes);
+        if (use_direct_for(nb)) {
+          if (done_relay_next + 1 >= next_relay_next) {
+            done_relay_next = next_relay_next;
+            next_relay_next++;
+            worked = rw = true;
+          }
+        } else if (done_relay_prev + 1 >= next_relay_next) {
           io_fence();
-          post_relay(false, next_relay_next, load_relaxed(&f->nbytes), load_relaxed(&f->op));
+          post_relay(false, next_relay_next, nb, load_relaxed(&f->op));
           if (next_relay_next < tr.size()) tr[next_relay_next].relay[1] = now_ns();
           next_relay_next++;
           worked = rw = true;
@@ -1322,7 +1345,10 @@ void Ring::Impl::proxy_loop() {
       if (to_prev[d].pending_cqe > 0 && poll(to_prev[d])) worked = rw = true;
       if (direct && to_opp[d].pending_cqe > 0 && poll(to_opp[d])) worked = rw = true;
     }
-    if (hw && !rw) {
+    bool cqe_inflight = false;
+    for (int d = 0; d < kDomains; d++)
+      cqe_inflight |= (to_next[d].pending_cqe > 0 || to_prev[d].pending_cqe > 0 || (direct && to_opp[d].pending_cqe > 0));
+    if (hw && !rw && !cqe_inflight) {
       const uint64_t* w = &flag(next_post % kSlots, kPost)->seq;
       const uint64_t v = load_acquire(w);
       if (v != next_post) hostwait::park(w, v, hw_ns);

@@ -157,6 +157,24 @@ __device__ __forceinline__ void warp_quant_mxf4_perm(float v, uint32_t* out4, ui
 
 // D += A(16x16, bf16) * B(16x8, bf16). a0 = A[g][2t,2t+1], a1 = A[g+8][..], a2 = A[g][2t+8,2t+9],
 // a3 = A[g+8][..]; b0 = B[col g][2t,2t+1], b1 = B[col g][2t+8,2t+9].
+
+template <uint16_t BID_A, uint16_t BID_B>
+__device__ __forceinline__ void mma_e4m3_e2m1_bid(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                  uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+  asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "h"(BID_A), "h"((uint16_t)0),
+        "r"(sfb), "h"(BID_B), "h"((uint16_t)0));
+}
+
+__device__ __forceinline__ void e2m1x8_expand(uint32_t pk, uint32_t& b0, uint32_t& b1) {
+  const uint32_t lo = (pk & 0x0F0F0F0Fu) << 2;
+  const uint32_t hi = (pk & 0xF0F0F0F0u) >> 2;
+  b0 = __byte_perm(lo, hi, 0x5140u);
+  b1 = __byte_perm(lo, hi, 0x7362u);
+}
+
 __device__ __forceinline__ void mma_bf16(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                          uint32_t b0, uint32_t b1) {
   asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"

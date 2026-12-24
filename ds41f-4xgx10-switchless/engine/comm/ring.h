@@ -43,7 +43,10 @@ enum Op : uint32_t { kOpAllExchange = 0, kOpReduceScatter = 1 };
 enum WaitFlag { kWaitPrevA, kWaitPrevB, kWaitNextA, kWaitNextB, kWaitOpp0, kWaitOpp1, kNumWait };
 
 // Buffer sets: collective s uses set s % kSlots.
-constexpr int kSlots = 3;
+constexpr int kDmrDepth = 3;
+constexpr int kSlots = 6;
+static_assert(kDmrDepth >= 2 && kSlots >= 2 * kDmrDepth);
+constexpr int kSendLag = kSlots - kDmrDepth;
 
 // What a kernel needs to take part in collectives. Plain data, passed by value.
 struct DevChannel {
@@ -52,6 +55,7 @@ struct DevChannel {
   uint8_t* src[kSlots][kRanks];        // [slot][rank]: that rank's contribution (own: send buffer)
   Flag* wait[kSlots][kNumWait];        // [slot][WaitFlag]: all equal seq ⇒ src[slot][*] complete
   Flag* post[kSlots];                  // [slot]: GPU → proxy doorbell
+  Flag* sent[kSlots];                  // [slot]: all local send chains completed (null in loopback)
   unsigned long long* seq;             // device memory: sequence number of the last finished collective
   unsigned long long* ready;           // device memory: last collective whose arrival block 0 has seen
   unsigned int* arrive;                // device memory: grid arrival counter for post_grid

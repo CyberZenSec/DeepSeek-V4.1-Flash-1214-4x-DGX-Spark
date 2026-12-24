@@ -28,6 +28,11 @@ void sparse_attn_dp_p(const uint16_t* q_pre, const int* pos, int rows, const flo
 // 32-head fused DP sparse attention (2 head-groups per CTA, 2 CTAs per row = 64 heads):
 // halves KV DRAM/L2/SMEM loads and FP4->FP16 dequantization by reusing each unpacked KV block
 // across 32 query heads simultaneously.
+void sparse_attn_p64(const uint16_t* q_pre, size_t grp_stride, size_t row_stride, const int* pos, int rows,
+                     const float2* table, attn::Window win, attn::Compressed ckv, const int* topk, int kmax,
+                     const float* sink64, uint16_t* out, cudaStream_t s, int win_lo = 0, uint8_t* out_q = nullptr,
+                     uint8_t* out_s = nullptr);
+
 void sparse_attn_dp32_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
                         attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out,
                         cudaStream_t s, int win_lo = 0, int out_fmt = 0, const int* seg_base = nullptr);

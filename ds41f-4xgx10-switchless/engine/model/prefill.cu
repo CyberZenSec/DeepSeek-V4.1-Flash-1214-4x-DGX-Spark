@@ -679,11 +679,14 @@ void Model::Impl::index_p(int L, int a, int M) {
       const int max_scan =
           std::min(kstride, ((a + M) / ratio + attn::kScoreAlign) / attn::kScoreAlign * attn::kScoreAlign);
       const int ks = std::max(attn::kScoreAlign, max_scan);
-      const int batch = std::max(1, std::min({n, kIdxMaxBatch, (int)((size_t)kIdxBatch * kstride / ks)}));
+      static const int idx_bcap = std::getenv("DSGB10_PF_IDX_BATCH") ? std::atoi(std::getenv("DSGB10_PF_IDX_BATCH")) : kIdxMaxBatch;
+      static const bool idx_hist = !std::getenv("DSGB10_PF_IDX_HIST") || std::atoi(std::getenv("DSGB10_PF_IDX_HIST")) != 0;
+      const int batch = std::max(1, std::min({n, idx_bcap, (int)((size_t)kIdxBatch * kstride / ks)}));
       const attn::IndexQ q{p.iqf, p.iqsc, p.iqw};
       attn::index_q_prep(U(p.iq), p.wpf, p.pos + r0, rope_yarn, q, nullptr, n, st);
       dsk::index_topk_p(q, p.pos + r0, n, ratio, ik, max_scan, batch, p.keys, ks, kIdxTopk, top_dst,
-                        p.topkey, L == 20 ? p.bkeys : nullptr, kPoolBlocks, p.pool, p.poolkey, st, p.idx_gh, p.bkeys);
+                        p.topkey, L == 20 ? p.bkeys : nullptr, kPoolBlocks, p.pool, p.poolkey, st,
+                        idx_hist ? p.idx_gh : nullptr, idx_hist ? p.bkeys : nullptr);
     }
   }
   if (!dp) comm::allgather(pf_ag_ch(ch), p.topk_mine, p.topk[slot], (size_t)Q * kIdxTopk * 4, st);
@@ -808,7 +811,11 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     const int* tk = L < 2 ? nullptr : p.topk[idx_slot(index_source(L))];
     const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs[kv_slot(kv_source(L))].compressed();
     if (n > 0) {
-      if (p.dp_attn32) {
+      static const bool pf_attn64 = std::getenv("DSGB10_PF_ATTN64") && std::atoi(std::getenv("DSGB10_PF_ATTN64")) != 0;
+      if (pf_attn64 && !g.woa_4 && !p.woa_fp8) {
+        dsk::sparse_attn_p64(U(p.q), (size_t)attn::kHeads * kHead, (size_t)kRanks * kQ, p.pos + r0, n, tab, win, ckv, tk,
+                             kmax, g.sink, U(p.o), st, std::max(win_lo, 0));
+      } else if (p.dp_attn32) {
         const int out_fmt = g.woa_4 ? 2 : (p.woa_fp8 ? 1 : 0);
         dsk::sparse_attn_dp32_p(U(p.q), p.pos + r0, n, tab, win, ckv, tk, kmax, g.sink, U(p.o), st, std::max(win_lo, 0),
                                 out_fmt);
@@ -1199,6 +1206,7 @@ void Model::Impl::ffn_p(int L, int M) {
   dsk::MoePCfg mc;
   mc.phases = (dp_sh || ll) ? (1 | 4) : (1 | 2 | 4);
   mc.fp4_act = moe_fp4;
+  const bool use_dmr = !fuses && p.moe_at == 0 && !moe_fp4 && dsk::moe_down_p24a_dmr_can(ch, M, Q, &mc.hq_perm);
   if (rep_moe_opt) {
     mc.tile_rows = 32;
     if (!dp_sh && !ll) mc.side = p.cs;  // overlap shared expert with k_moe_bucket + up wave-tail on idle p.cs
@@ -1232,6 +1240,10 @@ void Model::Impl::ffn_p(int L, int M) {
                         c * scols, scols, p.sub, kDim, p.moe_bf16rs, p.cs, pf_rsb()[1]);
       CUDA_CHECK(cudaEventRecord(p.ev_rs_done[c & 1], p.cs));
     }
+  } else if (use_dmr) {
+    if (!dsk::moe_down_p24a_dmr(ch, p.moe_ws, M, kExperts, Q, w.moe, p.sub, kDim,
+                                dp_sh ? p.sh_sub : nullptr, st, p.cs, pf_rsb()[1], mc.hq_perm))
+      die("ffn_p: moe_down_p24a_dmr unexpectedly declined");
   } else if (use_fuse_bf16rs) {
     // Wave 8B: small-M fused MoE (incremental turns + CED replay) in fstrips + BF16-wire RS straight to p.sub
     const int scols = kDim / fstrips;
