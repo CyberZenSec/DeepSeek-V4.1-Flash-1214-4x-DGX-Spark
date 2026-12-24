@@ -267,15 +267,30 @@ case "$PROFILE" in
     )
     ;;
   lossless)
+    # Strictly 0-ULP batch-invariant lossless (Mia v1.9.1 DSGB10_BATCH_EXACT=1 + exact wide/norm/head/attn + solo prefill)
     test -f "$CF_MLP_LOSSLESS_FILE" || { echo "ERROR: Missing $CF_MLP_LOSSLESS_FILE"; exit 1; }
+    [ -z "$ENV_NON_BOS_GUARD" ] && NON_BOS_GUARD=0
     ARGS+=(
       "--setenv" "DSGB10_CF_MLP=$CF_MLP_LOSSLESS_FILE"
+      "--setenv" "DSGB10_WIDE=64"
       "--setenv" "DSGB10_WIDE_COST=24,2.2,57,1.1"
       "--setenv" "DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32"
       "--setenv" "DSGB10_PF_ATTN32=1"
       "--setenv" "DSGB10_PF_MOE_AT=0"
+      "--prefill-rows" "16384"
+      "--setenv" "DSGB10_PF_RSB=32,8,8"
+      "--setenv" "DSGB10_PF_AG_SLICES=2"
+      "--setenv" "DSGB10_PF_WOA_FP8=0"
+      "--setenv" "DSGB10_BATCH_PREFILL=0,4"
       "--setenv" "DSGB10_DRAFT_DYN=5"
       "--setenv" "DSGB10_WIDE_BF16RS=0"
+      "--setenv" "DSGB10_WIDE_CERT=0"
+      "--setenv" "DSGB10_HEAD_GEMM=0"
+      "--setenv" "DSGB10_WIDE_ATTN_SPLITS=0"
+      "--setenv" "DSGB10_NORM_EXACT=1"
+      "--setenv" "DSGB10_WIDE_EXACT=95"
+      "--setenv" "DSGB10_WIDE_EXACT_MT=2"
+      "--setenv" "DSGB10_BATCH_EXACT=1"
     )
     ;;
   *)

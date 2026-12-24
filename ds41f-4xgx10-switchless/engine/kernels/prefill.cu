@@ -2064,9 +2064,49 @@ __global__ void __launch_bounds__(256) k_moe_combine_rs(comm::DevChannel ch, Com
     return make_uint4(pack_bf16x2(s[0], s[1]), pack_bf16x2(s[2], s[3]),
                       pack_bf16x2(s[4], s[5]), pack_bf16x2(s[6], s[7]));
   };
+  auto sums8_f32 = [&](int m, int col, uint4& o0, uint4& o1) {
+    float s[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (m < a.M) {
+      int pos[kTopK];
+#pragma unroll
+      for (int k = 0; k < kTopK; ++k) pos[k] = __ldg(a.pos_srt + m * kTopK + k);
+      uint4 v[kTopK];
+#pragma unroll
+      for (int k = 0; k < kTopK; ++k) v[k] = __ldcs(reinterpret_cast<const uint4*>(a.dout + (size_t)pos[k] * kDimP + col));
+#pragma unroll
+      for (int k = 0; k < kTopK; ++k) {
+        s[0] += bf16_lo(v[k].x), s[1] += bf16_hi(v[k].x), s[2] += bf16_lo(v[k].y), s[3] += bf16_hi(v[k].y);
+        s[4] += bf16_lo(v[k].z), s[5] += bf16_hi(v[k].z), s[6] += bf16_lo(v[k].w), s[7] += bf16_hi(v[k].w);
+      }
+      if (a.shout) {
+        const uint4 sv = __ldcs(reinterpret_cast<const uint4*>(a.shout + (size_t)m * kDimP + col));
+        s[0] += bf16_lo(sv.x), s[1] += bf16_hi(sv.x), s[2] += bf16_lo(sv.y), s[3] += bf16_hi(sv.y);
+        s[4] += bf16_lo(sv.z), s[5] += bf16_hi(sv.z), s[6] += bf16_lo(sv.w), s[7] += bf16_hi(sv.w);
+      }
+    }
+    o0 = make_uint4(__float_as_uint(s[0]), __float_as_uint(s[1]), __float_as_uint(s[2]), __float_as_uint(s[3]));
+    o1 = make_uint4(__float_as_uint(s[4]), __float_as_uint(s[5]), __float_as_uint(s[6]), __float_as_uint(s[7]));
+  };
   auto copy = [&](size_t i, uint64_t s) {
     const uint32_t pl = len(i) / 16;
     uint4* sb = (uint4*)comm::send_buf(ch, s);
+    if constexpr (!kBf16Wire) {
+      if ((pl & 1u) == 0 && (((i * piece) / 4) & 7u) == 0) {
+        const uint32_t pl2 = pl >> 1;
+        for (uint32_t j2 = t0; j2 < pl2; j2 += stride) {
+          const size_t e = (i * piece + (size_t)j2 * 32) / 4;
+          const int r = (int)(e / a.cols), col = a.c0 + (int)(e % a.cols);
+#pragma unroll 1
+          for (int k = 0; k < 4; k++) {
+            uint4 o0, o1;
+            sums8_f32(k * a.rq + r, col, o0, o1);
+            sb[(size_t)k * pl + 2 * j2] = o0;
+            sb[(size_t)k * pl + 2 * j2 + 1] = o1;
+          }
+        }
+        return;
+      }
+    }
     for (uint32_t j = t0; j < pl; j += stride) {
       const size_t e = (i * piece + (size_t)j * 16) / kElemB;
       const int r = (int)(e / a.cols), col = a.c0 + (int)(e % a.cols);

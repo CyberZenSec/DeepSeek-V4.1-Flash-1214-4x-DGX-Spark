@@ -556,10 +556,13 @@ uint64_t run_id(const Args& a) {
   const int64_t o[] = {a.max_ctx, a.exact, a.spec, a.draft_fp8, a.prefill_rows, a.small_rows, a.snap_every,
                        a.no_engram, a.layers, a.first, (int64_t)a.ring_cap, a.draft_head4, a.draft_markov8};
   h = keepfile::fnv(o, sizeof o, h);
-  // Hash opt-in DSGB10_NON_BOS_GUARD only when enabled so existing kept KV state stays compatible when off.
-  if (const char* v = std::getenv("DSGB10_NON_BOS_GUARD"); v && std::atoi(v) != 0) {
-    static constexpr char k[] = "DSGB10_NON_BOS_GUARD=1";
-    h = keepfile::fnv(k, sizeof k - 1, h);
+  // Hash opt-in computation-affecting env vars so kept KV state never cross-contaminates balanced vs 0-ULP lossless.
+  for (const char* name : {"DSGB10_NON_BOS_GUARD", "DSGB10_BATCH_EXACT", "DSGB10_OEA",
+                           "DSGB10_PF_DENSE_FP4", "DSGB10_PF_MOE_FP4", "DSGB10_PF_WOA_FP8"}) {
+    if (const char* v = std::getenv(name); v && *v && std::strcmp(v, "0") != 0) {
+      std::string kv = std::string(name) + "=" + v;
+      h = keepfile::fnv(kv.data(), kv.size(), h);
+    }
   }
   return h;
 }
@@ -788,14 +791,21 @@ int main(int argc, char** argv) {
     size_t dfree = 0, dtotal = 0;
     CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
     const size_t avail = mem_available(), margin = (size_t)(a.session_margin_gib * gib);
+    // On unified-memory GPUs (GB10, cudaDevAttrIntegrated == 1), cudaMemGetInfo() ignores reclaimable page cache.
+    int dev = 0, integrated = 0;
+    const size_t eff_dfree =
+        (cudaGetDevice(&dev) == cudaSuccess &&
+         cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess && integrated)
+            ? std::min(dtotal, std::max(dfree, avail))
+            : dfree;
     const size_t cache_total = a.no_engram ? 0 : (size_t)a.engram_cache_mib << 20;
     // A prefaulted Engram cache is already committed and already subtracted from MemAvailable.
     const size_t cache = (a.no_engram || a.engram_prefault) ? 0 : cache_total;
     std::string attic_why;
     const uint64_t attic_avail = model::attic::probe_largest(&attic_why);
     const uint64_t mine[4] = {
-        dfree, avail,
-        std::min(dfree > margin ? dfree - margin : 0, avail > margin + cache ? avail - margin - cache : 0),
+        eff_dfree, avail,
+        std::min(eff_dfree > margin ? eff_dfree - margin : 0, avail > margin + cache ? avail - margin - cache : 0),
         attic_avail};
     uint64_t all[4][4];
     ring.allgather_host(mine, all, sizeof mine);

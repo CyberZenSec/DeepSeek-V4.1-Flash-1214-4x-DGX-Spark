@@ -196,9 +196,13 @@ int ar_bulk_min(int attn) {
 // 95 = the whole exact wide body, fast. DSGB10_WIDE_EXACT_GQ (0, 2, 4): moe_rows' groups a pass.
 // copy drafts: with DSGB10_EXACT_SOLO (exact_solo(), below) only inside the solo bodies (g_xbody): every other step keeps
 // the kernels of before.
+bool batch_exact() {
+  static const bool v = getenv("DSGB10_BATCH_EXACT") && atoi(getenv("DSGB10_BATCH_EXACT")) != 0;
+  return v;
+}
 int wide_exact() {
   static const int v = getenv("DSGB10_WIDE_EXACT") ? atoi(getenv("DSGB10_WIDE_EXACT")) : 0;
-  return exact_solo() && !g_xbody ? 0 : v;
+  return (!batch_exact() && exact_solo() && !g_xbody) ? 0 : v;
 }
 int wide_gq() {
   static const int v = getenv("DSGB10_WIDE_EXACT_GQ") ? atoi(getenv("DSGB10_WIDE_EXACT_GQ")) : 0;
@@ -228,7 +232,8 @@ int target_mt2() {
 // its norm, and the fused order costs it about 2 % (64 CTAs of 256 threads instead of 640).
 int norm_nt(const dsk::GemvCfg& c, int R) {
   static const bool on = getenv("DSGB10_NORM_EXACT") && atoi(getenv("DSGB10_NORM_EXACT"));
-  if (exact_solo() && !g_xbody) return 0;  // copy drafts: the solo bodies only
+  // copy drafts: a plain wide step keeps D / 8 (solo bodies only); 9..16-row steps and batch_exact wide steps keep fused order
+  if (!batch_exact() && exact_solo() && !g_xbody && R > kDecodeRows) return 0;
   return on && (R <= kDecodeRows || wide_exact()) ? 32 * c.wn * c.wk : 0;
 }
 // exact: DSGB10_R16_EXACT=bits runs parts of a 9..16-row step through the kernels of a step of at most 8 rows, in two
@@ -1395,7 +1400,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   const int sp_max = 2 + kmax / 64;
   static const int wide_sp = getenv("DSGB10_WIDE_ATTN_SPLITS") ? atoi(getenv("DSGB10_WIDE_ATTN_SPLITS")) : 1;
   // 8-warp attn_wide_kernel (splits=1) saturates all 48 SMs from R=17 (272+ CTAs) and eliminates attn_combine
-  const int attn_sp = (R > kDecodeRows && wide_sp > 0) ? 1 : sp_max;
+  const int attn_sp = (R > kDecodeRows && wide_sp > 0 && !(batch_exact() && wx)) ? 1 : sp_max;
   static const bool wide_woa_fp8 = getenv("DSGB10_WIDE_WOA_FP8") && atoi(getenv("DSGB10_WIDE_WOA_FP8")) != 0;
   const bool wfp4_ok = wide_fp4_layer(L);
   const bool use_wide_woa4 = wide && (wide_fp4 & 16) && wfp4_ok && w.woa_4 && w.wob_4;
@@ -3552,12 +3557,13 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
   // wide64: DSGB10_HEADG (default on; 0: off) runs a wide step's head in one read of the weights (the coded-head
   // GEMM, dsk::gemv_bf16_norm_rows: the same bits as the 16-row groups below)
   static const bool headg = !getenv("DSGB10_HEADG") || atoi(getenv("DSGB10_HEADG")) != 0;
+  const bool exact_wide_head = detail::g_xbody || (batch_exact() && wide_exact() != 0);
   if (cert_cap) cert_head(R);  // stack4: a certified body of the one-session spec graph
-  else if (R > kDecodeRows && R <= kMaxRows && cert.on && cert.wide && head_coded && !dumps && !(flags & kFlagLogits) && !detail::g_xbody)
+  else if (R > kDecodeRows && R <= kMaxRows && cert.on && cert.wide && head_coded && !dumps && !(flags & kFlagLogits) && !exact_wide_head)
     cert_head_wide(R);  // Wave 1F/4B: Wide CERT=2 exact 2D-masked LM-head pruning (R=17..640)
   else if (R > kDecodeRows && headg) {
     static const bool head_gemm = !getenv("DSGB10_HEAD_GEMM") || atoi(getenv("DSGB10_HEAD_GEMM")) != 0;
-    if (head_gemm && head_coded && !dumps && !detail::g_xbody && R >= 32 && R <= kMaxRows) {
+    if (head_gemm && head_coded && !dumps && !exact_wide_head && R >= 32 && R <= kMaxRows) {
       if (R >= 192) {
         dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 0);
         k_cert_bf16x_dense64<<<dim3((R + 127) / 128, kVocabPart / 64), 256, 0, st>>>(

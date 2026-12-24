@@ -845,12 +845,13 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       }
       if (pr) prof_rec(p, Prefill::kPrAttnBnd, st);
       const bool fp4_ffn = p.moe_fp4 && p.moe_at > 0 && !dsk::moe_prefill_fuses(M) && L < 20;
+      const bool fp8_ffn = !fp4_ffn && !dsk::moe_prefill_fuses(M) && L < 20;
       static const bool ag_split_a = [] {
         const char* e = std::getenv("DSGB10_PF_AG_SPLIT");
         return !e || std::atoi(e) != 0;
       }();
-      const bool can_slice = fp4_ffn && p.dp_sh && ag_split_a && !ll && !(opt.wave_probe >> L & 1) &&
-                             g.sh_w1_4 && g.sh_w3_4 && g.sh_w2_4;
+      const bool can_slice = ((fp4_ffn && g.sh_w1_4 && g.sh_w3_4 && g.sh_w2_4) || fp8_ffn) &&
+                             p.dp_sh && ag_split_a && !ll && !(opt.wave_probe >> L & 1);
       const int ag_s = can_slice ? pf_ag_slices(Q) : 1;
       p.ag_slices = ag_s;
       if (ag_s > 1) {
@@ -872,8 +873,13 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
             b.fn_parts = w.p_hcfn[1], b.scale = w.hc_scale[1], b.base = w.hc_base[1];
             b.norm_w = U(w.ffn_norm);
             b.x_out = U(p.y + (size_t)off * kDim);
-            b.xq4 = p.yq4 + qoff * (kDim / 2);
-            b.xs4 = p.ys4 + qoff * (kDim / 32);
+            if (fp4_ffn) {
+              b.xq4 = p.yq4 + qoff * (kDim / 2);
+              b.xs4 = p.ys4 + qoff * (kDim / 32);
+            } else {
+              b.xq = p.yq + qoff * kDim;
+              b.xs = p.ys + qoff * (kDim / 32);
+            }
             b.pre_out = p.pm + (size_t)off * kHc;
             b.post_out = p.f_post + (size_t)off * kHc;
             b.comb_out = p.f_comb + (size_t)off * kHc * kHc;
@@ -883,8 +889,10 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
           cs_after(p, st, s);
           const size_t dst_off = (size_t)s * kRanks * qs;
           const comm::AgSeg ag_sl[2] = {
-              {p.yq4 + qoff * (kDim / 2), p.yq4 + dst_off * (kDim / 2), (size_t)qs * (kDim / 2)},
-              {p.ys4 + qoff * (kDim / 32), p.ys4 + dst_off * (kDim / 32), (size_t)qs * (kDim / 32)}};
+              fp4_ffn ? comm::AgSeg{p.yq4 + qoff * (kDim / 2), p.yq4 + dst_off * (kDim / 2), (size_t)qs * (kDim / 2)}
+                      : comm::AgSeg{p.yq + qoff * kDim, p.yq + dst_off * kDim, (size_t)qs * kDim},
+              fp4_ffn ? comm::AgSeg{p.ys4 + qoff * (kDim / 32), p.ys4 + dst_off * (kDim / 32), (size_t)qs * (kDim / 32)}
+                      : comm::AgSeg{p.ys + qoff * (kDim / 32), p.ys + dst_off * (kDim / 32), (size_t)qs * (kDim / 32)}};
           comm::allgather_multi(pf_ag_ch(ch), ag_sl, 2, p.cs, pf_rsb()[3]);
         }
       } else {
@@ -892,12 +900,13 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       }
     } else {
       const bool fp4_ffn = p.moe_fp4 && p.moe_at > 0 && !dsk::moe_prefill_fuses(M) && L < 20;
+      const bool fp8_ffn = !fp4_ffn && !dsk::moe_prefill_fuses(M) && L < 20;
       static const bool ag_split_a = [] {
         const char* e = std::getenv("DSGB10_PF_AG_SPLIT");
         return !e || std::atoi(e) != 0;
       }();
-      const bool can_slice = fp4_ffn && p.dp_sh && ag_split_a && !ll && !(opt.wave_probe >> L & 1) &&
-                             g.sh_w1_4 && g.sh_w3_4 && g.sh_w2_4;
+      const bool can_slice = ((fp4_ffn && g.sh_w1_4 && g.sh_w3_4 && g.sh_w2_4) || fp8_ffn) &&
+                             p.dp_sh && ag_split_a && !ll && !(opt.wave_probe >> L & 1);
       const int ag_s = can_slice ? pf_ag_slices(Q) : 1;
       p.ag_slices = ag_s;
       if (ag_s > 1) {
@@ -907,8 +916,10 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
           const size_t dst_off = (size_t)s * kRanks * qs;
           cs_after(p, st, s);
           const comm::AgSeg ag_sl[2] = {
-              {p.yq4 + qoff * (kDim / 2), p.yq4 + dst_off * (kDim / 2), (size_t)qs * (kDim / 2)},
-              {p.ys4 + qoff * (kDim / 32), p.ys4 + dst_off * (kDim / 32), (size_t)qs * (kDim / 32)}};
+              fp4_ffn ? comm::AgSeg{p.yq4 + qoff * (kDim / 2), p.yq4 + dst_off * (kDim / 2), (size_t)qs * (kDim / 2)}
+                      : comm::AgSeg{p.yq + qoff * kDim, p.yq + dst_off * kDim, (size_t)qs * kDim},
+              fp4_ffn ? comm::AgSeg{p.ys4 + qoff * (kDim / 32), p.ys4 + dst_off * (kDim / 32), (size_t)qs * (kDim / 32)}
+                      : comm::AgSeg{p.ys + qoff * (kDim / 32), p.ys + dst_off * (kDim / 32), (size_t)qs * (kDim / 32)}};
           comm::allgather_multi(pf_ag_ch(ch), ag_sl, 2, p.cs, pf_rsb()[3]);
         }
       }
@@ -1079,7 +1090,7 @@ void Model::Impl::ffn_p(int L, int M) {
   const bool rep_moe_opt = rep_moe_env && fuses && !moe_fp4 && M <= 256;
   const int ag_s = p.ag_slices;
   p.ag_slices = 1;
-  const bool early_ag = (ag_s == 1) && (((dp_sh && had_fp4) || (!dp_sh && rep_moe_opt)) && ag_split);
+  const bool early_ag = (ag_s == 1) && (((dp_sh && (had_fp4 || (!moe_fp4 && p.dp_attn && L < 20))) || (!dp_sh && rep_moe_opt)) && ag_split);
   const comm::AgSeg ag[4] = {
       moe_fp4 ? comm::AgSeg{p.yq4 + (size_t)r0 * (kDim / 2), p.yq4, (size_t)Q * (kDim / 2)}
               : comm::AgSeg{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
@@ -1145,6 +1156,21 @@ void Model::Impl::ffn_p(int L, int M) {
                                   g.sh_w1_4, g.sh_s1_4, g.sh_w3_4, g.sh_s3_4, kRanks * kInterPart, kDim,
                                   p.shq_dp, p.shs_dp, st);
           dsk::gemm_mxf4_k64_p(p.shq_dp, p.shs_dp, n, g.sh_w2_4, g.sh_s2_4, kDim, kRanks * kInterPart, p.sh_sub, st);
+        }
+      } else if (ag_s > 1) {
+        const int qs = Q / ag_s;
+        for (int s = 0; s < ag_s; ++s) {
+          const int off = s * qs;
+          const int ns = std::max(0, std::min(qs, n - off));
+          if (ns <= 0) continue;
+          const size_t qoff = ((size_t)s * kRanks + rank) * qs;
+          dsk::gemm_fp8_swiglu_p(p.yq + qoff * kDim, p.ys + qoff * (kDim / 32), ns, g.sh_w1, g.sh_s1, g.sh_w3,
+                                 g.sh_s3, kRanks * kInterPart, kDim,
+                                 p.shq_dp + (size_t)off * (kRanks * kInterPart),
+                                 p.shs_dp + (size_t)off * (kRanks * kInterPart / 32), st);
+          const dsk::Fp8Seg sh2{g.sh_w2, g.sh_s2, p.sh_sub + (size_t)off * kDim, kDim};
+          dsk::gemm_fp8_p(p.shq_dp + (size_t)off * (kRanks * kInterPart),
+                          p.shs_dp + (size_t)off * (kRanks * kInterPart / 32), ns, &sh2, 1, kRanks * kInterPart, st);
         }
       } else {
         dsk::gemm_fp8_swiglu_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.sh_w1, g.sh_s1, g.sh_w3,
