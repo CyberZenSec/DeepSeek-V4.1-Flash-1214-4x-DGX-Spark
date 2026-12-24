@@ -284,6 +284,7 @@ case "$PROFILE" in
       "--setenv" "DSGB10_PF_MOE_AT=0"
       "--setenv" "DSGB10_PF_W2_DMR=1"
       "--setenv" "DSGB10_PF_LDSM_A=1"
+      "--setenv" "DSGB10_PF_PAIRED=1"
       "--setenv" "DSGB10_PF_DMR_RSB=1"
       "--ring-cap" "16777216"
       "--prefill-rows" "16384"

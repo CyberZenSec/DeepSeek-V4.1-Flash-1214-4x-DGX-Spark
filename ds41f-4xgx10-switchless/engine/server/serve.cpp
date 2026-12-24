@@ -2058,10 +2058,12 @@ class Server {
     // the rows of the chunk at `at`: prefill_rows, or il.rows while a paused request could decode in the gaps
     // PR #21: allow adaptive chunking when all image spans are already covered by the restored KV prefix (!clear_imgs).
     const bool adapt = gaps_on && il.rows > 0 && il.rows < o_.prefill_rows && !clear_imgs;
+    const int max_chunk =
+        (!clear_imgs && ced && !(h.flags & fe::kFlagLoop)) ? m_.prefill_paired_rows() : o_.prefill_rows;
     auto chunk_rows = [&](int at) {
       const int rem = n - tail - at;
       if (rem <= 0) return n - at;
-      if (!adapt || !can_gap()) return std::min(o_.prefill_rows, rem);
+      if (!adapt || !can_gap()) return std::min(max_chunk, rem);
       if (rem <= o_.prefill_rows && rem - il.rows <= o_.small_rows) return rem;  // no chunk of a few rows after it
       const int R = std::min(il.rows, rem);
       return rem - R > 0 && rem - R <= o_.small_rows ? rem - o_.small_rows - 1 : R;  // nor here

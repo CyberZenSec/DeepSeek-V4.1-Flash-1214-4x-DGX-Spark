@@ -107,10 +107,14 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.f_comb = dalloc<float>((size_t)Q * kHc * kHc);
   p.ysum = dalloc<float>((size_t)q_rows(mf) * kDim);
   p.gl = dalloc<float>((size_t)Q * kExperts);
-  p.rwts = dalloc<float>((size_t)M4 * kTopK);
+  static const bool want_paired =
+      std::getenv("DSGB10_PF_PAIRED") && std::atoi(std::getenv("DSGB10_PF_PAIRED")) != 0;
+  const bool alloc_paired = want_paired && M >= 8192 && p.dp_attn && p.dp_sh;
+  const size_t pair_mult = alloc_paired ? 2u : 1u;
+  p.rwts = dalloc<float>(pair_mult * (size_t)M4 * kTopK);
   p.ymoe = dalloc<float>((size_t)4 * q_rows(mf) * kDim);
-  p.yq = dalloc<uint8_t>((size_t)M4 * kDim);
-  p.ys = dalloc<uint8_t>((size_t)M4 * kDim / 32);
+  p.yq = dalloc<uint8_t>(pair_mult * (size_t)M4 * kDim);
+  p.ys = dalloc<uint8_t>(pair_mult * (size_t)M4 * kDim / 32);
   if (p.moe_fp4) {
     p.yq4 = dalloc<uint8_t>((size_t)M4 * (kDim / 2));
     p.ys4 = dalloc<uint8_t>((size_t)M4 * (kDim / 32));
@@ -129,7 +133,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.pb_pre_d = dalloc<int>(4 * ops::kMaxSess);
   p.pb_win_lo_d = dalloc<int>(M4);
   p.pb_meta_h = halloc<int>(11 * M4 + 6 * ops::kMaxSess);
-  p.ridx = dalloc<int>((size_t)M4 * kTopK);
+  p.ridx = dalloc<int>(pair_mult * (size_t)M4 * kTopK);
   p.counters = dalloc<int>(Q);
   p.pool = dalloc<int>((size_t)Q * kPoolBlocks);
   // Keep p.keys dedicated: Wave 12 prefill_batch stores main_hidden across L=37..39 until accept_wide.
@@ -228,6 +232,23 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     CUDA_CHECK(cudaEventCreateWithFlags(&p.ev_cs, cudaEventDisableTiming));
   }
   p.tok_h = halloc<int32_t>(M);
+  if (alloc_paired) {
+    p.p2_x = dalloc<bf16>((size_t)Q * kHcDim);
+    p.p2_mid = dalloc<bf16>((size_t)Q * kHcDim);
+    p.p2_y = dalloc<bf16>((size_t)Q * kDim);
+    p.p2_sh_sub = dalloc<bf16>((size_t)Q * kDim);
+    p.p2_topk = dalloc<int>((size_t)Q * kIdxTopk);
+    p.p2_tok_h = halloc<int32_t>(M);
+    p.p2_a_pre = dalloc<float>((size_t)Q * kHc);
+    p.p2_a_post = dalloc<float>((size_t)Q * kHc);
+    p.p2_a_comb = dalloc<float>((size_t)Q * kHc * kHc);
+    p.p2_pm = dalloc<float>((size_t)Q * kHc);
+    p.p2_f_post = dalloc<float>((size_t)Q * kHc);
+    p.p2_f_comb = dalloc<float>((size_t)Q * kHc * kHc);
+    p.paired = true;
+    if (rank == 0)
+      std::printf("rank 0: prefill paired 2-chunk W1/W3 (DSGB10_PF_PAIRED=1): max %d rows\n", 2 * M);
+  }
   p.ced_rows = dalloc<uint8_t>((size_t)kReplay * kCedRow);
   p.ced_gath = dalloc<uint8_t>((size_t)kRanks * kReplay * kCedRow);
   std::fill(p.ced_pos, p.ced_pos + kReplay, -1);
@@ -857,7 +878,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
         const char* e = std::getenv("DSGB10_PF_AG_SPLIT");
         return !e || std::atoi(e) != 0;
       }();
-      const bool can_slice = ((fp4_ffn && g.sh_w1_4 && g.sh_w3_4 && g.sh_w2_4) || fp8_ffn) &&
+      const bool can_slice = !p.in_paired && ((fp4_ffn && g.sh_w1_4 && g.sh_w3_4 && g.sh_w2_4) || fp8_ffn) &&
                              p.dp_sh && ag_split_a && !ll && !(opt.wave_probe >> L & 1);
       const int ag_s = can_slice ? pf_ag_slices(Q) : 1;
       p.ag_slices = ag_s;
@@ -1073,6 +1094,42 @@ static const int* pf_rsb() {
     b[0] = 1;
   }
   return b;
+}
+
+
+// Paired 2-chunk FFN front: router + early allgather(yq, ys) + allgather(ridx, rwts) overlapped with dp_sh -> p.sh_sub.
+void Model::Impl::ffn_front_paired_p(int L, int M, bool defer_join) {
+  NVTX_RANGE("ffn_front L%02d", L);
+  Prefill& p = *pf;
+  const LayerW& w = lw[L];
+  const PLayer& g = p.pl[L];
+  const int Q = p.rq, r0 = p.r0, n = p.n;
+  const comm::AgSeg ag[4] = {
+      {p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
+      {p.ys + (size_t)r0 * (kDim / 32), p.ys, (size_t)Q * (kDim / 32)},
+      {p.ridx + (size_t)r0 * kTopK, p.ridx, (size_t)Q * kTopK * 4},
+      {p.rwts + (size_t)r0 * kTopK, p.rwts, (size_t)Q * kTopK * 4},
+  };
+  cs_after(p, st, 2);
+  comm::allgather_multi(pf_ag_ch(ch), ag, 2, p.cs, pf_rsb()[3]);
+  if (n > 0) {
+    dsk::gemm_bf16_p(p.y, n, w.gate, kExperts, kDim, p.gl, st);
+    const float* gb = w.gate_bias_non_bos ? w.gate_bias_non_bos : w.gate_bias;
+    dsk::router_topk(p.gl, gb, n, kExperts, p.ridx + (size_t)r0 * kTopK, p.rwts + (size_t)r0 * kTopK,
+                     kRouteScale, st);
+    if (w.gate_bias_non_bos && p.a_cur + r0 == 0)
+      dsk::router_topk(p.gl, w.gate_bias, 1, kExperts, p.ridx + (size_t)r0 * kTopK, p.rwts + (size_t)r0 * kTopK,
+                       kRouteScale, st);
+  }
+  cs_after(p, st, 3);
+  comm::allgather_multi(pf_ag_ch(ch), ag + 2, 2, p.cs, pf_rsb()[3]);
+  if (n > 0) {
+    dsk::gemm_fp8_swiglu_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.sh_w1, g.sh_s1, g.sh_w3,
+                           g.sh_s3, kRanks * kInterPart, kDim, p.shq_dp, p.shs_dp, st);
+    const dsk::Fp8Seg sh2{g.sh_w2, g.sh_s2, p.sh_sub, kDim};
+    dsk::gemm_fp8_p(p.shq_dp, p.shs_dp, n, &sh2, 1, kRanks * kInterPart, st);
+  }
+  if (!defer_join) rs_join(p, st);
 }
 
 void Model::Impl::ffn_p(int L, int M) {
@@ -1558,6 +1615,200 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
 
 // ---- a chunk ---------------------------------------------------------------------------------------
 
+
+static int paired_split_m0(int M, int cap) {
+  if (M == 2 * cap) return cap;
+  int m0 = ((M / 2) / 64) * 64;
+  if (m0 > cap) m0 = (cap / 64) * 64;
+  if (m0 < 4096) m0 = 4096;
+  if (M - m0 > cap) m0 = ((M - cap + 63) / 64) * 64;
+  return m0;
+}
+
+uint64_t Model::Impl::prefill_paired(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snap_pos) {
+  NVTX_RANGE("chunk_paired a=%d M=%d%s", a, M, sp ? " sample" : "");
+  Prefill& p = *pf;
+  const int M0 = paired_split_m0(M, p.cap), M1 = M - M0;
+  const int a0 = a, a1 = a + M0;
+  const int Q0 = q_rows(M0), Q1 = q_rows(M1);
+  const int r0_0 = rank * Q0, n0 = std::max(0, std::min(Q0, M0 - r0_0));
+  const int r0_1 = rank * Q1, n1 = std::max(0, std::min(Q1, M1 - r0_1));
+  bool hq_perm0 = false, hq_perm1 = false;
+  const bool dmr0 = dsk::moe_down_p24a_dmr_can(ch, M0, Q0, &hq_perm0);
+  const bool dmr1 = dsk::moe_down_p24a_dmr_can(ch, M1, Q1, &hq_perm1);
+  const bool can_pair =
+      p.paired && p.dp_attn && p.dp_sh && p.moe_at == 0 && !p.moe_fp4 && img_span.empty() && opt.wave_probe == 0 &&
+      !(loop_depth >= 2 && loop_st.loaded) && M0 >= 4096 && M1 >= 4096 && M0 <= p.cap && M1 <= p.cap &&
+      (M0 % 64 == 0) && dmr0 && dmr1 && (hq_perm0 == hq_perm1) &&
+      dsk::moe_prefill_paired_fits(p.cap, M0, M1, kExperts);
+  if (!can_pair) {
+    std::vector<int> s0, s1;
+    for (int s : snap_pos) (s <= a1 ? s0 : s1).push_back(s);
+    prefill(a0, M0, nullptr, handle, s0, true);
+    return prefill(a1, M1, sp, handle, s1, true);
+  }
+  if (M < 1 || M > 2 * p.cap || a < 0 || a + M > slot_ctx_[cur_slot])
+    die("model: bad paired prefill [%d, +%d) in slot %d", a, M, cur_slot);
+  if ((int)hist.size() < a + M) die("model: paired prefill [%d, %d) with %zu tokens", a, a + M, hist.size());
+  if (sp && a + M < kReplay) die("model: paired CED prefill ending at %d", a + M);
+  drain();
+  dsk::prefill_tune_poll();
+
+  int set0 = -1;
+  for (int k = 0; k < 2; ++k)
+    if (p.e_pos0[k] == a0 && p.e_n[k] == M0) set0 = k;
+  if (set0 < 0) {
+    set0 = 1 - p.e_last;
+    prefill_engram(a0, M0, set0);
+  }
+  const int set1 = 1 - set0;
+  prefill_engram(a1, M1, set1);
+  p.e_last = set1;
+
+  std::vector<std::pair<int, uint8_t*>> snaps0, snaps1;
+  for (int s : snap_pos) {
+    if (s <= a || s > a + M || s < kSnapRows) die("model: snapshot at %d outside (%d, %d]", s, a, a + M);
+    uint8_t* b = state_snap_buf(handle, s);
+    if (b) (s <= a1 ? snaps0 : snaps1).emplace_back(s, b);
+  }
+
+  const int slot = (int)(n_steps % ops::kOutSlots);
+  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
+  CUDA_CHECK(cudaEventRecord(ev_pf[0], st));
+
+  bf16 *const x0 = p.x, *const mid0 = p.mid, *const y0 = p.y, *const sh0 = p.sh_sub;
+  float *const ap0 = p.a_pre, *const apo0 = p.a_post, *const ac0 = p.a_comb;
+  float *const pm0 = p.pm, *const fp0 = p.f_post, *const fc0 = p.f_comb;
+  uint8_t *const yq0 = p.yq, *const ys0 = p.ys;
+  int* const ridx0 = p.ridx;
+  float* const rwts0 = p.rwts;
+  int* tk0[kIdxSlots];
+  for (int i = 0; i < kIdxSlots; ++i) tk0[i] = p.topk[i];
+
+  auto use_half = [&](int c) {
+    if (c == 0) {
+      p.x = x0; p.mid = mid0; p.y = y0; p.sh_sub = sh0;
+      p.a_pre = ap0; p.a_post = apo0; p.a_comb = ac0;
+      p.pm = pm0; p.f_post = fp0; p.f_comb = fc0;
+      p.yq = yq0; p.ys = ys0; p.ridx = ridx0; p.rwts = rwts0;
+      for (int i = 0; i < kIdxSlots; ++i) p.topk[i] = tk0[i];
+      p.rq = Q0; p.r0 = r0_0; p.n = n0; p.a_cur = a0;
+    } else {
+      p.x = p.p2_x; p.mid = p.p2_mid; p.y = p.p2_y; p.sh_sub = p.p2_sh_sub;
+      p.a_pre = p.p2_a_pre; p.a_post = p.p2_a_post; p.a_comb = p.p2_a_comb;
+      p.pm = p.p2_pm; p.f_post = p.p2_f_post; p.f_comb = p.p2_f_comb;
+      p.yq = yq0 + (size_t)M0 * kDim;
+      p.ys = ys0 + (size_t)M0 * (kDim / 32);
+      p.ridx = ridx0 + (size_t)M0 * kTopK;
+      p.rwts = rwts0 + (size_t)M0 * kTopK;
+      for (int i = 0; i < kIdxSlots; ++i) p.topk[i] = p.p2_topk;
+      p.rq = Q1; p.r0 = r0_1; p.n = n1; p.a_cur = a1;
+    }
+  };
+
+  p.in_paired = true;
+
+  use_half(0);
+  for (int i = 0; i < M0; ++i) p.tok_h[i] = hist[a0 + i] < 0 ? 129264 : hist[a0 + i];
+  CUDA_CHECK(cudaMemcpyAsync(p.tok, p.tok_h, (size_t)M0 * 4, cudaMemcpyHostToDevice, st));
+  if (p.n > 0) ops::embed(embed, p.tok + p.r0, p.n, p.x, p.pm, st);
+
+  use_half(1);
+  for (int i = 0; i < M1; ++i) p.p2_tok_h[i] = hist[a1 + i] < 0 ? 129264 : hist[a1 + i];
+  CUDA_CHECK(cudaMemcpyAsync(p.tok, p.p2_tok_h, (size_t)M1 * 4, cudaMemcpyHostToDevice, st));
+  if (p.n > 0) ops::embed(embed, p.tok + p.r0, p.n, p.x, p.pm, st);
+
+  if (a != p.ced_end) std::fill(p.ced_pos, p.ced_pos + kReplay, -1);
+  p.ced_end = a + M;
+  loop_pass = 0;
+
+  for (int L = 0; L < 20; ++L) {
+    NVTX_RANGE("enc_pair L%02d", L);
+    const bool is_eng = engram_layer(L) && store;
+    const bool fresh = (L == 0) || is_eng;
+
+    use_half(0);
+    ops::iota(p.pos, a0, M0, st);
+    if (is_eng) engram_apply_p(L, M0, set0);
+    if (fresh && p.n > 0)
+      boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
+    attention_p(L, a0, M0, snaps0);
+    ffn_front_paired_p(L, M0, !is_eng);
+
+    use_half(1);
+    ops::iota(p.pos, a1, M1, st);
+    if (is_eng) engram_apply_p(L, M1, set1);
+    if (fresh && p.n > 0)
+      boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
+    attention_p(L, a1, M1, snaps1);
+    ffn_front_paired_p(L, M1);
+
+    const LayerW& w = lw[L];
+    dsk::moe_prefill_paired_up(yq0, ys0, M0, M1, ridx0, rwts0, kExperts, w.moe, p.moe_ws, st, hq_perm0);
+
+    const bool next_is_eng = (L + 1 < kLayers) && engram_layer(L + 1) && store;
+    const int nL = (L + 1 < kLayers && !next_is_eng) ? L + 1 : -1;
+
+    use_half(0);
+    if (!dsk::moe_down_p24a_dmr_paired(ch, p.moe_ws, M0, M1, 0, kExperts, Q0, w.moe, p.sub, kDim, p.sh_sub, st,
+                                       p.cs, pf_rsb()[1], hq_perm0))
+      die("prefill_paired: dmr(C0) declined");
+    if (p.n > 0) boundary_p(p.n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, p.x, nL, 0, p.a_pre, p.a_post, p.a_comb);
+
+    use_half(1);
+    if (!dsk::moe_down_p24a_dmr_paired(ch, p.moe_ws, M0, M1, 1, kExperts, Q1, w.moe, p.sub, kDim, p.sh_sub, st,
+                                       p.cs, pf_rsb()[1], hq_perm1))
+      die("prefill_paired: dmr(C1) declined");
+    if (p.n > 0) boundary_p(p.n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, p.x, nL, 0, p.a_pre, p.a_post, p.a_comb);
+  }
+
+  p.e_pos0[0] = p.e_pos0[1] = -1;
+  CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
+
+  use_half(0);
+  ops::iota(p.pos, a0, M0, st);
+  ced_project(M0);
+  ced_keep(a0, M0);
+
+  use_half(1);
+  ops::iota(p.pos, a1, M1, st);
+  ced_project(M1);
+  ced_keep(a1, M1);
+
+  use_half(0);
+  p.in_paired = false;
+
+  if (sp) {
+    std::vector<std::pair<int, uint8_t*>> at_end;
+    for (const auto& sn : snaps1)
+      if (sn.first == a + M) at_end.push_back(sn);
+    ced_replay(a + M, at_end);
+  }
+  CUDA_CHECK(cudaEventRecord(ev_pf[2], st));
+
+  const int Mh = kReplay;
+  uint64_t n = ~0ull;
+  if (sp) {
+    NVTX_RANGE("head");
+    comm::allgather(ch, p.yraw + (size_t)std::max(p.n - 1, 0) * kDim, p.gath, (size_t)kDim * 2, st);
+    const bf16* last = reinterpret_cast<const bf16*>(p.gath) + (size_t)((Mh - 1) / p.rq) * kDim;
+    n = n_steps;
+    if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
+    const int32_t t = hist[a + M - 1] < 0 ? 129264 : hist[a + M - 1];
+    next_in(n, 1, a + M - 1, &t, *sp);
+    ops::step_in(in_h, in_ctr, fb, in_d, st);
+    if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
+    else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, nullptr, kDecodeRows, dsml_state);
+    n_steps = n + 1;
+  }
+  CUDA_CHECK(cudaEventRecord(ev_pf[3], st));
+  if (spec) spec_prefill_accept(a, M, handle, snap_pos, true, sp);
+  CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
+  CUDA_CHECK(cudaEventRecord(ev_pf[4], st));
+  return n;
+}
+
 uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snap_pos,
                               bool ced) {
   NVTX_RANGE("chunk a=%d M=%d%s%s", a, M, ced ? " ced" : "", sp ? " sample" : "");
@@ -1565,6 +1816,8 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   dsk::l2pf_tune_poll();  // DSGB10_L2PF=@FILE
   prefill_alloc();
   Prefill& p = *pf;
+  if (M > p.cap && M <= 2 * p.cap && p.paired && ced)
+    return prefill_paired(a, M, sp, handle, snap_pos);
   if (M < 1 || M > p.cap || a < 0 || a + M > slot_ctx_[cur_slot]) die("model: bad prefill [%d, +%d) in slot %d", a, M, cur_slot);
   if ((int)hist.size() < a + M) die("model: prefill [%d, %d) with %zu tokens", a, a + M, hist.size());
   if (opt.first_layer != 0 || opt.n_layers != kLayers) die("model: prefill runs the whole model");
@@ -2355,6 +2608,7 @@ size_t Model::prefill_init(comm::Ring& ring) {
 void Model::prefill_lookup(int a, int M) {
   d_->prefill_alloc();
   Prefill& p = *d_->pf;
+  if (p.paired) return;
   // not the set of the chunk in flight; the other one's chunk has finished (prefill() drains first)
   d_->prefill_engram(a, M, 1 - p.e_last);
 }
@@ -2364,6 +2618,9 @@ uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std:
 }
 
 int Model::prefill_cap() const { return d_->pf ? d_->pf->cap : d_->opt.prefill_rows; }
+int Model::prefill_paired_rows() const {
+  return (d_->pf && d_->pf->paired) ? 2 * d_->pf->cap : d_->opt.prefill_rows;
+}
 
 uint64_t Model::prefill_batch(int N, const int* slots, const int* lens, const int32_t* tokens, const Sampling* sp,
                               bool spec_accept, const int* pos0, bool ced) {

@@ -79,7 +79,13 @@ struct Prefill {
   int ag_slices = 1;          // Wave 4A: slice-major bndA->agF slices in flight for current layer (1, 2, or 4)
   int a_cur = 0;              // vision: the chunk's (or the replay's) first position
   // this rank's rows (row 0 = the chunk's row r0)
+  bool paired = false, in_paired = false;
   bf16 *x, *mid, *y, *yraw, *sub;
+  bf16 *p2_x = nullptr, *p2_mid = nullptr, *p2_y = nullptr, *p2_sh_sub = nullptr;
+  int* p2_topk = nullptr;
+  int32_t* p2_tok_h = nullptr;
+  float *p2_a_pre = nullptr, *p2_a_post = nullptr, *p2_a_comb = nullptr;
+  float *p2_pm = nullptr, *p2_f_post = nullptr, *p2_f_comb = nullptr;
   // the mixes: the attention's own (post, comb) and the FFN's pre (from x), the FFN's own and the next
   // attention's pre (from mid)
   float *a_pre, *a_post, *a_comb, *pm, *f_post, *f_comb;

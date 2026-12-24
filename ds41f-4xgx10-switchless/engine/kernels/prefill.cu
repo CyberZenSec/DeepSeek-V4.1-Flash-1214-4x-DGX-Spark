@@ -4235,6 +4235,118 @@ __global__ void __launch_bounds__(1024) k_rs_finish_bf16_all(comm::DevChannel ch
 }
 
 
+
+__global__ void __launch_bounds__(1024) k_moe_bucket_paired(const int* __restrict__ idx, int P0, int P1, int E,
+                                                            int* __restrict__ cnt0, int* __restrict__ cnt1,
+                                                            int* __restrict__ off_tot, int* __restrict__ off0,
+                                                            int* __restrict__ off1, int* __restrict__ cursor0,
+                                                            int* __restrict__ cursor1, int* __restrict__ ntiles) {
+  __shared__ int sc0[1024], sc1[1024], wsum[32];
+  const int e = threadIdx.x, lane = e & 31, warp = e >> 5;
+  sc0[e] = 0;
+  sc1[e] = 0;
+  if (e == 0) ntiles[1] = 0;
+  __syncthreads();
+  for (int i = e; i < P0; i += 1024) {
+    const int x = idx[i];
+    if (unsigned(x) >= unsigned(E)) continue;
+    const unsigned peers = __match_any_sync(__activemask(), x);
+    if (lane == __ffs(peers) - 1) atomicAdd(&sc0[x], __popc(peers));
+  }
+  const int Ptot = P0 + P1;
+  for (int i = P0 + e; i < Ptot; i += 1024) {
+    const int x = idx[i];
+    if (unsigned(x) >= unsigned(E)) continue;
+    const unsigned peers = __match_any_sync(__activemask(), x);
+    if (lane == __ffs(peers) - 1) atomicAdd(&sc1[x], __popc(peers));
+  }
+  __syncthreads();
+  const int c0 = sc0[e], c1 = sc1[e], c = c0 + c1;
+  int incl = c;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int u = __shfl_up_sync(0xffffffffu, incl, o);
+    if (lane >= o) incl += u;
+  }
+  if (lane == 31) wsum[warp] = incl;
+  __syncthreads();
+  if (warp == 0) {
+    int w = wsum[lane], wi = w;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int u = __shfl_up_sync(0xffffffffu, wi, o);
+      if (lane >= o) wi += u;
+    }
+    wsum[lane] = wi - w;
+  }
+  __syncthreads();
+  const int ex = incl - c + wsum[warp];
+  if (e < E) {
+    cnt0[e] = c0;
+    cnt1[e] = c1;
+    off_tot[e] = ex;
+    off0[e] = ex;
+    off1[e] = ex + c0;
+    cursor0[e] = 0;
+    cursor1[e] = 0;
+    if (e == E - 1) off_tot[E] = ex + c;
+  }
+}
+
+__global__ void __launch_bounds__(256) k_moe_scatter_paired(const int* __restrict__ idx, const float* __restrict__ wts,
+                                                            int P0, int Ptot, int E, const int* __restrict__ off_tot,
+                                                            const int* __restrict__ off0, const int* __restrict__ off1,
+                                                            int* __restrict__ cursor0, int* __restrict__ cursor1,
+                                                            int* __restrict__ ntiles, int* __restrict__ perm_tok,
+                                                            float* __restrict__ perm_w, int* __restrict__ pos_of) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x, lane = threadIdx.x & 31;
+  if (i >= Ptot) return;
+  const int e = idx[i];
+  if (unsigned(e) >= unsigned(E)) {
+    const int pos = off_tot[E] + atomicAdd(ntiles + 1, 1);
+    pos_of[i] = pos;
+    perm_tok[pos] = i / kTopK;
+    perm_w[pos] = 0.f;
+    return;
+  }
+  const int is_c1 = i >= P0 ? 1 : 0;
+  const int key = (e << 1) | is_c1;
+  const unsigned peers = __match_any_sync(__activemask(), key);
+  const int leader = __ffs(peers) - 1;
+  int* cur = is_c1 ? cursor1 : cursor0;
+  const int* off = is_c1 ? off1 : off0;
+  int pos = 0;
+  if (lane == leader) pos = atomicAdd(&cur[e], __popc(peers));
+  pos = off[e] + __shfl_sync(peers, pos, leader) + __popc(peers & ((1u << lane) - 1));
+  perm_tok[pos] = i / kTopK;
+  perm_w[pos] = wts[i];
+  pos_of[i] = pos;
+}
+
+__global__ void __launch_bounds__(256) k_moe_prep_p24a_sub(const int* __restrict__ off_sub,
+                                                           const int* __restrict__ cnt_sub, int E,
+                                                           const int* __restrict__ pos_srt_sub, int M,
+                                                           int4* __restrict__ tiles128, int* __restrict__ ntiles128,
+                                                           uint32_t* __restrict__ work_ctr,
+                                                           uint8_t* __restrict__ perm_slot, int n_ctrs) {
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    int nt = 0;
+    for (int e = 0; e < E; ++e) {
+      const int o0 = off_sub[e], cnt = cnt_sub[e];
+      for (int m0 = 0; m0 < cnt; m0 += 128) tiles128[nt++] = make_int4(e, o0 + m0, min(128, cnt - m0), cnt);
+    }
+    *ntiles128 = nt;
+    for (int i = 0; i < n_ctrs; ++i) work_ctr[i] = 0u;
+  }
+  if (tid < M) {
+    const int* pos = pos_srt_sub + tid * kTopK;
+#pragma unroll
+    for (int k = 0; k < kTopK; ++k) perm_slot[pos[k]] = (uint8_t)k;
+  }
+}
+
+
 }  // namespace
 
 void prefill_tune_env(int rank) {
@@ -4689,6 +4801,204 @@ bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int r
 
   fn<<<w2_ctas, 512, kDownP24aSmem, st>>>(a, tiles128, ntiles128, work_ctr, perm_slot, band, tickets, 0, kNBands, 1,
                                           tmW2, tmW2_tail, ch, band_done, rs_consumed, rq, 0, 1 /*discard_all*/, 0);
+  CUDA_CHECK(cudaGetLastError());
+
+  if (max_persist > 0) {
+    attr.accessPolicyWindow.num_bytes = 0;
+    cudaStreamSetAttribute(st, cudaStreamAttributeAccessPolicyWindow, &attr);
+  }
+  CUDA_CHECK(cudaStreamWaitEvent(st, ev_done, 0));
+  return true;
+}
+
+
+
+struct MoePairedWs {
+  int *cnt0, *cnt1, *off_tot, *off0, *off1, *cursor0, *cursor1, *ntiles;
+  int *perm_tok, *pos_of, *pos_srt;
+  float* perm_w;
+  uint8_t *hq, *hs;
+  uint8_t* dmr_scratch;
+  size_t dmr_scratch_bytes;
+  size_t bytes;
+};
+
+static MoePairedWs carve_paired(void* base, int M0, int M1, int E) {
+  const int Mtot = M0 + M1, Mmax = std::max(M0, M1);
+  const size_t Ptot = (size_t)Mtot * kTopK;
+  const size_t maxt128 = (size_t)E + (size_t)Mmax * kTopK / 128 + 1;
+  constexpr int kNBands = kDimP / kBandCols;
+  uint8_t* p = static_cast<uint8_t*>(base);
+  size_t o = 0;
+  auto take = [&](size_t b) {
+    uint8_t* r = p ? p + o : nullptr;
+    o += align256(b);
+    return r;
+  };
+  MoePairedWs w{};
+  w.cnt0 = reinterpret_cast<int*>(take((size_t)E * 4));
+  w.cnt1 = reinterpret_cast<int*>(take((size_t)E * 4));
+  w.off_tot = reinterpret_cast<int*>(take((size_t)(E + 1) * 4));
+  w.off0 = reinterpret_cast<int*>(take((size_t)E * 4));
+  w.off1 = reinterpret_cast<int*>(take((size_t)E * 4));
+  w.cursor0 = reinterpret_cast<int*>(take((size_t)E * 4));
+  w.cursor1 = reinterpret_cast<int*>(take((size_t)E * 4));
+  w.ntiles = reinterpret_cast<int*>(take(8));
+  w.perm_tok = reinterpret_cast<int*>(take(Ptot * 4));
+  w.pos_of = reinterpret_cast<int*>(take(Ptot * 4));
+  w.pos_srt = reinterpret_cast<int*>(take(Ptot * 4));
+  w.perm_w = reinterpret_cast<float*>(take(Ptot * 4));
+  w.hq = take(Ptot * kInterP);
+  w.hs = take(Ptot * kKB2P);
+  w.dmr_scratch_bytes = align256((size_t)Mmax * kBandCols * sizeof(float)) + align256((size_t)Mmax * 4) +
+                        align256(maxt128 * 16) + align256(4) + align256((size_t)(2 + 2 * kNBands) * 4) +
+                        align256(Ptot);
+  w.dmr_scratch = take(w.dmr_scratch_bytes);
+  w.bytes = o;
+  return w;
+}
+
+bool moe_prefill_paired_fits(int cap, int M0, int M1, int E) {
+  if (M0 < 2048 || M1 < 2048 || M0 > cap || M1 > cap || E < kTopK || E > 1024) return false;
+  return carve_paired(nullptr, M0, M1, E).bytes <= moe_prefill_workspace_bytes(cap, E);
+}
+
+void moe_prefill_paired_up(const uint8_t* xq, const uint8_t* xs, int M0, int M1, const int* idx, const float* wts,
+                           int E, const MoeWeights& w, void* ws, cudaStream_t st, bool hq_perm) {
+  const int Mtot = M0 + M1;
+  const int P0 = M0 * kTopK, P1 = M1 * kTopK, Ptot = Mtot * kTopK;
+  const MoePairedWs pw = carve_paired(ws, M0, M1, E);
+  const int l2 = g_tune.l2 >= 0 ? g_tune.l2 : 7;
+  const bool h = (l2 & 1) != 0, cs13 = w.c1.code && w.c3.code;
+
+  k_moe_bucket_paired<<<1, 1024, 0, st>>>(idx, P0, P1, E, pw.cnt0, pw.cnt1, pw.off_tot, pw.off0, pw.off1,
+                                          pw.cursor0, pw.cursor1, pw.ntiles);
+  CUDA_CHECK(cudaGetLastError());
+  k_moe_scatter_paired<<<(Ptot + 255) / 256, 256, 0, st>>>(idx, wts, P0, Ptot, E, pw.off_tot, pw.off0, pw.off1,
+                                                           pw.cursor0, pw.cursor1, pw.ntiles, pw.perm_tok, pw.perm_w,
+                                                           pw.pos_of);
+  CUDA_CHECK(cudaGetLastError());
+  k_moe_sortpos<<<(Mtot + 255) / 256, 256, 0, st>>>(idx, pw.pos_of, Mtot, pw.pos_srt);
+  CUDA_CHECK(cudaGetLastError());
+
+  MoePArgs a{xq, xs, idx, wts, Mtot, E, w, pw.cnt0, pw.off_tot, pw.cursor0, pw.ntiles, nullptr, pw.perm_tok,
+             pw.perm_w, pw.pos_of, pw.hq, pw.hs, nullptr, nullptr, nullptr, nullptr, 0, kColBlocks, l2, 0,
+             g_tune.upf >= 0 ? g_tune.upf : kUpPrefetch, 1, 0, 0};
+  MoePWs b{};
+  b.off = pw.off_tot;
+  launch_up_96x192(a, b, Mtot, E, h, cs13, hq_perm, st);
+}
+
+bool moe_down_p24a_dmr_paired(const comm::DevChannel& ch, void* ws, int M0, int M1, int part, int E, int rq,
+                              const MoeWeights& w, __nv_bfloat16* out, size_t ld_out, const __nv_bfloat16* sh_sub,
+                              cudaStream_t st, cudaStream_t cs, int rs_blocks, bool hq_perm) {
+  const int M = (part == 0) ? M0 : M1;
+  const int tok_base = (part == 0) ? 0 : M0;
+  if (!moe_down_p24a_dmr_can(ch, M, rq) || !ws || E < kTopK || E > 1024 || !out || ld_out < kDimP || ld_out % 4)
+    return false;
+
+  const MoePairedWs pw = carve_paired(ws, M0, M1, E);
+  const size_t P = (size_t)M * kTopK, Ptot = (size_t)(M0 + M1) * kTopK;
+  const size_t maxt128 = (size_t)E + P / 128 + 1;
+  constexpr int kNBands = kDimP / kBandCols;
+  uint8_t* ptr = pw.dmr_scratch;
+  size_t off = 0;
+  auto take = [&](size_t sz) {
+    uint8_t* r = ptr + off;
+    off += align256(sz);
+    return r;
+  };
+  const size_t band_bytes = (size_t)M * kBandCols * sizeof(float);
+  float* band = reinterpret_cast<float*>(take(band_bytes));
+  uint32_t* tickets = reinterpret_cast<uint32_t*>(take((size_t)M * 4));
+  int4* tiles128 = reinterpret_cast<int4*>(take(maxt128 * 16));
+  int* ntiles128 = reinterpret_cast<int*>(take(4));
+  uint32_t* ctrl = reinterpret_cast<uint32_t*>(take((size_t)(2 + 2 * kNBands) * 4));
+  uint32_t* work_ctr = ctrl;
+  uint32_t* band_done = ctrl + 1;
+  uint32_t* rs_arr = ctrl + 1 + kNBands;
+  uint32_t* rs_consumed = ctrl + 1 + 2 * kNBands;
+  uint8_t* perm_slot = take(Ptot);
+  if (off > pw.dmr_scratch_bytes) return false;
+
+  CUDA_CHECK(cudaMemsetAsync(tickets, 0, (size_t)M * 4, st));
+  const int* off_sub = (part == 0) ? pw.off0 : pw.off1;
+  const int* cnt_sub = (part == 0) ? pw.cnt0 : pw.cnt1;
+  const int* pos_srt_sub = (part == 0) ? pw.pos_srt : (pw.pos_srt + (size_t)M0 * kTopK);
+  k_moe_prep_p24a_sub<<<(M + 255) / 256, 256, 0, st>>>(off_sub, cnt_sub, E, pos_srt_sub, M, tiles128, ntiles128, ctrl,
+                                                       perm_slot, 2 + 2 * kNBands);
+  CUDA_CHECK(cudaGetLastError());
+
+  const int l2 = g_tune.l2 >= 0 ? g_tune.l2 : 7;
+  const bool h = (l2 & 1) != 0, cs_flag = w.c2.code != nullptr;
+  MoePArgs a{nullptr, nullptr, nullptr, nullptr, M, E, w, nullptr, nullptr, nullptr, nullptr, nullptr, pw.perm_tok,
+             pw.perm_w, pw.pos_of, pw.hq, pw.hs, nullptr, nullptr, nullptr, nullptr, 0, kColBlocks, l2, 0,
+             kUpPrefetch, 1, 0, 0};
+
+  static const bool pf_tma = !std::getenv("DSGB10_PF_TMA") || std::atoi(std::getenv("DSGB10_PF_TMA")) != 0;
+  CUtensorMap tmW2{}, tmW2_tail{};
+  const bool use_tma = pf_tma && get_l3_tmap(a.w.w2, E, 320, kP2P, 4u, 16u, tmW2);
+  using K = void (*)(MoePArgs, const int4*, const int*, uint32_t*, const uint8_t*, float*, uint32_t*, int, int, int,
+                     CUtensorMap, CUtensorMap, comm::DevChannel, uint32_t*, const uint32_t*, int, int, int, int);
+  static const K ks[2][2][2][2] = {
+      {{{k_moe_down_p24a<false, false, true, false, false>, k_moe_down_p24a<false, true, true, false, false>},
+        {k_moe_down_p24a<true, false, true, false, false>, k_moe_down_p24a<true, true, true, false, false>}},
+       {{k_moe_down_p24a<false, false, true, true, false>, k_moe_down_p24a<false, true, true, true, false>},
+        {k_moe_down_p24a<true, false, true, true, false>, k_moe_down_p24a<true, true, true, true, false>}}},
+      {{{k_moe_down_p24a<false, false, true, false, true>, k_moe_down_p24a<false, true, true, false, true>},
+        {k_moe_down_p24a<true, false, true, false, true>, k_moe_down_p24a<true, true, true, false, true>}},
+       {{k_moe_down_p24a<false, false, true, true, true>, k_moe_down_p24a<false, true, true, true, true>},
+        {k_moe_down_p24a<true, false, true, true, true>, k_moe_down_p24a<true, true, true, true, true>}}},
+  };
+  K fn = ks[hq_perm][use_tma][h][cs_flag];
+  static bool smem_set[2][2][2][2] = {};
+  if (!smem_set[hq_perm][use_tma][h][cs_flag]) {
+    CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kDownP24aSmem));
+    smem_set[hq_perm][use_tma][h][cs_flag] = true;
+  }
+
+  static size_t max_persist = [] {
+    int v = 0;
+    if (cudaDeviceGetAttribute(&v, cudaDevAttrMaxPersistingL2CacheSize, 0) != cudaSuccess || v <= 0) return (size_t)0;
+    const size_t req_mib = std::getenv("DSGB10_PF_L2_PERSIST_MIB")
+                               ? (size_t)std::max(0, std::atoi(std::getenv("DSGB10_PF_L2_PERSIST_MIB")))
+                               : (size_t)13;
+    size_t cap = std::min((size_t)v, req_mib << 20);
+    if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, cap) != cudaSuccess) return (size_t)0;
+    size_t got = 0;
+    if (cudaDeviceGetLimit(&got, cudaLimitPersistingL2CacheSize) == cudaSuccess) cap = std::min(cap, got);
+    return cap;
+  }();
+  cudaStreamAttrValue attr{};
+  if (max_persist > 0) {
+    static const int miss_norm = std::getenv("DSGB10_PF_L2_MISS_NORM") ? std::atoi(std::getenv("DSGB10_PF_L2_MISS_NORM")) : 2;
+    attr.accessPolicyWindow.base_ptr = band;
+    attr.accessPolicyWindow.num_bytes = band_bytes;
+    attr.accessPolicyWindow.hitRatio =
+        (miss_norm == 2 || band_bytes <= max_persist) ? 1.0f : (float)max_persist / (float)band_bytes;
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp = miss_norm ? cudaAccessPropertyNormal : cudaAccessPropertyStreaming;
+    cudaStreamSetAttribute(st, cudaStreamAttributeAccessPolicyWindow, &attr);
+  }
+
+  static thread_local cudaEvent_t ev_prep = nullptr, ev_done = nullptr;
+  if (!ev_prep) {
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev_prep, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev_done, cudaEventDisableTiming));
+  }
+  const int rsb = std::getenv("DSGB10_PF_DMR_RSB") ? std::atoi(std::getenv("DSGB10_PF_DMR_RSB")) : 1;
+  const int rsb_use = rsb < 1 ? 1 : rsb > 16 ? 16 : rsb;
+  const int w2_ctas = std::max(16, 48 - rsb_use);
+
+  CUDA_CHECK(cudaEventRecord(ev_prep, st));
+  CUDA_CHECK(cudaStreamWaitEvent(cs, ev_prep, 0));
+  k_rs_finish_bf16_all<<<rsb_use, 1024, 0, cs>>>(ch, kNBands, rq, out, ld_out, sh_sub, rs_arr, rs_consumed);
+  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(cudaEventRecord(ev_done, cs));
+
+  fn<<<w2_ctas, 512, kDownP24aSmem, st>>>(a, tiles128, ntiles128, work_ctr, perm_slot, band, tickets, 0, kNBands, 1,
+                                          tmW2, tmW2_tail, ch, band_done, rs_consumed, rq, 0, 1 /*discard_all*/,
+                                          tok_base);
   CUDA_CHECK(cudaGetLastError());
 
   if (max_persist > 0) {

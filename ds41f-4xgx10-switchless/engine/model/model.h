@@ -335,6 +335,7 @@ class Model {
   // Runs all N prompts in one 40-layer prefill pass (DP=4 NVFP4/MXFP4), samples the N final tokens, and populates
   // each slot's window ring, compressed KV/carry, and (when spec_accept) DSpark KV windows.
   int prefill_cap() const;
+  int prefill_paired_rows() const;
   uint64_t prefill_batch(int N, const int* slots, const int* lens, const int32_t* tokens, const Sampling* sp,
                          bool spec_accept = true, const int* pos0 = nullptr, bool ced = false);
   // The last prefill chunk's GPU time in ms (waits for the chunk): [0] the encoder (layers 0-19; every

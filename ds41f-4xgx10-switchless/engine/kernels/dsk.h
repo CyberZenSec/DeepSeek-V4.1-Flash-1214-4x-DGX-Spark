@@ -439,6 +439,12 @@ void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, 
                     __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 32,
                     const __nv_bfloat16* sh_sub = nullptr, bool bf16_wire = false);
 bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq, bool* hq_perm = nullptr);
+bool moe_prefill_paired_fits(int cap, int M0, int M1, int E);
+void moe_prefill_paired_up(const uint8_t* xq, const uint8_t* xs, int M0, int M1, const int* idx, const float* wts,
+                           int E, const MoeWeights& w, void* ws, cudaStream_t st, bool hq_perm);
+bool moe_down_p24a_dmr_paired(const comm::DevChannel& ch, void* ws, int M0, int M1, int part, int E, int rq,
+                              const MoeWeights& w, __nv_bfloat16* out, size_t ld_out, const __nv_bfloat16* sh_sub,
+                              cudaStream_t st, cudaStream_t cs, int rs_blocks, bool hq_perm = false);
 bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int rq, const MoeWeights& w,
                        __nv_bfloat16* out, size_t ld_out, const __nv_bfloat16* sh_sub, cudaStream_t st,
                        cudaStream_t cs, int rs_blocks, bool hq_perm = false);
