@@ -104,6 +104,13 @@ struct ArgMax {
 };
 void argmax_rows(const DevChannel& ch, const ArgMax* in, ArgMax* out, int rows, cudaStream_t st);
 
+// Per row, the top-2 (value, index) pairs across the four ranks (16 B per row, naturally aligned).
+struct alignas(16) ArgMax2 {
+  float v1, v2;
+  int i1, i2;
+};
+void argmax2_rows(const DevChannel& ch, const ArgMax2* in, ArgMax2* out, int rows, cudaStream_t st);
+
 // Launch shape the collectives use (one 16-byte chunk per thread where possible). All blocks of a
 // kernel that waits must be resident at once, hence at most 48 blocks.
 int grid_for(size_t bytes);

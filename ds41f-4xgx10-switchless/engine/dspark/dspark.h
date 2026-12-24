@@ -161,6 +161,18 @@ struct Cand {
   float v;
   int id;
 };
+// A rank's top-2 candidates over its vocab slice (16 B; enables exact-Gumbel top-2 draft switching & Gumbel MLP).
+struct alignas(16) Cand2 {
+  float v1, v2;
+  int id1, id2;
+};
+// Conditional exact-Gumbel top-2 draft switcher (DSGB10_TOP2): evaluates shared Gumbel noise ONLY on (id1, id2).
+// Switches id1 -> id2 iff d = v1 - v2 < dmax and G(id2) - G(id1) > (a * d + b) / T.
+struct Top2Cfg {
+  int on = 0;
+  float a_p95 = 1.6f, b_p95 = 0.8f, dmax_p95 = 2.0f;
+  float a_p10 = 1.3f, b_p10 = 0.2f, dmax_p10 = 3.0f;
+};
 // Several matrices gathered in one collective: every rank's rows of src (width bytes each) side by side in rank
 // order, dst + r * dst_ld + q * width <- rank q's src + r * src_ld (bytes; rows of the same r on every rank).
 struct GatherSeg {
@@ -186,6 +198,10 @@ class Comm {
   // entries): by default one argmax() per row, in order; the runner's ring does them in one collective.
   virtual void argmax_rows(const Cand* src, Cand* dst, int rows, cudaStream_t s) {
     for (int r = 0; r < rows; ++r) argmax(src + r, dst + r, s);
+  }
+  virtual void argmax2(const Cand2* src, Cand2* dst, cudaStream_t s) = 0;
+  virtual void argmax2_rows(const Cand2* src, Cand2* dst, int rows, cudaStream_t s) {
+    for (int r = 0; r < rows; ++r) argmax2(src + r, dst + r, s);
   }
   // the one-session draft pass's L2 prefetch (dsk::l2pf_draft; DSGB10_L2PF "d:" budgets). At `site`
   // the pass names the weights it reads next; the runner may prefetch them on a side stream that starts when the
@@ -313,6 +329,7 @@ class Draft {
   // factor per depth (> 0). Never called: the passes are today's (no kernel reads samp).
   void set_samp(const NoiseSamp* samp) { samp_ = samp; }
   void set_couple(const NoiseSamp* samp, const float* td);
+  void set_top2(const NoiseSamp* samp, Top2Cfg cfg) { top2_samp_ = samp, top2_cfg_ = cfg; }
   const float* cf_raw() const { return cf_w_ ? cf_raw_ : nullptr; }  // device [16]: the MLP's inputs of the last draft()
 
   // EXPERIMENT, bench only (docs/engine.md, "Draft trees"; ProbeOut): enable_probe() once, before any capture
@@ -359,6 +376,8 @@ class Draft {
   int nd_cur_ = 0;  // blk7: the rows of the draft() being captured (mix())
   const NoiseSamp* samp_ = nullptr; // per-session sampling metadata (always set by spec.cu for kNoiseNoCjk)
   const NoiseSamp* cpl_ = nullptr;  // couple: null = off
+  const NoiseSamp* top2_samp_ = nullptr;
+  Top2Cfg top2_cfg_{};
   CoupleTd cpl_td_{};
   float cpl_cf_[2] = {1.f, 0.f}, cpl_cfb_[2] = {1.f, 0.f};  // couple: the gate's logit for coupled drafts, A lg + B
   bool cpl_cf_on_ = false, cpl_cfb_on_ = false;

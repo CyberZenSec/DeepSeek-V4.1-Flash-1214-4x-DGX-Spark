@@ -264,6 +264,11 @@ case "$PROFILE" in
       "--setenv" "DSGB10_PREFILL_INTERLEAVE=1"
       "--setenv" "DSGB10_PREFILL_INTERLEAVE_ROWS=1088"
       "--setenv" "DSGB10_PREFILL_INTERLEAVE_MIN_ROWS=8192"
+      "--setenv" "DSGB10_GSAMPLE=2"
+      "--setenv" "DSGB10_GCOUPLE=0"
+      "--setenv" "DSGB10_TOP2=1.5,0.2,1.3,1.1,0.05,3.5"
+      "--setenv" "DSGB10_CF_GUMBEL_MLP=1"
+      "--setenv" "DSGB10_CF_MLP_BATCH=1"
     )
     ;;
   lossless)
@@ -295,6 +300,10 @@ case "$PROFILE" in
       "--setenv" "DSGB10_DRAFT1=5"
       "--setenv" "DSGB10_DRAFT_MAXB=4"
       "--setenv" "DSGB10_DRAFT_DYN=5"
+      "--setenv" "DSGB10_GSAMPLE=2"
+      "--setenv" "DSGB10_GCOUPLE=0"
+      "--setenv" "DSGB10_TOP2=1.5,0.2,1.3,1.1,0.05,3.5"
+      "--setenv" "DSGB10_CF_GUMBEL_MLP=1"
       "--setenv" "DSGB10_WIDE_BF16RS=0"
       "--setenv" "DSGB10_WIDE_CERT=1"
       "--setenv" "DSGB10_HEAD_GEMM=0"

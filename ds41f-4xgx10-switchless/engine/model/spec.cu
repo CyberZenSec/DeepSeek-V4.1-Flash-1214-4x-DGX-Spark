@@ -1092,6 +1092,14 @@ class RingComm final : public dspark::Comm {
     if (rows < 1 || rows % 2) die("spec: argmax_rows of %d candidates", rows);
     comm::argmax_rows(ch_, reinterpret_cast<const comm::ArgMax*>(src), reinterpret_cast<comm::ArgMax*>(dst), rows, s);
   }
+  void argmax2(const dspark::Cand2* src, dspark::Cand2* dst, cudaStream_t s) override {
+    static_assert(sizeof(dspark::Cand2) == sizeof(comm::ArgMax2), "Cand2");
+    comm::argmax2_rows(ch_, reinterpret_cast<const comm::ArgMax2*>(src), reinterpret_cast<comm::ArgMax2*>(dst), 1, s);
+  }
+  void argmax2_rows(const dspark::Cand2* src, dspark::Cand2* dst, int rows, cudaStream_t s) override {
+    if (rows < 1) die("spec: argmax2_rows of %d candidates", rows);
+    comm::argmax2_rows(ch_, reinterpret_cast<const comm::ArgMax2*>(src), reinterpret_cast<comm::ArgMax2*>(dst), rows, s);
+  }
   // the draft pass's prefetch on the model's L2-prefetch stream (set_pf; without it, nothing)
   void set_pf(cudaStream_t side) {
     pf_s_ = side;
@@ -1324,6 +1332,21 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     if (rank == 0)
       std::fprintf(stderr, "spec: coupled drafts for sessions on the Gumbel path (DSGB10_GCOUPLE): Td %.3g %.3g %.3g %.3g %.3g %.3g %.3g\n",
                    td[0], td[1], td[2], td[3], td[4], td[5], td[6]);
+  }
+  // Conditional exact-Gumbel top-2 draft switcher (DSGB10_TOP2=a95,b95,d95,a10,b10,d10; default off)
+  if (const char* e = getenv("DSGB10_TOP2"); e && *e && strcmp(e, "0") != 0 && strcmp(e, "off") != 0) {
+    dspark::Top2Cfg cfg{};
+    cfg.on = 1;
+    if (strcmp(e, "1") != 0) {
+      const int got = std::sscanf(e, "%f,%f,%f,%f,%f,%f", &cfg.a_p95, &cfg.b_p95, &cfg.dmax_p95, &cfg.a_p10, &cfg.b_p10,
+                                  &cfg.dmax_p10);
+      if (got != 6) die("spec: DSGB10_TOP2=%s (0, 1, or a95,b95,d95,a10,b10,d10)", e);
+    }
+    if (!in_d) die("spec: DSGB10_TOP2 before the step input exists");
+    sp.draft->set_top2(reinterpret_cast<const dspark::NoiseSamp*>(in_d->samp), cfg);
+    if (rank == 0)
+      std::fprintf(stderr, "spec: exact-Gumbel top-2 draft switcher (DSGB10_TOP2): p95(%.2f,%.2f,%.2f) p10(%.2f,%.2f,%.2f)\n",
+                   cfg.a_p95, cfg.b_p95, cfg.dmax_p95, cfg.a_p10, cfg.b_p10, cfg.dmax_p10);
   }
   static_assert(kDecodeRows <= dspark::kMaxHidden, "a batch spec step's rows fit the draft module's main_hidden tap");
   sp.mh = dalloc<uint16_t>((size_t)kMaxRows * dspark::kMainK);

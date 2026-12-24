@@ -521,6 +521,46 @@ __global__ void __launch_bounds__(256) argmax_kernel(DevChannel ch, const ArgMax
   finish_grid(ch, s);
 }
 
+__device__ __forceinline__ bool better_am2(float va, int ia, float vb, int ib) {
+  return va > vb || (va == vb && ia < ib);
+}
+
+__global__ void __launch_bounds__(256) argmax2_kernel(DevChannel ch, const ArgMax2* in, ArgMax2* out, int rows) {
+  const uint64_t s = next_seq(ch);
+  uint4* sb = (uint4*)send_buf(ch, s);
+  const uint4* in4 = (const uint4*)in;
+  for (int r = threadIdx.x; r < rows; r += blockDim.x) sb[r] = in4[r];
+  post_grid(ch, s, rows * sizeof(ArgMax2));
+  wait_all(ch, s);
+  for (int r = threadIdx.x; r < rows; r += blockDim.x) {
+    ArgMax2 best{-__int_as_float(0x7f800000), -__int_as_float(0x7f800000), 0x7fffffff, 0x7fffffff};
+    for (int k = 0; k < kRanks; k++) {
+      const uint4 w = __ldcv((const uint4*)(src(ch, s, k)) + r);
+      const ArgMax2 a{__uint_as_float(w.x), __uint_as_float(w.y), (int)w.z, (int)w.w};
+      if (better_am2(a.v1, a.i1, best.v1, best.i1)) {
+        const float pv1 = best.v1;
+        const int pi1 = best.i1;
+        best = a;
+        if (pi1 != best.i1 && better_am2(pv1, pi1, best.v2, best.i2)) {
+          best.v2 = pv1;
+          best.i2 = pi1;
+        }
+      } else {
+        if (a.i1 != best.i1 && better_am2(a.v1, a.i1, best.v2, best.i2)) {
+          best.v2 = a.v1;
+          best.i2 = a.i1;
+        }
+        if (a.i2 != best.i1 && better_am2(a.v2, a.i2, best.v2, best.i2)) {
+          best.v2 = a.v2;
+          best.i2 = a.i2;
+        }
+      }
+    }
+    out[r] = best;
+  }
+  finish_grid(ch, s);
+}
+
 void check_size(const DevChannel& ch, size_t bytes, size_t align = 16) {
   if (bytes % align || bytes > ch.cap || !bytes)
     die("comm: collective of %zu bytes (a multiple of %zu, at most %u)", bytes, align, ch.cap);
@@ -711,6 +751,12 @@ void test_stall(uint32_t ns, int block, int piece, cudaStream_t st) {
 void argmax_rows(const DevChannel& ch, const ArgMax* in, ArgMax* out, int rows, cudaStream_t st) {
   check_size(ch, rows * sizeof(ArgMax));
   argmax_kernel<<<1, 256, 0, st>>>(ch, in, out, rows);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void argmax2_rows(const DevChannel& ch, const ArgMax2* in, ArgMax2* out, int rows, cudaStream_t st) {
+  check_size(ch, rows * sizeof(ArgMax2));
+  argmax2_kernel<<<1, 256, 0, st>>>(ch, in, out, rows);
   CUDA_CHECK(cudaGetLastError());
 }
 
