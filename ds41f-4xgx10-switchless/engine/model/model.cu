@@ -1749,15 +1749,41 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   } else if ((wx | lx) & 8) {  // exact: the decode MoE (its own top-6) in groups of 16 (wide) or 8 rows: each group reads its experts
     dsk::MoeWeights mw = w.moe;
     if (!(dec_fp4 & 1) || (wx & 8)) mw.sh_w1_4 = mw.sh_w3_4 = mw.sh_w2_4 = nullptr;
+    static const bool ext_route = !getenv("DSGB10_EXT_ROUTE") || atoi(getenv("DSGB10_EXT_ROUTE")) != 0;
+    static const int oea_min_cfg = [] {
+      int k0 = 0, kp = 0, mr = 0;
+      if (const char* e = getenv("DSGB10_OEA")) {
+        if (std::sscanf(e, "%d,%d,%d", &k0, &kp, &mr) == 3 && k0 >= 1 && k0 < kTopK && kp >= kTopK && kp <= 24 && mr >= 2)
+          return mr;
+      }
+      return 1 << 30;
+    }();
+    static const bool prune_on = [] {
+      if (const char* e = getenv("DSGB10_MOE_PRUNE")) {
+        float tau = 0.f, stau = 0.f;
+        int mk = kTopK, smk = kTopK, sr0 = 0;
+        if (std::sscanf(e, "%f,%d,%f,%d,%d", &tau, &mk, &stau, &smk, &sr0) >= 2)
+          return (tau > 0.f && mk < kTopK) || (stau > 0.f && smk < kTopK);
+      }
+      return false;
+    }();
     const int kDecodeRows = wide ? model::kDecodeRows : dsk::kLowRows;  // the group
     for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
       const int m = std::min(kDecodeRows, R - r0);
       dsk::MoeCfg mc{};
       mc.down = m == 1 ? 2 : 4;
-      dsk::moe_routed(yq + (size_t)r0 * kDim, ys + (size_t)r0 * (kDim / 32), m, gl + (size_t)r0 * kExperts, gb, kExperts,
-                      kRouteScale, mw, moe_ws, ymoe + (size_t)r0 * kDim, mc, st, ridx + (size_t)r0 * kTopK,
-                      rwts + (size_t)r0 * kTopK, osess, &in_d->rows, r0, in_d->tokens, in_d->pos, in_d->slot,
-                      in_d->sess, dsml_state, kMaxUnits, gb_bos, gb_pos ? gb_pos + r0 : nullptr);
+      const int32_t* pos_r0 = gb_pos ? gb_pos + r0 : nullptr;
+      if (ext_route && (fqx || (!prune_on && m < oea_min_cfg))) {
+        dsk::router_topk(gl + (size_t)r0 * kExperts, gb, m, kExperts, ridx + (size_t)r0 * kTopK,
+                         rwts + (size_t)r0 * kTopK, kRouteScale, st, gb_bos, pos_r0);
+        dsk::moe(yq + (size_t)r0 * kDim, ys + (size_t)r0 * (kDim / 32), m, ridx + (size_t)r0 * kTopK,
+                 rwts + (size_t)r0 * kTopK, mw, moe_ws, ymoe + (size_t)r0 * kDim, mc, st);
+      } else {
+        dsk::moe_routed(yq + (size_t)r0 * kDim, ys + (size_t)r0 * (kDim / 32), m, gl + (size_t)r0 * kExperts, gb, kExperts,
+                        kRouteScale, mw, moe_ws, ymoe + (size_t)r0 * kDim, mc, st, ridx + (size_t)r0 * kTopK,
+                        rwts + (size_t)r0 * kTopK, osess, &in_d->rows, r0, in_d->tokens, in_d->pos, in_d->slot,
+                        in_d->sess, dsml_state, kMaxUnits, gb_bos, pos_r0);
+      }
     }
   } else if (wide) {
     // wide64: DSGB10_WIDE_OEA=K0,KP (default: DSGB10_OEA's K0,KP when that is set) re-routes the wide step's rows
@@ -1845,8 +1871,31 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     if (!(dec_fp4 & 1)) mw.sh_w1_4 = mw.sh_w3_4 = mw.sh_w2_4 = nullptr;
     dsk::MoeCfg mc{};
     mc.down = R == 1 ? 2 : 4;
-    dsk::moe_routed(yq, ys, R, gl, gb, kExperts, kRouteScale, mw, moe_ws, ymoe, mc, st, ridx, rwts, osess,
-                    &in_d->rows, 0, in_d->tokens, in_d->pos, in_d->slot, in_d->sess, dsml_state, kMaxUnits, gb_bos, gb_pos);
+    static const bool ext_route = !getenv("DSGB10_EXT_ROUTE") || atoi(getenv("DSGB10_EXT_ROUTE")) != 0;
+    static const int oea_min_cfg = [] {
+      int k0 = 0, kp = 0, mr = 0;
+      if (const char* e = getenv("DSGB10_OEA")) {
+        if (std::sscanf(e, "%d,%d,%d", &k0, &kp, &mr) == 3 && k0 >= 1 && k0 < kTopK && kp >= kTopK && kp <= 24 && mr >= 2)
+          return mr;
+      }
+      return 1 << 30;
+    }();
+    static const bool prune_on = [] {
+      if (const char* e = getenv("DSGB10_MOE_PRUNE")) {
+        float tau = 0.f, stau = 0.f;
+        int mk = kTopK, smk = kTopK, sr0 = 0;
+        if (std::sscanf(e, "%f,%d,%f,%d,%d", &tau, &mk, &stau, &smk, &sr0) >= 2)
+          return (tau > 0.f && mk < kTopK) || (stau > 0.f && smk < kTopK);
+      }
+      return false;
+    }();
+    if (ext_route && (fqx || (!prune_on && R < oea_min_cfg))) {
+      dsk::router_topk(gl, gb, R, kExperts, ridx, rwts, kRouteScale, st, gb_bos, gb_pos);
+      dsk::moe(yq, ys, R, ridx, rwts, mw, moe_ws, ymoe, mc, st);
+    } else {
+      dsk::moe_routed(yq, ys, R, gl, gb, kExperts, kRouteScale, mw, moe_ws, ymoe, mc, st, ridx, rwts, osess,
+                      &in_d->rows, 0, in_d->tokens, in_d->pos, in_d->slot, in_d->sess, dsml_state, kMaxUnits, gb_bos, gb_pos);
+    }
   }
 ffn_after_moe:
   dsk::g_fq_exact_moe = false;

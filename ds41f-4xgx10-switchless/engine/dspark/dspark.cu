@@ -1781,8 +1781,10 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
   // wq_b and wo_b with two MMA tiles per warp: half the CTAs, each row's sums as with one (~10 us less per block)
   dsk::GemvCfg c8k{1, 1, 8}, cqb{2, 1, 8}, cob{2, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8}, ch{2, 1, 16}, ch8{2, 1, 8};
   c8k.tiled = cqb.tiled = cob.tiled = true;
+  static const bool use_compact3 = !getenv("DSGB10_MOE_COMPACT3") || atoi(getenv("DSGB10_MOE_COMPACT3")) != 0;
   dsk::MoeCfg mc{};
   mc.down = 4;
+  mc.compact3 = use_compact3;
   const size_t rows_bytes = (size_t)nd * kDim * 2;
   // the pass's prefetch sites (Comm::prefetch; nothing unless DSGB10_L2PF names "d:" budgets)
   auto pf_attn = [&](int site, const BlockW& w) {  // a block's attention weights, in the order it reads them
@@ -1845,9 +1847,11 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
       const size_t n[4] = {w.gate_all ? (size_t)kExperts * kDim * 2 : 0, shn, shn, shn};
       comm_->prefetch(1, p, n, 4, s);
     }
-    comm_->all_reduce(b.part, false, b.sub, (size_t)nd * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
+    if (!comm_->all_reduce_hc(b.part, false, nd, b.xa, b.post, b.comb, b.xb, taps.attn_out[i] ? b.sub : nullptr, s)) {
+      comm_->all_reduce(b.part, false, b.sub, (size_t)nd * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
+      attn::hc_post(b.sub, b.xa, b.post, b.comb, nd, b.xb, s, true);
+    }
     tap(taps.attn_out[i], b.sub, rows_bytes, s);
-    attn::hc_post(b.sub, b.xa, b.post, b.comb, nd, b.xb, s, true);
     tap(taps.mid[i], b.xb, stream_bytes, s);
     // ---- FFN sublayer: 128 experts, top-3, and the shared expert
     copy_in(b.xb, inject.mid[i], stream_bytes, s);
@@ -1874,9 +1878,11 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
       const size_t n[1] = {w_.head4 ? (size_t)vrows_ * kDim / 2 : w_.head8 ? (size_t)vrows_ * kDim : (size_t)8 << 20};
       comm_->prefetch(3, p, n, 1, s);
     }
-    comm_->all_reduce(b.ymoe, true, b.sub, (size_t)nd * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
+    if (!comm_->all_reduce_hc(b.ymoe, true, nd, b.xb, b.post, b.comb, b.xa, taps.ffn_out[i] ? b.sub : nullptr, s)) {
+      comm_->all_reduce(b.ymoe, true, b.sub, (size_t)nd * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
+      attn::hc_post(b.sub, b.xb, b.post, b.comb, nd, b.xa, s, true);
+    }
     tap(taps.ffn_out[i], b.sub, rows_bytes, s);
-    attn::hc_post(b.sub, b.xb, b.post, b.comb, nd, b.xa, s, true);
     tap(taps.out[i], b.xa, stream_bytes, s);
   }
   // ---- head: hc_pre with the last pre-mix, norm, the vocab slice; the Markov chain; the confidence head
@@ -1997,7 +2003,7 @@ void Draft::enable_batch() {
     take(b.bcf_cta, E * kMarkovCtas * sizeof(CfStat));
     take(b.bcf_rec, E * kCfD * 4 * sizeof(float));
     take(b.bcf_grec, kRanks * E * kCfD * 4 * sizeof(float));
-    take(b.bpws, dsk::moe_prefill_workspace_bytes(kWideRows, kExperts));
+    take(b.bpws, std::max(dsk::moe_prefill_workspace_bytes(kWideRows, kExperts), dsk::moe_rows_workspace_bytes()));
     if (pass == 0) {
       CUDA_CHECK(cudaMalloc(&b.batch_arena, off));
       CUDA_CHECK(cudaMemset(b.batch_arena, 0, off));
@@ -2046,8 +2052,10 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
   // draft()'s configs: the same k order, split-K slices and folds per output
   dsk::GemvCfg c8k{1, 1, 8}, cqb{2, 1, 8}, cob{2, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8};
   c8k.tiled = cqb.tiled = cob.tiled = true;
+  static const bool use_compact3 = !getenv("DSGB10_MOE_COMPACT3") || atoi(getenv("DSGB10_MOE_COMPACT3")) != 0;
   dsk::MoeCfg mc{};
   mc.down = 4;
+  mc.compact3 = use_compact3;
   launch(draft_prep_batch_kernel, dim3(ndb, p.n), dim3(kDim / 8), 0, s, true, p.ent, p.tok, p.tok_stride,
          (const int*)b.bstart, w_.embed, b.bxa, b.bpos, b.blo, b.bhi, b.bpre, b.bids);
   for (int i = 0; i < kBlocks; ++i) {
@@ -2083,8 +2091,10 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
       dsk::gemv_mxf4(b.boq, b.bos, R, w.wo_b_4, w.wo_b_4s, kDim, 2048, bf(b.bpart), dsk::GemvCfg{1, 1, 8}, s);
     else
       dsk::gemv_fp8(b.boq, b.bos, R, w.wo_b, w.wo_b_s, kDim, 2048, bf(b.bpart), cob, s);
-    comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
-    attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
+    if (!comm_->all_reduce_hc(b.bpart, false, R, b.bxa, b.bpost, b.bcomb, b.bxb, nullptr, s)) {
+      comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
+      attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
+    }
     // ---- FFN sublayer: 128 experts, top-3 per row, and the shared expert
     bmix(b.bxb, R, w.ffn_fn, w.ffn_fn_all, w.ffn_scale, w.ffn_base, w.ffn_norm, s);
     if (w.gate_all) {
@@ -2097,8 +2107,10 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
     launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
            b.bwts, false);
     dsk::moe(b.bxq, b.bxs, R, b.bidx, b.bwts, w.moe, b.bmoe_ws, b.bymoe, mc, s);
-    comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
-    attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
+    if (!comm_->all_reduce_hc(b.bymoe, true, R, b.bxb, b.bpost, b.bcomb, b.bxa, nullptr, s)) {
+      comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
+      attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
+    }
   }
   draft_batch_head(p, R, ndb, s);
 }
@@ -2189,12 +2201,18 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
   c8k.tiled = cqb.tiled = cob.tiled = true;
   // DSGB10_DRAFT1_GEMM=0: wq_b, wo_a and wo_b as the narrow pass's GEMV calls too (only the MoE and head wide)
   static const bool gemm = !getenv("DSGB10_DRAFT1_GEMM") || atoi(getenv("DSGB10_DRAFT1_GEMM")) != 0;
+  // DSGB10_DRAFT1_RG: 0=legacy moe_prefill+gemm_p, 1=moe_rows(top3)+gemv_*_rows for wq_a/wkv/gate at R<=64 (default 1)
+  static const int rg = getenv("DSGB10_DRAFT1_RG") ? atoi(getenv("DSGB10_DRAFT1_RG")) : 1;
+  const bool use_rg = rg >= 1 && R <= dsk::kWRows;
   launch(draft_prep_batch_kernel, dim3(ndb, p.n), dim3(kDim / 8), 0, s, true, p.ent, p.tok, p.tok_stride,
          (const int*)b.bstart, w_.embed, b.bxa, b.bpos, b.blo, b.bhi, b.bpre, b.bids);
   for (int i = 0; i < kBlocks; ++i) {
     const BlockW& w = w_.b[i];
     bmix(b.bxa, R, w.attn_fn, w.attn_fn_all, w.attn_scale, w.attn_base, w.attn_norm, s);
-    if (gemm) {
+    if (use_rg) {
+      const dsk::Fp8Seg seg[2] = {{w.wq_a, w.wq_a_s, bf(b.bqa_r), 320}, {w.wkv, w.wkv_s, bf(b.bkvp_r), 128}};
+      dsk::gemv_fp8_rows(b.bxq, b.bxs, R, seg, 2, kDim, c8k, s);
+    } else if (gemm) {
       const dsk::Fp8Seg seg[2] = {{w.wq_a, w.wq_a_s, bf(b.bqa_r), 320}, {w.wkv, w.wkv_s, bf(b.bkvp_r), 128}};
       dsk::gemm_fp8_p(b.bxq, b.bxs, R, seg, 2, kDim, s);
     } else {
@@ -2258,39 +2276,50 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
                       bf(b.bpart) + (size_t)r0 * kDim, cob, s);
       }
     }
-    comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
-    attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
+    if (!comm_->all_reduce_hc(b.bpart, false, R, b.bxa, b.bpost, b.bcomb, b.bxb, nullptr, s)) {
+      comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
+      attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
+    }
     bmix(b.bxb, R, w.ffn_fn, w.ffn_fn_all, w.ffn_scale, w.ffn_base, w.ffn_norm, s);
     if (!w.gate_all) die("dspark::Draft: the wide pass needs the whole router (gate_all)");
-    if (gemm) {
-      dsk::gemm_bf16_p(bf(b.by), R, w.gate_all, kExperts, kDim, b.blg, s);
+    if (use_rg) {
+      dsk::gemv_bf16_rows(bf(b.by), R, w.gate_all, kExperts, kDim, b.blg, cg, s);
+      launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
+             b.bwts, false);
+      dsk::moe_rows(b.bxq, b.bxs, R, b.bidx, b.bwts, w.moe, b.bpws, b.bymoe, s, 0, true);
     } else {
-      for (int r0 = 0; r0 < R; r0 += brows)  // 1.3 MB: the narrow pass's GEMV calls
-        dsk::gemv_bf16(bf(b.by) + (size_t)r0 * kDim, std::min(brows, R - r0), w.gate_all, kExperts, kDim,
-                       b.blg + (size_t)r0 * kExperts, nullptr, cg, false, s);
+      if (gemm) {
+        dsk::gemm_bf16_p(bf(b.by), R, w.gate_all, kExperts, kDim, b.blg, s);
+      } else {
+        for (int r0 = 0; r0 < R; r0 += brows)  // 1.3 MB: the narrow pass's GEMV calls
+          dsk::gemv_bf16(bf(b.by) + (size_t)r0 * kDim, std::min(brows, R - r0), w.gate_all, kExperts, kDim,
+                         b.blg + (size_t)r0 * kExperts, nullptr, cg, false, s);
+      }
+      launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
+             b.bwts, true);
+      static const int wide_moe_bm_cfg = [] {
+        const char* e = std::getenv("DSGB10_WIDE_MOE_BM");
+        if (!e || !*e) return 64;
+        if (std::strcmp(e, "auto") == 0) return -1;
+        int v = std::atoi(e);
+        return (v == 16 || v == 32 || v == -1) ? v : 64;
+      }();
+      dsk::MoePCfg dsh;
+      // DSpark has E=128, topK=3: at R=480 avg rows/expert = 11.25 (99.99% <= 32), so tile_rows=32 up to R<=640 avoids 2x wasted MMA padding.
+      dsh.tile_rows = wide_moe_bm_cfg < 0 ? (R <= 224 ? 16 : R <= 640 ? 32 : 64) : wide_moe_bm_cfg;
+      if (w.moe.sh_w1_4 && w.moe.sh_w3_4 && w.moe.sh_w2_4) {
+        uint8_t* s4q = reinterpret_cast<uint8_t*>(b.bqb);  // free during FFN: [kWideRows][8192] bf16 >= R * 2720 B
+        uint8_t* s4s = s4q + (((size_t)R * (kDim / 2) + 255) & ~(size_t)255);
+        dsk::quant_mxf4_perm_p(bf(b.by), R, kDim, s4q, s4s, s);
+        dsh.sh_xq4 = s4q;
+        dsh.sh_xs4 = s4s;
+      }
+      dsk::moe_prefill(b.bxq, b.bxs, R, b.bidx, b.bwts, kExperts, w.moe, b.bpws, b.bymoe, s, dsh);
     }
-    launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
-           b.bwts, true);
-    static const int wide_moe_bm_cfg = [] {
-      const char* e = std::getenv("DSGB10_WIDE_MOE_BM");
-      if (!e || !*e) return 64;
-      if (std::strcmp(e, "auto") == 0) return -1;
-      int v = std::atoi(e);
-      return (v == 16 || v == 32 || v == -1) ? v : 64;
-    }();
-    dsk::MoePCfg dsh;
-    // DSpark has E=128, topK=3: at R=480 avg rows/expert = 11.25 (99.99% <= 32), so tile_rows=32 up to R<=640 avoids 2x wasted MMA padding.
-    dsh.tile_rows = wide_moe_bm_cfg < 0 ? (R <= 224 ? 16 : R <= 640 ? 32 : 64) : wide_moe_bm_cfg;
-    if (w.moe.sh_w1_4 && w.moe.sh_w3_4 && w.moe.sh_w2_4) {
-      uint8_t* s4q = reinterpret_cast<uint8_t*>(b.bqb);  // free during FFN: [kWideRows][8192] bf16 >= R * 2720 B
-      uint8_t* s4s = s4q + (((size_t)R * (kDim / 2) + 255) & ~(size_t)255);
-      dsk::quant_mxf4_perm_p(bf(b.by), R, kDim, s4q, s4s, s);
-      dsh.sh_xq4 = s4q;
-      dsh.sh_xs4 = s4s;
+    if (!comm_->all_reduce_hc(b.bymoe, true, R, b.bxb, b.bpost, b.bcomb, b.bxa, nullptr, s)) {
+      comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
+      attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
     }
-    dsk::moe_prefill(b.bxq, b.bxs, R, b.bidx, b.bwts, kExperts, w.moe, b.bpws, b.bymoe, s, dsh);
-    comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
-    attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
   }
   draft_batch_head(p, R, ndb, s);
 }

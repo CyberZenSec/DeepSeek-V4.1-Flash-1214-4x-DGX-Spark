@@ -21,6 +21,7 @@ namespace dsk {
 // 8..15): the same weight loads and MMAs, the activation loads doubled.
 constexpr int kLowRows = 8;
 constexpr int kMaxRows = 16;
+constexpr int kWRows = 64;                    // exact wide / moe_rows row ceiling
 constexpr int kTopK = 6;                      // routed experts per row
 constexpr int kMaxUnion = kMaxRows * kTopK;  // distinct experts one MoE call can touch
 // The rows a call's kernels are built for: 8 up to 8 rows, 16 above.
@@ -312,6 +313,7 @@ struct MoeCfg {
                          // measured the same as the static schedule in the decode chain (docs/engine.md).
   int up16 = 4, down16 = 2;  // 9..16 rows: variants from moe.cu's run_moe16 lists (tensor cores only); the
                              // fastest pair at 9, 12 and 16 rows (README, 9-16 rows)
+  bool compact3 = false;     // true: DSpark top-3 distinct experts (4-slot single-fold k_moe_down_compact)
 };
 
 size_t moe_workspace_bytes();
@@ -335,7 +337,7 @@ size_t moe_rows_workspace_bytes();
 // Per-device attribute setup for compact MoE kernels (safe to call ahead of CUDA graph capture).
 void moe_init();
 void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
-              float* y, cudaStream_t st, int gq = 0);
+              float* y, cudaStream_t st, int gq = 0, bool top3 = false);
 // The same with the router's selection fused in: both kernels run router_topk's selection on the
 // gate's logits [M][E] (fp32, E <= 512) themselves, so no top-k launch sits between gate and MoE;
 // idx_out/wts_out [M][6] (optional) receive it.

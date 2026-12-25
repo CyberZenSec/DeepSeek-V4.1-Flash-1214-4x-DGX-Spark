@@ -125,7 +125,7 @@ __device__ __forceinline__ int fq_k0_of(const Params& a, int r, bool think = fal
 }
 
 // The sorted union of the experts picked by M <= RB rows, with each row's routing weight.
-template <int RB>
+template <int RB, bool FusedRouter = true>
 struct Union {
   int n;
   int id[RB * kTopK];
@@ -133,18 +133,19 @@ struct Union {
   float rw[RB * kTopK][RB];
   uint32_t mask[kMaskWords];
   int pre[kMaskWords];
-  int sel_id[RB * kTopK];  // moe_routed: the rows' picks
-  float sel_w[RB * kTopK];
-  uint32_t cmask[kMaskWords];  // night T3: the batch's core experts (every row's top oea_k0)
+  int sel_id[FusedRouter ? RB * kTopK : 1];  // moe_routed: the rows' picks
+  float sel_w[FusedRouter ? RB * kTopK : 1];
+  uint32_t cmask[FusedRouter ? kMaskWords : 1];  // night T3: the batch's core experts (every row's top oea_k0)
 };
 
 // All threads of the CTA (>= 64, >= RB * kTopK). Reads idx/wts (or the logits) through L2: they come
 // from an earlier kernel.
-template <int RB, int NW = 0>
-__device__ void build_union(Union<RB>& U, const Params& a, int M) {
+template <int RB, int NW = 0, bool FusedRouter = true>
+__device__ void build_union(Union<RB, FusedRouter>& U, const Params& a, int M) {
   const int tid = threadIdx.x, ne = M * kTopK;
   if (tid < kMaskWords) U.mask[tid] = 0;
   if (tid < RB * kTopK) U.rows[tid] = 0;
+  if constexpr (FusedRouter) {
   bool oea = a.logits && a.oea_k0 > 0 && M >= a.oea_min;  // uniform over the CTA
   if (oea && a.oea_sess) {  // exact: one session's rows are never re-routed (its text must not depend on its step's width)
     const int n = min(max(*a.oea_rows - a.oea_row0, 1), M);
@@ -327,17 +328,26 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
     }
     __syncthreads();
   }
+  } else {
+    __syncthreads();
+  }
   int id = 0;
   float w = 0.f;
   bool keep = false;
   if (tid < ne) {
-    if (a.logits) {
-      id = U.sel_id[tid], w = U.sel_w[tid];
+    if constexpr (FusedRouter) {
+      if (a.logits) {
+        id = U.sel_id[tid], w = U.sel_w[tid];
+      } else {
+        id = __ldcg(a.idx + tid);
+        w = __ldcg(a.wts + tid);
+      }
+      keep = (!(a.prune_tau > 0.f) && !(a.sing_tau > 0.f)) || (w > 0.f);
     } else {
       id = __ldcg(a.idx + tid);
       w = __ldcg(a.wts + tid);
+      keep = true;
     }
-    keep = (!(a.prune_tau > 0.f) && !(a.sing_tau > 0.f)) || (w > 0.f);
     if (keep) atomicOr(&U.mask[id >> 5], 1u << (id & 31));
   }
   __syncthreads();
@@ -568,7 +578,7 @@ __device__ __forceinline__ void code_steps_down(uint32_t fi, uint32_t x, uint32_
 __device__ __forceinline__ int moe_red_col(int m, int c) { return c ^ ((m & 3) << 3); }
 
 // code (a.w.c1, c3). Up to 8 rows.
-template <int NT, int WK, int KU, bool CC, bool CS = false, int Pred = 0>
+template <int NT, int WK, int KU, bool CC, bool CS = false, int Pred = 0, bool FusedRouter = true>
 __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up(Params a) {
   static_assert(!CS || (!CC && kP1 % WK == 0 && kP1 / WK <= 32 && 2 * KU < 32), "no scale-code build");
   constexpr int kMaxRows = kLowRows, kSlotSh = kLowRows * kTopK;  // up to 8 rows (k_moe_up_r16 below)
@@ -576,7 +586,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up(Params a) {
   constexpr bool kTight = (WN * WK >= 32);  // 1024-thread CTA: 64 regs/thread ceiling on sm_121a
   constexpr int KUE = (!CS && (kTight || (WK >= 8 && KU > 1) || (KU * NT > 4))) ? (kTight || WK >= 8 ? 1 : 4 / NT) : KU;
   constexpr int KH = (KUE / 2 > 0 && KUE / 2 <= 2) ? KUE / 2 : (KUE / 2 > 2 ? 2 : 1);
-  __shared__ Union<kLowRows> U;
+  __shared__ Union<kLowRows, FusedRouter> U;
   __shared__ float red[WK][kMaxRows][64];
   const int M = a.M;
 
@@ -614,9 +624,11 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up(Params a) {
     }
   }
   pdl_wait();
-  build_union<kLowRows, WN * WK>(U, a, M);
-  if (a.logits && a.idx_out && blockIdx.x == 0 && threadIdx.x < M * kTopK)
-    a.idx_out[threadIdx.x] = U.sel_id[threadIdx.x], a.wts_out[threadIdx.x] = U.sel_w[threadIdx.x];
+  build_union<kLowRows, WN * WK, FusedRouter>(U, a, M);
+  if constexpr (FusedRouter) {
+    if (a.logits && a.idx_out && blockIdx.x == 0 && threadIdx.x < M * kTopK)
+      a.idx_out[threadIdx.x] = U.sel_id[threadIdx.x], a.wts_out[threadIdx.x] = U.sel_w[threadIdx.x];
+  }
   pdl_launch_dependents();
 
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -948,11 +960,11 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up(Params a) {
 // the epilogue one warp per row, or two rows per warp when there are fewer warps. Tensor cores only.
 // srowm: the scale row this lane gives the MMAs (row g + 8's for odd lanes), slive whether it is live.
 // CS: the routed scales from their 1-bit code, as in k_moe_up.
-template <int NT, int WK, int KU, bool CS = false, int Pred = 0>
+template <int NT, int WK, int KU, bool CS = false, int Pred = 0, bool FusedRouter = true>
 __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) {
   static_assert(!CS || (kP1 % WK == 0 && kP1 / WK <= 32 && 2 * KU < 32), "no scale-code build");
   constexpr int RB = kMaxRows, WN = 4 / NT, KH = KU / 2 > 0 ? KU / 2 : 1;
-  __shared__ Union<RB> U;
+  __shared__ Union<RB, FusedRouter> U;
   __shared__ float red[WK][RB][64];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int wi_n = warp % WN, wi_k = warp / WN;
@@ -1018,9 +1030,11 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
     load8_from(w8p, sr8p, c8a, s8a, p0);
   }
   pdl_wait();
-  build_union(U, a, M);
-  if (a.logits && a.idx_out && blockIdx.x == 0 && threadIdx.x < M * kTopK)
-    a.idx_out[threadIdx.x] = U.sel_id[threadIdx.x], a.wts_out[threadIdx.x] = U.sel_w[threadIdx.x];
+  build_union<RB, 0, FusedRouter>(U, a, M);
+  if constexpr (FusedRouter) {
+    if (a.logits && a.idx_out && blockIdx.x == 0 && threadIdx.x < M * kTopK)
+      a.idx_out[threadIdx.x] = U.sel_id[threadIdx.x], a.wts_out[threadIdx.x] = U.sel_w[threadIdx.x];
+  }
   pdl_launch_dependents();
   const int ntask = kJB * (1 + U.n);
 
@@ -1432,7 +1446,7 @@ static const DownGeom& down_geom() {
 
 // Compact (K+1)-slot single-fold moe_down for M <= 8: static [8][K+1][16R+2], barrier-free warp streaming,
 // per-expert live_u activation gating, and 1 single unrolled (K+1)-term fold. Supports non-divisible R (e.g. R=7, grid=46).
-template <int W, int R, bool CS = false, int K = kTopK>
+template <int W, int R, bool CS = false, int K = kTopK, bool FusedRouter = true>
 __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
   constexpr int kMaxRows = kLowRows, kSlotSh = kLowRows * kTopK;
   constexpr int kCols = 16 * R, kStride = kCols + 2;
@@ -1440,14 +1454,14 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
   constexpr int kLastCta = (kT2 + R - 1) / R - 1;
   constexpr int kOverlapCols = kOverlap ? (kLastCta * R - (kT2 - R)) * 16 : 0;
   __shared__ __nv_bfloat16 outs[kLowRows][K + 1][kStride];
-  __shared__ Union<kLowRows> U;
+  __shared__ Union<kLowRows, FusedRouter> U;
   __shared__ uint8_t ord[kLowRows * kTopK][kLowRows];
   __shared__ uint8_t row_cnt[kLowRows];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int M = a.M;
   const bool live = g < M, odd = lane & 1, lo = t < 2;
   const int tile0 = kOverlap ? min(int(blockIdx.x) * R, kT2 - R) : int(blockIdx.x) * R;
-  build_union(U, a, M);
+  build_union<kLowRows, 0, FusedRouter>(U, a, M);
   const bool sh4 = a.w.sh_w2_4 != nullptr;
   const int nr = U.n * R, nunits = nr + (sh4 ? R : 2 * R);
   if (threadIdx.x < M) {
@@ -1655,21 +1669,21 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
 // Compact (K+1)-slot single-fold moe_down for M = 9..16:
 // replaces round-buffered outs[2][W][RB][16] (~37 syncthreads+fold passes) with static [16][K+1][16R+2],
 // asynchronous barrier-free warp streaming, per-expert live_u activation gating, and 1 single unrolled (K+1)-term fold.
-template <int W, int R, bool CS = false, int K = kTopK, int MinBlocks = 1>
+template <int W, int R, bool CS = false, int K = kTopK, int MinBlocks = 1, bool FusedRouter = true>
 __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_r16_compact(Params a) {
   constexpr int RB = kMaxRows, kCols = 16 * R, kStride = kCols + 2;
   constexpr bool kOverlap = (kT2 % R) != 0;
   constexpr int kLastCta = (kT2 + R - 1) / R - 1;
   constexpr int kOverlapCols = kOverlap ? (kLastCta * R - (kT2 - R)) * 16 : 0;
   __shared__ __nv_bfloat16 outs[RB][K + 1][kStride];
-  __shared__ Union<RB> U;
+  __shared__ Union<RB, FusedRouter> U;
   __shared__ uint8_t ord[RB * kTopK][RB];
   __shared__ uint8_t row_cnt[RB];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int M = a.M;
   const bool live = g < M, live2 = g + 8 < M, odd = lane & 1, lo = t < 2;
   const int tile0 = kOverlap ? min(int(blockIdx.x) * R, kT2 - R) : int(blockIdx.x) * R;
-  build_union(U, a, M);
+  build_union<RB, 0, FusedRouter>(U, a, M);
   const bool sh4 = a.w.sh_w2_4 != nullptr;
   const int nr = U.n * R, nunits = nr + (sh4 ? R : 2 * R);
   if (threadIdx.x < M) {
@@ -2119,7 +2133,7 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
 // experts folded in fp32 in expert-id order, the shared expert last): the bits of moe() on any 1..16 of the rows.
 // The router's picks come in idx / wts (router_topk). Workspace: hq [kWPicks + kWRows][576] (slot = the pick's index
 // row * 6 + k; the shared expert's row m at kWPicks + m), then hs [..][18].
-constexpr int kWRows = 64, kWPicks = kWRows * kTopK;
+constexpr int kWPicks = kWRows * kTopK;
 
 struct UnionW {
   int n;                                 // experts in the union
@@ -2133,6 +2147,7 @@ struct UnionW {
 };
 
 // All threads of the CTA (a multiple of 32). idx / wts through L2 (an earlier kernel wrote them).
+template <bool DraftTop3 = false>
 __device__ void build_union_w(UnionW& U, const Params& a, int M) {
   const int tid = threadIdx.x, nt = blockDim.x, ne = M * kTopK;
   if (tid < kMaskWords) U.mask[tid] = 0;
@@ -2140,6 +2155,7 @@ __device__ void build_union_w(UnionW& U, const Params& a, int M) {
   if (tid == 0) U.off[0] = 0;
   __syncthreads();
   for (int i = tid; i < ne; i += nt) {
+    if constexpr (DraftTop3) if (i % kTopK >= 3) continue;
     const int id = __ldcg(a.idx + i);
     U.w[i] = __ldcg(a.wts + i);
     atomicOr(&U.mask[id >> 5], 1u << (id & 31));
@@ -2157,6 +2173,7 @@ __device__ void build_union_w(UnionW& U, const Params& a, int M) {
   }
   __syncthreads();
   for (int i = tid; i < ne; i += nt) {
+    if constexpr (DraftTop3) if (i % kTopK >= 3) continue;
     const int id = __ldcg(a.idx + i);
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
@@ -2170,6 +2187,7 @@ __device__ void build_union_w(UnionW& U, const Params& a, int M) {
     for (int r = 0; r < U.n; ++r) U.off[r + 1] += U.off[r];
   __syncthreads();
   for (int i = tid; i < ne; i += nt) {
+    if constexpr (DraftTop3) if (i % kTopK >= 3) continue;
     const int id = __ldcg(a.idx + i);
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
@@ -2182,7 +2200,7 @@ __device__ void build_union_w(UnionW& U, const Params& a, int M) {
 // moe_up: k_moe_up_r16<2, 4, 2>'s tasks (expert, 32 intermediate rows), weight loads and MMAs. GQ: the groups of 16
 // row slots whose sums a pass over the task's weights keeps in registers (an expert picked by more rows takes another
 // pass over its weights, from L2).
-template <int GQ, bool CS>
+template <int GQ, bool CS, bool DraftTop3 = false>
 __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
   constexpr int NT = 2, WN = 2, WK = 4, KU = 2, RB = kMaxRows;
   static_assert(!CS || (kP1 % WK == 0 && kP1 / WK <= 32 && 2 * KU < 32), "no scale-code build");
@@ -2194,7 +2212,7 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
   const int M = a.M;
   const bool odd = lane & 1, lo = t < 2;
   pdl_wait();
-  build_union_w(U, a, M);
+  build_union_w<DraftTop3>(U, a, M);
   pdl_launch_dependents();
   const int ntask = kJB * (1 + U.n);
 #pragma unroll 1
@@ -2416,7 +2434,7 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
 
 // moe_down: k_moe_down_r16<8, 4>'s units, rounds and fold; a unit's rows in groups of 16 slots on the weights in its
 // warp's registers, its outputs (bf16) by row. CS: w2's scales from their 1-bit code, as k_moe_down_r16.
-template <bool CS>
+template <bool CS, bool DraftTop3 = false>
 __global__ void __launch_bounds__(256, 1) k_moe_down_rg(Params a) {
   constexpr int W = 8, R = 4, RB = kMaxRows, kOut = (kWRows * 16 * R + 32 * W - 1) / (32 * W);  // outputs per thread
   __shared__ __nv_bfloat16 outs[2][W][kWRows][16];  // a round's outputs: [its units][row][the unit's tile's columns]
@@ -2425,7 +2443,7 @@ __global__ void __launch_bounds__(256, 1) k_moe_down_rg(Params a) {
   const int M = a.M;
   const bool odd = lane & 1, lo = t < 2;
   const int tile0 = blockIdx.x * R;
-  build_union_w(U, a, M);  // the router finished before moe_up let this grid start
+  build_union_w<DraftTop3>(U, a, M);  // the router finished before moe_up let this grid start
   const int nr = U.n * R, nunits = nr + 2 * R, nround = (nunits + W - 1) / W;
   __shared__ uint32_t sfl[CS ? kWPicks * R : 1];  // CS: the routed units' raw flags
   if constexpr (CS) {
@@ -2620,14 +2638,16 @@ struct UnionW32 {
   int pre[kMaskWords];
 };
 
+template <bool DraftTop3 = false>
 __device__ void build_union_w32(UnionW32& U, const Params& a, int M) {
-  constexpr int K = kTopK;
+  constexpr int K = DraftTop3 ? 3 : kTopK;
   const int tid = threadIdx.x, nt = blockDim.x, ne = M * kTopK;
   if (tid < kMaskWords) U.mask[tid] = 0;
   for (int i = tid; i < kWPicks32; i += nt) U.rlo[i] = 0, U.off[i + 1] = 0;
   if (tid == 0) U.off[0] = 0;
   __syncthreads();
   for (int i = tid; i < ne; i += nt) {
+    if constexpr (DraftTop3) if (i % kTopK >= 3) continue;
     const int id = __ldcg(a.idx + i);
     atomicOr(&U.mask[id >> 5], 1u << (id & 31));
   }
@@ -2657,6 +2677,7 @@ __device__ void build_union_w32(UnionW32& U, const Params& a, int M) {
   }
   __syncthreads();
   for (int i = tid; i < ne; i += nt) {
+    if constexpr (DraftTop3) if (i % kTopK >= 3) continue;
     const int id = __ldcg(a.idx + i);
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
@@ -2669,6 +2690,7 @@ __device__ void build_union_w32(UnionW32& U, const Params& a, int M) {
     for (int r = 0; r < U.n; ++r) U.off[r + 1] += U.off[r];
   __syncthreads();
   for (int i = tid; i < ne; i += nt) {
+    if constexpr (DraftTop3) if (i % kTopK >= 3) continue;
     const int id = __ldcg(a.idx + i);
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
@@ -2678,9 +2700,9 @@ __device__ void build_union_w32(UnionW32& U, const Params& a, int M) {
   __syncthreads();
 }
 
-template <bool CS, int W = 8, int R = 4, int MinBlocks = 1>
+template <bool CS, int W = 8, int R = 4, int MinBlocks = 1, bool DraftTop3 = false>
 __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact32(Params a) {
-  constexpr int RB = kMaxRows, K = kTopK;
+  constexpr int RB = kMaxRows, K = DraftTop3 ? 3 : kTopK;
   constexpr int kCols = 16 * R, kStride = kCols + 2;
   constexpr int kOut32 = (kWRows32 * kCols + 32 * W - 1) / (32 * W);
   constexpr bool kDynOuts = (R > 4);
@@ -2696,9 +2718,9 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact32(Par
   const int M = a.M;
   const bool odd = lane & 1, lo = t < 2;
   const int tile0 = kOverlap ? min(int(blockIdx.x) * R, kT2 - R) : int(blockIdx.x) * R;
-  build_union_w32(U, a, M);
+  build_union_w32<DraftTop3>(U, a, M);
   const int nr = U.n * R, nunits = nr + 2 * R;
-  __shared__ uint32_t sfl[CS ? kWPicks32 * R : 1];
+  __shared__ uint32_t sfl[CS ? (DraftTop3 ? kWRows32 * 3 : kWPicks32) * R : 1];
   if constexpr (CS) {
 #pragma unroll 1
     for (int q = warp + W * lane; q < nr; q += 32 * W)
@@ -2879,8 +2901,9 @@ struct UnionW64 {
   int pre[kMaskWords];
 };
 
+template <bool DraftTop3 = false>
 __device__ void build_union_w64(UnionW64& U, const Params& a, int M) {
-  constexpr int K = kTopK;
+  constexpr int K = DraftTop3 ? 3 : kTopK;
   const int E = a.E > 0 ? a.E : 32 * kMaskWords;
   const int tid = threadIdx.x, nt = blockDim.x, ne = M * kTopK;
   if (tid == 0) U.bad[0] = 0, U.bad[1] = 0, U.off[0] = 0;
@@ -2888,6 +2911,7 @@ __device__ void build_union_w64(UnionW64& U, const Params& a, int M) {
   for (int i = tid; i < kWPicks; i += nt) U.rlo[i] = 0, U.rhi[i] = 0, U.off[i + 1] = 0;
   __syncthreads();
   for (int i = tid; i < ne; i += nt) {
+    if constexpr (DraftTop3) if (i % kTopK >= 3) continue;
     const int id = __ldcg(a.idx + i);
     if (unsigned(id) < unsigned(E)) {
       atomicOr(&U.mask[id >> 5], 1u << (id & 31));
@@ -2922,6 +2946,7 @@ __device__ void build_union_w64(UnionW64& U, const Params& a, int M) {
   }
   __syncthreads();
   for (int i = tid; i < ne; i += nt) {
+    if constexpr (DraftTop3) if (i % kTopK >= 3) continue;
     const int id = __ldcg(a.idx + i);
     if (unsigned(id) >= unsigned(E)) continue;
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
@@ -2936,6 +2961,7 @@ __device__ void build_union_w64(UnionW64& U, const Params& a, int M) {
     for (int r = 0; r < U.n; ++r) U.off[r + 1] += U.off[r];
   __syncthreads();
   for (int i = tid; i < ne; i += nt) {
+    if constexpr (DraftTop3) if (i % kTopK >= 3) continue;
     const int id = __ldcg(a.idx + i);
     if (unsigned(id) >= unsigned(E)) continue;
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
@@ -2953,13 +2979,13 @@ __device__ void build_union_w64(UnionW64& U, const Params& a, int M) {
   __syncthreads();
 }
 
-template <bool CS, int W = 8, int R = 7, int MinBlocks = 1>
+template <bool CS, int W = 8, int R = 7, int MinBlocks = 1, bool DraftTop3 = false>
 __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact64(Params a) {
   static_assert(W > 0 && kP2 <= 9, "compact64 sfl supports kP2 <= 9");
   constexpr bool kSfl9 = (kP2 > 8);
-  constexpr int RB = kMaxRows, K = kTopK;
+  constexpr int RB = kMaxRows, K = DraftTop3 ? 3 : kTopK;
   constexpr int kCols = 16 * R, kStride = kCols + 2;
-  constexpr int kMaxU = kWPicks;
+  constexpr int kMaxU = DraftTop3 ? (kWRows * 3) : kWPicks;
   constexpr bool kOverlap = (kT2 % R) != 0;
   constexpr int kLastCta = (kT2 + R - 1) / R - 1;
   constexpr int kOverlapCols = kOverlap ? (kLastCta * R - (kT2 - R)) * 16 : 0;
@@ -2970,7 +2996,7 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact64(Par
   const int M = a.M;
   const bool odd = lane & 1, lo = t < 2;
   const int tile0 = kOverlap ? min(int(blockIdx.x) * R, kT2 - R) : int(blockIdx.x) * R;
-  build_union_w64(U, a, M);
+  build_union_w64<DraftTop3>(U, a, M);
   const int nr = U.n * R;
   __shared__ uint8_t sfl[CS ? kMaxU * R : 1];
   __shared__ uint32_t sfl_hi[(CS && kSfl9) ? ((kMaxU * R + 31) / 32) : 1];
@@ -3164,6 +3190,7 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact64(Par
 }
 
 static bool g_compact64_ok[16] = {};
+static bool g_compact64_top3_ok[16] = {};
 
 // natural [N][K/2] packed e2m1 + [N][K/32] scales -> [N/16][K/64][32 lanes][16 B] + [N/16][K/64][8][4 B]
 __global__ void k_tile_fp4(const uint8_t* __restrict__ w, const uint8_t* __restrict__ s, uint8_t* __restrict__ wt,
@@ -3280,17 +3307,44 @@ void launch_up(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
     else if constexpr (RB == kLowRows) return k_moe_up<NT, WK, KU, CC, true, 1>;
     else return k_moe_up_r16<NT, WK, KU, true, 1>;
   }();
+  constexpr auto kernel_ext = [] {
+    if constexpr (!kCs) return kernel;
+    else if constexpr (RB == kLowRows) return k_moe_up<NT, WK, KU, CC, false, 0, false>;
+    else return k_moe_up_r16<NT, WK, KU, false, 0, false>;
+  }();
+  constexpr auto kernel_cs_ext = [] {
+    if constexpr (!kCs) return kernel;
+    else if constexpr (RB == kLowRows) return k_moe_up<NT, WK, KU, CC, true, 0, false>;
+    else return k_moe_up_r16<NT, WK, KU, true, 0, false>;
+  }();
+  constexpr auto kernel_p1_ext = [] {
+    if constexpr (!kCs) return kernel;
+    else if constexpr (RB == kLowRows) return k_moe_up<NT, WK, KU, CC, false, 1, false>;
+    else return k_moe_up_r16<NT, WK, KU, false, 1, false>;
+  }();
+  constexpr auto kernel_cs_p1_ext = [] {
+    if constexpr (!kCs) return kernel;
+    else if constexpr (RB == kLowRows) return k_moe_up<NT, WK, KU, CC, true, 1, false>;
+    else return k_moe_up_r16<NT, WK, KU, true, 1, false>;
+  }();
   static const int up_pred = [] {
     const char* v = std::getenv("DSGB10_MOE_UP_PRED");
     return v ? std::atoi(v) : 1;
   }();
   const bool cs = kCs && p.w.c1.code && p.w.c3.code;
+  const bool ext = kCs && p.logits == nullptr;
   static const int resident = resident_ctas(kernel, threads, 0);
   static const int resident_cs = resident_ctas(kernel_cs, threads, 0);
   static const int resident_p1 = resident_ctas(kernel_p1, threads, 0);
   static const int resident_cs_p1 = resident_ctas(kernel_cs_p1, threads, 0);
-  auto fn = up_pred > 0 ? (cs ? kernel_cs_p1 : kernel_p1) : (cs ? kernel_cs : kernel);
-  const int res = up_pred > 0 ? (cs ? resident_cs_p1 : resident_p1) : (cs ? resident_cs : resident);
+  static const int resident_ext = resident_ctas(kernel_ext, threads, 0);
+  static const int resident_cs_ext = resident_ctas(kernel_cs_ext, threads, 0);
+  static const int resident_p1_ext = resident_ctas(kernel_p1_ext, threads, 0);
+  static const int resident_cs_p1_ext = resident_ctas(kernel_cs_p1_ext, threads, 0);
+  auto fn = ext ? (up_pred > 0 ? (cs ? kernel_cs_p1_ext : kernel_p1_ext) : (cs ? kernel_cs_ext : kernel_ext))
+                : (up_pred > 0 ? (cs ? kernel_cs_p1 : kernel_p1) : (cs ? kernel_cs : kernel));
+  const int res = ext ? (up_pred > 0 ? (cs ? resident_cs_p1_ext : resident_p1_ext) : (cs ? resident_cs_ext : resident_ext))
+                      : (up_pred > 0 ? (cs ? resident_cs_p1 : resident_p1) : (cs ? resident_cs : resident));
   const int max_tasks = kJB * (1 + kTopK * p.M);
   int grid = cfg.up_grid > 0 ? cfg.up_grid : res;
   grid = grid < max_tasks ? grid : max_tasks;
@@ -3303,22 +3357,36 @@ void launch_down(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
     const char* v = std::getenv("DSGB10_DOWN_COMPACT");
     return !v || std::atoi(v) != 0;
   }();
+  const bool ext = p.logits == nullptr;
   if constexpr (RB == kLowRows) {
     // the builds that read the scale code: the engine's (variant 2 at one row, 4 above)
     constexpr bool kCs = (W == 4 && R == 1) || (W == 16 && R == 4);
     const bool cs = kCs && p.w.c2.code;
     if constexpr (kCs) {
       if (compact) {
+        if (cfg.compact3 && !cs && ext) {
+          if constexpr (W == 16 && R == 4) {
+            if (down_geom().small == 1) {
+              constexpr int kGrid = (kT2 + 7 - 1) / 7;
+              launch_pdl(k_moe_down_compact<16, 7, false, 3, false>, dim3(kGrid), dim3(512), 0, st, cfg.pdl, p);
+              return;
+            }
+          }
+          launch_pdl(k_moe_down_compact<W, R, false, 3, false>, dim3(kDim / 16 / R), dim3(32 * W), 0, st, cfg.pdl, p);
+          return;
+        }
         if constexpr (W == 16 && R == 4) {
           if (down_geom().small == 1) {
             constexpr int kGrid = (kT2 + 7 - 1) / 7;
-            launch_pdl(cs ? k_moe_down_compact<16, 7, true, 6> : k_moe_down_compact<16, 7, false, 6>, dim3(kGrid),
-                       dim3(512), 0, st, cfg.pdl, p);
+            auto fn = ext ? (cs ? k_moe_down_compact<16, 7, true, 6, false> : k_moe_down_compact<16, 7, false, 6, false>)
+                          : (cs ? k_moe_down_compact<16, 7, true, 6, true> : k_moe_down_compact<16, 7, false, 6, true>);
+            launch_pdl(fn, dim3(kGrid), dim3(512), 0, st, cfg.pdl, p);
             return;
           }
         }
-        launch_pdl(cs ? k_moe_down_compact<W, R, true, 6> : k_moe_down_compact<W, R, false, 6>, dim3(kDim / 16 / R),
-                   dim3(32 * W), 0, st, cfg.pdl, p);
+        auto fn = ext ? (cs ? k_moe_down_compact<W, R, true, 6, false> : k_moe_down_compact<W, R, false, 6, false>)
+                      : (cs ? k_moe_down_compact<W, R, true, 6, true> : k_moe_down_compact<W, R, false, 6, true>);
+        launch_pdl(fn, dim3(kDim / 16 / R), dim3(32 * W), 0, st, cfg.pdl, p);
         return;
       }
     }
@@ -3340,16 +3408,30 @@ void launch_down(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
     const bool cs = kCs && p.w.c2.code;
     if constexpr (kCs) {
       if (compact) {
+        if (cfg.compact3 && !cs && ext) {
+          if constexpr (W == 8 && R == 4) {
+            if (down_geom().r16 == 1) {
+              constexpr int kGrid = (kT2 + 7 - 1) / 7;
+              launch_pdl(k_moe_down_r16_compact<8, 7, false, 3, 1, false>, dim3(kGrid), dim3(256), 0, st, cfg.pdl, p);
+              return;
+            }
+          }
+          launch_pdl(k_moe_down_r16_compact<W, R, false, 3, 1, false>, dim3(kDim / 16 / R), dim3(32 * W), 0, st,
+                     cfg.pdl, p);
+          return;
+        }
         if constexpr (W == 8 && R == 4) {
           if (down_geom().r16 == 1) {
             constexpr int kGrid = (kT2 + 7 - 1) / 7;
-            launch_pdl(cs ? k_moe_down_r16_compact<8, 7, true, 6> : k_moe_down_r16_compact<8, 7, false, 6>, dim3(kGrid),
-                       dim3(256), 0, st, cfg.pdl, p);
+            auto fn = ext ? (cs ? k_moe_down_r16_compact<8, 7, true, 6, 1, false> : k_moe_down_r16_compact<8, 7, false, 6, 1, false>)
+                          : (cs ? k_moe_down_r16_compact<8, 7, true, 6, 1, true> : k_moe_down_r16_compact<8, 7, false, 6, 1, true>);
+            launch_pdl(fn, dim3(kGrid), dim3(256), 0, st, cfg.pdl, p);
             return;
           }
         }
-        launch_pdl(cs ? k_moe_down_r16_compact<W, R, true, 6> : k_moe_down_r16_compact<W, R, false, 6>,
-                   dim3(kDim / 16 / R), dim3(32 * W), 0, st, cfg.pdl, p);
+        auto fn = ext ? (cs ? k_moe_down_r16_compact<W, R, true, 6, 1, false> : k_moe_down_r16_compact<W, R, false, 6, 1, false>)
+                      : (cs ? k_moe_down_r16_compact<W, R, true, 6, 1, true> : k_moe_down_r16_compact<W, R, false, 6, 1, true>);
+        launch_pdl(fn, dim3(kDim / 16 / R), dim3(32 * W), 0, st, cfg.pdl, p);
         return;
       }
     }
@@ -3460,25 +3542,27 @@ void moe(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const floa
 
 size_t moe_rows_workspace_bytes() { return (size_t)(kWPicks + kWRows) * (kInter + kJB); }
 
-void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
-              float* y, cudaStream_t st, int gq) {
-  if (M < 1 || M > kWRows) die("moe_rows: M=%d", M);
-  uint8_t* hq = static_cast<uint8_t*>(ws);
-  Params p{xq, xs, idx, wts, M, w, hq, hq + (size_t)(kWPicks + kWRows) * kInter, y};
-  p.E = 32 * kMaskWords;
+namespace {
+
+template <bool DraftTop3>
+void run_moe_rows(const Params& p, const MoeWeights& w, cudaStream_t st, int gq) {
+  constexpr int K = DraftTop3 ? 3 : kTopK;
+  const int M = p.M;
   const bool raw = gq & 16;  // bit 16: the raw scales even when the weights carry their code
   gq &= 15;
   if (gq != 2 && gq != 4) gq = M <= 2 * kMaxRows ? 2 : 4;
   const bool csu = !raw && w.c1.code && w.c3.code, csd = !raw && w.c2.code;
-  static const int res[4] = {resident_ctas(k_moe_up_rg<2, false>, 256, 0), resident_ctas(k_moe_up_rg<4, false>, 256, 0),
-                             resident_ctas(k_moe_up_rg<2, true>, 256, 0), resident_ctas(k_moe_up_rg<4, true>, 256, 0)};
-  const int max_tasks = kJB * (1 + kTopK * M);
+  static const int res[4] = {resident_ctas(k_moe_up_rg<2, false, DraftTop3>, 256, 0),
+                             resident_ctas(k_moe_up_rg<4, false, DraftTop3>, 256, 0),
+                             resident_ctas(k_moe_up_rg<2, true, DraftTop3>, 256, 0),
+                             resident_ctas(k_moe_up_rg<4, true, DraftTop3>, 256, 0)};
+  const int max_tasks = kJB * (1 + K * M);
   const int grid = std::min(res[(gq == 4) + 2 * csu], max_tasks);
   switch ((gq == 4) + 2 * csu) {
-    case 0: launch_pdl(k_moe_up_rg<2, false>, dim3(grid), dim3(256), 0, st, true, p); break;
-    case 1: launch_pdl(k_moe_up_rg<4, false>, dim3(grid), dim3(256), 0, st, true, p); break;
-    case 2: launch_pdl(k_moe_up_rg<2, true>, dim3(grid), dim3(256), 0, st, true, p); break;
-    default: launch_pdl(k_moe_up_rg<4, true>, dim3(grid), dim3(256), 0, st, true, p); break;
+    case 0: launch_pdl(k_moe_up_rg<2, false, DraftTop3>, dim3(grid), dim3(256), 0, st, true, p); break;
+    case 1: launch_pdl(k_moe_up_rg<4, false, DraftTop3>, dim3(grid), dim3(256), 0, st, true, p); break;
+    case 2: launch_pdl(k_moe_up_rg<2, true, DraftTop3>, dim3(grid), dim3(256), 0, st, true, p); break;
+    default: launch_pdl(k_moe_up_rg<4, true, DraftTop3>, dim3(grid), dim3(256), 0, st, true, p); break;
   }
   static const bool down_rg32 = [] {
     const char* v = std::getenv("DSGB10_DOWN_RG32");
@@ -3491,35 +3575,48 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
   if (down_rg32 && M <= kWRows32) {
     if (down_geom().wide == 1) {
       constexpr int kGrid = (kT2 + 7 - 1) / 7;
-      constexpr size_t kSmem = (size_t)kWRows32 * (kTopK + 1) * (16 * 7 + 2) * sizeof(__nv_bfloat16);
+      constexpr size_t kSmem = (size_t)kWRows32 * (K + 1) * (16 * 7 + 2) * sizeof(__nv_bfloat16);
       moe_init();
       if (csd)
-        launch_pdl(k_moe_down_rg_compact32<true, 8, 7, 1>, dim3(kGrid), dim3(256), kSmem, st, true, p);
+        launch_pdl(k_moe_down_rg_compact32<true, 8, 7, 1, DraftTop3>, dim3(kGrid), dim3(256), kSmem, st, true, p);
       else
-        launch_pdl(k_moe_down_rg_compact32<false, 8, 7, 1>, dim3(kGrid), dim3(256), kSmem, st, true, p);
+        launch_pdl(k_moe_down_rg_compact32<false, 8, 7, 1, DraftTop3>, dim3(kGrid), dim3(256), kSmem, st, true, p);
       return;
     }
-    if (csd) launch_pdl(k_moe_down_rg_compact32<true>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
-    else launch_pdl(k_moe_down_rg_compact32<false>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
+    if (csd) launch_pdl(k_moe_down_rg_compact32<true, 8, 4, 1, DraftTop3>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
+    else launch_pdl(k_moe_down_rg_compact32<false, 8, 4, 1, DraftTop3>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
   } else if (down_rg32 && down_rg64 && M <= kWRows && down_geom().wide == 1) {
     moe_init();
     int dev = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
-    if (dev >= 0 && dev < 16 && g_compact64_ok[dev]) {
+    const bool ok64 = dev >= 0 && dev < 16 && (DraftTop3 ? g_compact64_top3_ok[dev] : g_compact64_ok[dev]);
+    if (ok64) {
       constexpr int kGrid = (kT2 + 7 - 1) / 7;
-      const size_t smem = (size_t)M * kTopK * (16 * 7 + 2) * sizeof(__nv_bfloat16);
+      const size_t smem = (size_t)M * K * (16 * 7 + 2) * sizeof(__nv_bfloat16);
       if (csd)
-        launch_pdl(k_moe_down_rg_compact64<true, 8, 7, 1>, dim3(kGrid), dim3(256), smem, st, true, p);
+        launch_pdl(k_moe_down_rg_compact64<true, 8, 7, 1, DraftTop3>, dim3(kGrid), dim3(256), smem, st, true, p);
       else
-        launch_pdl(k_moe_down_rg_compact64<false, 8, 7, 1>, dim3(kGrid), dim3(256), smem, st, true, p);
+        launch_pdl(k_moe_down_rg_compact64<false, 8, 7, 1, DraftTop3>, dim3(kGrid), dim3(256), smem, st, true, p);
       return;
     }
-    if (csd) launch_pdl(k_moe_down_rg<true>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
-    else launch_pdl(k_moe_down_rg<false>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
+    if (csd) launch_pdl(k_moe_down_rg<true, DraftTop3>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
+    else launch_pdl(k_moe_down_rg<false, DraftTop3>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
   } else {
-    if (csd) launch_pdl(k_moe_down_rg<true>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
-    else launch_pdl(k_moe_down_rg<false>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
+    if (csd) launch_pdl(k_moe_down_rg<true, DraftTop3>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
+    else launch_pdl(k_moe_down_rg<false, DraftTop3>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
   }
+}
+
+}  // namespace
+
+void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
+              float* y, cudaStream_t st, int gq, bool top3) {
+  if (M < 1 || M > kWRows) die("moe_rows: M=%d", M);
+  uint8_t* hq = static_cast<uint8_t*>(ws);
+  Params p{xq, xs, idx, wts, M, w, hq, hq + (size_t)(kWPicks + kWRows) * kInter, y};
+  p.E = top3 ? 128 : (32 * kMaskWords);
+  if (top3) run_moe_rows<true>(p, w, st, gq);
+  else run_moe_rows<false>(p, w, st, gq);
 }
 
 void moe_init() {
@@ -3529,34 +3626,42 @@ void moe_init() {
   if (dev >= 0 && dev < 16) {
     std::call_once(attr_once[dev], [dev] {
       constexpr size_t kSmem = (size_t)kWRows32 * (kTopK + 1) * (16 * 7 + 2) * sizeof(__nv_bfloat16);
-      CUDA_CHECK(cudaFuncSetAttribute(k_moe_down_rg_compact32<false, 8, 7, 1>,
+      CUDA_CHECK(cudaFuncSetAttribute(k_moe_down_rg_compact32<false, 8, 7, 1, false>,
                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem));
-      CUDA_CHECK(cudaFuncSetAttribute(k_moe_down_rg_compact32<true, 8, 7, 1>,
+      CUDA_CHECK(cudaFuncSetAttribute(k_moe_down_rg_compact32<true, 8, 7, 1, false>,
                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem));
+      constexpr size_t kSmem3 = (size_t)kWRows32 * (3 + 1) * (16 * 7 + 2) * sizeof(__nv_bfloat16);
+      CUDA_CHECK(cudaFuncSetAttribute(k_moe_down_rg_compact32<false, 8, 7, 1, true>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem3));
+      CUDA_CHECK(cudaFuncSetAttribute(k_moe_down_rg_compact32<true, 8, 7, 1, true>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem3));
       if constexpr (kP2 <= 9) {
         int optin = 0;
         if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess) {
-          constexpr size_t kSmem64 = (size_t)kWRows * kTopK * (16 * 7 + 2) * sizeof(__nv_bfloat16);
-          cudaFuncAttributes a0{}, a1{};
-          const bool ok_attr =
-              cudaFuncGetAttributes(&a0, k_moe_down_rg_compact64<false, 8, 7, 1>) == cudaSuccess &&
-              cudaFuncGetAttributes(&a1, k_moe_down_rg_compact64<true, 8, 7, 1>) == cudaSuccess &&
-              a0.sharedSizeBytes + kSmem64 <= (size_t)optin &&
-              a1.sharedSizeBytes + kSmem64 <= (size_t)optin;
-          if (ok_attr &&
-              cudaFuncSetAttribute(k_moe_down_rg_compact64<false, 8, 7, 1>,
-                                   cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64) == cudaSuccess &&
-              cudaFuncSetAttribute(k_moe_down_rg_compact64<true, 8, 7, 1>,
-                                   cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem64) == cudaSuccess) {
-            int occ0 = 0, occ1 = 0;
-            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ0, k_moe_down_rg_compact64<false, 8, 7, 1>, 256,
-                                                              kSmem64) == cudaSuccess &&
-                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ1, k_moe_down_rg_compact64<true, 8, 7, 1>, 256,
-                                                              kSmem64) == cudaSuccess &&
-                occ0 > 0 && occ1 > 0) {
-              g_compact64_ok[dev] = true;
+          auto qualify64 = [&](auto k0, auto k1, size_t smem_need, bool& ok_flag) {
+            cudaFuncAttributes a0{}, a1{};
+            const bool ok_attr =
+                cudaFuncGetAttributes(&a0, k0) == cudaSuccess &&
+                cudaFuncGetAttributes(&a1, k1) == cudaSuccess &&
+                a0.sharedSizeBytes + smem_need <= (size_t)optin &&
+                a1.sharedSizeBytes + smem_need <= (size_t)optin;
+            if (ok_attr &&
+                cudaFuncSetAttribute(k0, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_need) == cudaSuccess &&
+                cudaFuncSetAttribute(k1, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_need) == cudaSuccess) {
+              int occ0 = 0, occ1 = 0;
+              if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ0, k0, 256, smem_need) == cudaSuccess &&
+                  cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ1, k1, 256, smem_need) == cudaSuccess &&
+                  occ0 > 0 && occ1 > 0) {
+                ok_flag = true;
+              }
             }
-          }
+          };
+          constexpr size_t kSmem64 = (size_t)kWRows * kTopK * (16 * 7 + 2) * sizeof(__nv_bfloat16);
+          qualify64(k_moe_down_rg_compact64<false, 8, 7, 1, false>,
+                    k_moe_down_rg_compact64<true, 8, 7, 1, false>, kSmem64, g_compact64_ok[dev]);
+          constexpr size_t kSmem64_3 = (size_t)kWRows * 3 * (16 * 7 + 2) * sizeof(__nv_bfloat16);
+          qualify64(k_moe_down_rg_compact64<false, 8, 7, 1, true>,
+                    k_moe_down_rg_compact64<true, 8, 7, 1, true>, kSmem64_3, g_compact64_top3_ok[dev]);
         }
         (void)cudaGetLastError();
       }

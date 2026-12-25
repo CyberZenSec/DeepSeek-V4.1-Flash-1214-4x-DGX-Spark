@@ -1081,6 +1081,16 @@ class RingComm final : public dspark::Comm {
       ops::f32_to_bf16(f32_, reinterpret_cast<bf16*>(dst), (int)n, s);
     }
   }
+  bool all_reduce_hc(const void* src, bool f32, int rows, const uint16_t* res, const float* post,
+                     const float* comb, uint16_t* dst, uint16_t* sub, cudaStream_t s) override {
+    if (rows < 1 || rows > model::kMaxRows) return false;
+    if (use_draft_ar_bulk(rows, f32)) return false;
+    const size_t bytes = (size_t)rows * dspark::kDim * (f32 ? 4u : 2u);
+    if (bytes > ch_.cap) return false;
+    ops::allreduce_hc(ch_, src, f32, rows, reinterpret_cast<const bf16*>(res), post, comb, nullptr,
+                      reinterpret_cast<bf16*>(dst), nullptr, reinterpret_cast<bf16*>(sub), s);
+    return true;
+  }
   // argmax_rows takes rows in pairs: the second is the candidate after src, whose result lands in dst[1]
   // (the draft's next argmax overwrites it, or it is past the five)
   void argmax(const dspark::Cand* src, dspark::Cand* dst, cudaStream_t s) override {
