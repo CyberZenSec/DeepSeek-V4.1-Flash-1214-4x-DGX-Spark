@@ -872,7 +872,8 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
         dsk::gemm_fp8_p(p.oq, p.os, n, &wob_seg, 1, kRanks * kOPart, st);
       }
       if (pr) prof_rec(p, Prefill::kPrAttnBnd, st);
-      const bool fp4_ffn = p.moe_fp4 && p.moe_at > 0 && !dsk::moe_prefill_fuses(M) && L < 20;
+      static const int pf_fp4_min_m = std::getenv("DSGB10_PF_FP4_MINM") ? std::atoi(std::getenv("DSGB10_PF_FP4_MINM")) : 1024;
+      const bool fp4_ffn = p.moe_fp4 && p.moe_at > 0 && L < 20 && (!dsk::moe_prefill_fuses(M) || M >= pf_fp4_min_m);
       const bool fp8_ffn = !fp4_ffn && !dsk::moe_prefill_fuses(M) && L < 20;
       static const bool ag_split_a = [] {
         const char* e = std::getenv("DSGB10_PF_AG_SPLIT");
@@ -927,7 +928,8 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
         boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb, fp4_ffn);
       }
     } else {
-      const bool fp4_ffn = p.moe_fp4 && p.moe_at > 0 && !dsk::moe_prefill_fuses(M) && L < 20;
+      static const int pf_fp4_min_m = std::getenv("DSGB10_PF_FP4_MINM") ? std::atoi(std::getenv("DSGB10_PF_FP4_MINM")) : 1024;
+      const bool fp4_ffn = p.moe_fp4 && p.moe_at > 0 && L < 20 && (!dsk::moe_prefill_fuses(M) || M >= pf_fp4_min_m);
       const bool fp8_ffn = !fp4_ffn && !dsk::moe_prefill_fuses(M) && L < 20;
       static const bool ag_split_a = [] {
         const char* e = std::getenv("DSGB10_PF_AG_SPLIT");
@@ -1138,9 +1140,10 @@ void Model::Impl::ffn_p(int L, int M) {
   const LayerW& w = lw[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
   const bool pr = p.prof && L < 20;
-  const bool fuses = dsk::moe_prefill_fuses(M);
+  static const int pf_fp4_min_m = std::getenv("DSGB10_PF_FP4_MINM") ? std::atoi(std::getenv("DSGB10_PF_FP4_MINM")) : 1024;
+  const bool moe_fp4 = p.moe_fp4 && p.moe_at > 0 && L < 20 && (!dsk::moe_prefill_fuses(M) || M >= pf_fp4_min_m);
+  const bool fuses = dsk::moe_prefill_fuses(M) && !moe_fp4;
   const bool dp_sh = p.dp_sh && L < 20 && !fuses;
-  const bool moe_fp4 = p.moe_fp4 && L < 20 && !fuses && p.moe_at > 0;
   const PLayer& g = p.pl[L];
   const bool had_fp4 = moe_fp4 && p.dp_attn && L < 20;
   static const bool ag_split = [] {
@@ -1265,7 +1268,7 @@ void Model::Impl::ffn_p(int L, int M) {
   mc.fp4_act = moe_fp4;
   const bool use_dmr = !fuses && p.moe_at == 0 && !moe_fp4 && dsk::moe_down_p24a_dmr_can(ch, M, Q, &mc.hq_perm);
   if (rep_moe_opt) {
-    mc.tile_rows = 32;
+    mc.tile_rows = M <= 160 ? 16 : 32;
     if (!dp_sh && !ll) mc.side = p.cs;  // overlap shared expert with k_moe_bucket + up wave-tail on idle p.cs
   }
   dsk::moe_prefill_sliced(moe_fp4 ? p.yq4 : p.yq, moe_fp4 ? p.ys4 : p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws,

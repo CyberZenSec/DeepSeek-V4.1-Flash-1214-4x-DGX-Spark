@@ -2154,10 +2154,12 @@ void Draft::draft_batch_head(const BatchPass& p, int R, int ndb, cudaStream_t s)
     }
   }
   static const int cf_gmlp = getenv("DSGB10_CF_GUMBEL_MLP") ? atoi(getenv("DSGB10_CF_GUMBEL_MLP")) : 0;
-  const bool run_cf_batch = cf_w_ != nullptr && cf_batch_on_ && w_.markov8 && p.n >= 4 && p.n <= kWideEnts;
+  static const int mw_min = getenv("DSGB10_MARKOV_WIDE_MINN") ? atoi(getenv("DSGB10_MARKOV_WIDE_MINN")) : 2;
+  const bool use_mw = w_.markov8 && p.n >= mw_min && p.n <= kWideEnts;
+  const bool run_cf_batch = cf_w_ != nullptr && cf_batch_on_ && use_mw;
   const int cf_nd = ndb < kCfD ? ndb : kCfD;
   for (int j = 0; j < ndb; ++j) {
-    if (w_.markov8 && p.n >= 4 && p.n <= kWideEnts) {
+    if (use_mw) {
       // Single launch for all p.n <= kWideEnts: reads mhead once, 32-entry waves at 3 CTAs/SM
       launch(markov_wide_kernel, dim3(vrows_ / 64), dim3(256), 0, s, true, j, 0, p.n, (const int*)b.bids,
              (const Cand2*)b.bgcand, w_.markov_embed, w_.markov8, w_.markov8_s, (const float*)b.blogits,

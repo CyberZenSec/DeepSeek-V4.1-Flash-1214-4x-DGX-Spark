@@ -1399,8 +1399,13 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : step_ckv(kv_slot(kv_source(L)));
   const int sp_max = 2 + kmax / 64;
   static const int wide_sp = getenv("DSGB10_WIDE_ATTN_SPLITS") ? atoi(getenv("DSGB10_WIDE_ATTN_SPLITS")) : 1;
-  // 8-warp attn_wide_kernel (splits=1) saturates all 48 SMs from R=17 (272+ CTAs) and eliminates attn_combine
-  const int attn_sp = (R > kDecodeRows && wide_sp > 0 && !(batch_exact() && wx)) ? 1 : sp_max;
+  static const int dec_sp = getenv("DSGB10_DEC_ATTN_SPLITS") ? atoi(getenv("DSGB10_DEC_ATTN_SPLITS")) : 0;
+  // 8-warp attn_wide_kernel (splits=1) saturates all 48 SMs from R=17 and eliminates attn_combine
+  const int attn_sp = (R > kDecodeRows && wide_sp > 0 && !(batch_exact() && wx))
+                          ? 1
+                          : (dec_sp > 0 && R > dsk::kLowRows && R <= kDecodeRows && !batch_exact() && !(lx & 2))
+                                ? std::min(dec_sp, sp_max)
+                                : sp_max;
   static const bool wide_woa_fp8 = getenv("DSGB10_WIDE_WOA_FP8") && atoi(getenv("DSGB10_WIDE_WOA_FP8")) != 0;
   const bool wfp4_ok = wide_fp4_layer(L);
   const bool use_wide_woa4 = wide && (wide_fp4 & 16) && wfp4_ok && w.woa_4 && w.wob_4;
@@ -1567,8 +1572,13 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
 
 // Options::l2pf (kernels/l2pf.cu): while the window's collective (1, 2, 4) or the attention (3) leaves DRAM idle, a
 // paced prefetch into L2 of the weights layer L's step reads next, on sc. It writes nothing the model reads.
+static int l2pf_max_r() {
+  static const int v = std::getenv("DSGB10_L2PF_MAXR") ? std::atoi(std::getenv("DSGB10_L2PF_MAXR")) : 32;
+  return v;
+}
+
 void Model::Impl::l2pf(int win, int L, int R) {
-  if (!sc || L >= opt.n_layers || R > kDecodeRows) return;
+  if (!sc || L >= opt.n_layers || R > l2pf_max_r()) return;
   const LayerW& w = lw[L];
   auto s8 = [](int N, int K) { return (size_t)((N + 31) / 32) * (K / 32); };  // an f8 tensor's scales
   const size_t ix = idx_src(L) ? (size_t)kIdxQ * kQLora : 0;
@@ -3595,7 +3605,7 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
       ffn(L, R, dumps, sink, pos0);
     }
   }
-  if (sc && R <= kDecodeRows) join(sc);
+  if (sc && R <= l2pf_max_r()) join(sc);
   // final norm (fused into the vocab-split head; yraw is the final collapse) and the sampling
   if (dumps) {
     dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st);

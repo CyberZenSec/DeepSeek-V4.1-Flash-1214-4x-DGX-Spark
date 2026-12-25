@@ -2985,8 +2985,10 @@ MoePWs carve(void* base, int M, int E) {
   w.hs = take(P * kKB2P);
   w.shq = take((size_t)M * kInterP);
   w.shs = take((size_t)M * kKB2P);
-  w.dout = reinterpret_cast<__nv_bfloat16*>(take(P * kDimP * 2));
-  w.shout = reinterpret_cast<__nv_bfloat16*>(take((size_t)M * kDimP * 2));
+  static const bool no_dout = std::getenv("DSGB10_PF_NO_DOUT") && std::atoi(std::getenv("DSGB10_PF_NO_DOUT")) != 0;
+  const size_t dout_m = no_dout ? (size_t)std::min(M, 2560) : (size_t)M;
+  w.dout = reinterpret_cast<__nv_bfloat16*>(take(dout_m * kTopK * kDimP * 2));
+  w.shout = reinterpret_cast<__nv_bfloat16*>(take(dout_m * kDimP * 2));
   w.bytes = o;
   return w;
 }
@@ -4397,6 +4399,8 @@ void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, 
   if (col0 % 128 || cols % 128 || cols < 128 || col0 + cols > kDimP || rq < 1 || 4 * rq < M || ld_out % 8)
     die("moe_combine_rs: columns %d +%d, rq %d, M %d", col0, cols, rq, M);
   const MoePWs b = carve(ws, M, E);
+  if (M > 2560 && std::getenv("DSGB10_PF_NO_DOUT") && std::atoi(std::getenv("DSGB10_PF_NO_DOUT")) != 0)
+    die("moe_combine_rs: DSGB10_PF_NO_DOUT=1 incompatible with moe_combine_rs (M=%d)", M);
   CombRsArgs a{b.dout, sh_sub ? nullptr : b.shout, sh_sub, b.pos_srt, M, rq, col0, cols, out, ld_out};
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
   const uint32_t piece = (ch.cap / 4) & ~63u;
@@ -4640,6 +4644,8 @@ void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* 
   }
   if (fork) CUDA_CHECK(cudaStreamWaitEvent(st, ev[1], 0));
   if (cfg.phases & 8) {  // with the combine fused, after the shared expert (above)
+    if (!fused && M > 2560 && std::getenv("DSGB10_PF_NO_DOUT") && std::atoi(std::getenv("DSGB10_PF_NO_DOUT")) != 0)
+      die("moe_prefill: DSGB10_PF_NO_DOUT=1 incompatible with unfused moe_down (M=%d)", M);
     if (G > 0)
       launch_down_g(a, G, maxt, fused, h, st);
     else if (fused) {
