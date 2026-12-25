@@ -440,16 +440,24 @@ bool moe_prefill_fuses(int M);
 void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
                     __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 32,
                     const __nv_bfloat16* sh_sub = nullptr, bool bf16_wire = false);
-bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq, bool* hq_perm = nullptr);
+bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq, bool* hq_perm = nullptr,
+                           bool fp4_act = false, bool bf16_wire = false);
 bool moe_prefill_paired_fits(int cap, int M0, int M1, int E);
 void moe_prefill_paired_up(const uint8_t* xq, const uint8_t* xs, int M0, int M1, const int* idx, const float* wts,
-                           int E, const MoeWeights& w, void* ws, cudaStream_t st, bool hq_perm);
+                           int E, const MoeWeights& w, void* ws, cudaStream_t st, bool hq_perm,
+                           bool fp4_act = false);
 bool moe_down_p24a_dmr_paired(const comm::DevChannel& ch, void* ws, int M0, int M1, int part, int E, int rq,
                               const MoeWeights& w, __nv_bfloat16* out, size_t ld_out, const __nv_bfloat16* sh_sub,
-                              cudaStream_t st, cudaStream_t cs, int rs_blocks, bool hq_perm = false);
+                              cudaStream_t st, cudaStream_t cs, int rs_blocks, bool hq_perm = false,
+                              bool fp4_act = false, bool bf16_wire = false);
+bool moe_down_p24a_dmr_paired_both(const comm::DevChannel& ch, void* ws, int M0, int M1, int E, int rq0, int rq1,
+                                   const MoeWeights& w, __nv_bfloat16* out0, __nv_bfloat16* out1, size_t ld_out,
+                                   const __nv_bfloat16* sh_sub0, const __nv_bfloat16* sh_sub1,
+                                   cudaStream_t st, cudaStream_t cs, int rs_blocks);
 bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int rq, const MoeWeights& w,
                        __nv_bfloat16* out, size_t ld_out, const __nv_bfloat16* sh_sub, cudaStream_t st,
-                       cudaStream_t cs, int rs_blocks, bool hq_perm = false);
+                       cudaStream_t cs, int rs_blocks, bool hq_perm = false,
+                       bool fp4_act = false, bool bf16_wire = false);
 void moe_prefill_down_at(void* ws, int M, int E, const MoeWeights& w, void* y_strip, bool bf16_strip, int col0,
                          int cols, cudaStream_t st, bool fp4_act = false);
 void moe_strip_rs(const comm::DevChannel& ch, void* ws, const void* y_strip, bool bf16_strip, bool add_ws_shout,

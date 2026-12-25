@@ -386,6 +386,7 @@ struct Model::Impl {
   // ---- chunks of many rows (prefill.cu) -----------------------------------------------------
   void prefill_alloc(comm::Ring* ring = nullptr);
   void prefill_engram(int a, int M, int set);  // the Engram lookups of positions [a, a + M) (hist's tokens)
+  void prefill_engram_pair(int a0, int M0, int set0, int a1, int M1, int set1);  // L1(C0,C1) before L14(C0,C1)
   void engram_apply_p(int L, int M, int set);
   void boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb, const float* pre,
                   bf16* out, int nL, int nh, float* pre_out, float* post_out, float* comb_out, bool fp4_ffn = false);

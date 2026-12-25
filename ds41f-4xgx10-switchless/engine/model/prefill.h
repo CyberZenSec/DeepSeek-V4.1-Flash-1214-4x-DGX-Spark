@@ -120,14 +120,16 @@ struct Prefill {
   uint8_t *ced_rows, *ced_gath;
   int ced_pos[kReplay], ced_src[kReplay];
   int ced_end = -1;
-  // Engram: two sets of lookups, so the next chunk's run while this one computes
-  uint8_t *e_send[2][2], *e_gath, *e_xq, *e_xs, *e_part;
-  uint32_t* e_off[2][2];
+  // Engram: two sets normally (0, 1) or four sets when paired (banks {0, 1} and {2, 3}),
+  // so the next chunk's (or pair's) lookups run while the current one computes.
+  static constexpr int kEngramSets = 4;
+  uint8_t *e_send[kEngramSets][2]{}, *e_gath, *e_xq, *e_xs, *e_part;
+  uint32_t* e_off[kEngramSets][2]{};
   uint64_t *e_done, *e_wait;  // pinned [set][layer]: the store's completion flags, the seqs to wait for
-  size_t e_seg[2][2] = {};
-  int e_pos0[2] = {-1, -1}, e_n[2] = {0, 0};  // the positions of each set's pending lookups (-1: none)
-  int e_last = 1;  // the set of the chunk enqueued last: the next chunk's lookups go to the other
-  std::vector<uint32_t> ids[2];
+  size_t e_seg[kEngramSets][2] = {};
+  int e_pos0[kEngramSets] = {-1, -1, -1, -1}, e_n[kEngramSets] = {};
+  int e_last = 1;  // the set of the chunk enqueued last: next lookup goes to the other set/bank
+  std::vector<uint32_t> ids[kEngramSets];
   PLayer pl[kLayers];
 };
 

@@ -43,8 +43,8 @@ enum Op : uint32_t { kOpAllExchange = 0, kOpReduceScatter = 1 };
 enum WaitFlag { kWaitPrevA, kWaitPrevB, kWaitNextA, kWaitNextB, kWaitOpp0, kWaitOpp1, kNumWait };
 
 // Buffer sets: collective s uses set s % kSlots.
-constexpr int kDmrDepth = 3;
-constexpr int kSlots = 6;
+constexpr int kDmrDepth = 5;
+constexpr int kSlots = 10;
 static_assert(kDmrDepth >= 2 && kSlots >= 2 * kDmrDepth);
 constexpr int kSendLag = kSlots - kDmrDepth;
 

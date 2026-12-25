@@ -2060,10 +2060,20 @@ class Server {
     const bool adapt = gaps_on && il.rows > 0 && il.rows < o_.prefill_rows && !clear_imgs;
     const int max_chunk =
         (!clear_imgs && ced && !(h.flags & fe::kFlagLoop)) ? m_.prefill_paired_rows() : o_.prefill_rows;
+    // Cold paired prefill ramp-up (DSGB10_PF_RAMP0=4096): start with a smaller Chunk 0 so Layer 1
+    // NVMe Engram stall is 4x shorter and overlaps with async prefill_lookup for the 16K Pair 1.
+    static const int ramp0 = [] {
+      const char* e = std::getenv("DSGB10_PF_RAMP0");
+      return e ? std::atoi(e) : 0;
+    }();
     auto chunk_rows = [&](int at) {
       const int rem = n - tail - at;
       if (rem <= 0) return n - at;
-      if (!adapt || !can_gap()) return std::min(max_chunk, rem);
+      if (!adapt || !can_gap()) {
+        if (at == q && ramp0 >= 1024 && max_chunk > o_.prefill_rows && rem > o_.prefill_rows)
+          return std::min(ramp0, rem);
+        return std::min(max_chunk, rem);
+      }
       if (rem <= o_.prefill_rows && rem - il.rows <= o_.small_rows) return rem;  // no chunk of a few rows after it
       const int R = std::min(il.rows, rem);
       return rem - R > 0 && rem - R <= o_.small_rows ? rem - o_.small_rows - 1 : R;  // nor here

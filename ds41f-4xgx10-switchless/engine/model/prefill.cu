@@ -116,8 +116,8 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.yq = dalloc<uint8_t>(pair_mult * (size_t)M4 * kDim);
   p.ys = dalloc<uint8_t>(pair_mult * (size_t)M4 * kDim / 32);
   if (p.moe_fp4) {
-    p.yq4 = dalloc<uint8_t>((size_t)M4 * (kDim / 2));
-    p.ys4 = dalloc<uint8_t>((size_t)M4 * (kDim / 32));
+    p.yq4 = dalloc<uint8_t>(pair_mult * (size_t)M4 * (kDim / 2));
+    p.ys4 = dalloc<uint8_t>(pair_mult * (size_t)M4 * (kDim / 32));
   }
   p.gath = dalloc<uint8_t>((size_t)kRanks * kDim * 2);
   const size_t lin_cap = (size_t)M + (size_t)ops::kMaxSess * (attn::kWindow - 1);
@@ -253,13 +253,14 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.ced_gath = dalloc<uint8_t>((size_t)kRanks * kReplay * kCedRow);
   std::fill(p.ced_pos, p.ced_pos + kReplay, -1);
   const size_t seg = (size_t)M * kEngramCols * kEngramRow;  // one rank may own every cell
-  for (int set = 0; set < 2; ++set)
+  const int n_esets = alloc_paired ? Prefill::kEngramSets : 2;
+  for (int set = 0; set < n_esets; ++set)
     for (int e = 0; e < 2; ++e) {
       p.e_send[set][e] = halloc<uint8_t>(seg);
       p.e_off[set][e] = halloc<uint32_t>((size_t)M * kEngramCols);
     }
-  p.e_done = halloc<uint64_t>(4);
-  p.e_wait = halloc<uint64_t>(4);
+  p.e_done = halloc<uint64_t>((size_t)n_esets * 2);
+  p.e_wait = halloc<uint64_t>((size_t)n_esets * 2);
   p.e_gath = dalloc<uint8_t>(kRanks * seg);
   // bf16 weights the prefill GEMMs read in the GEMV's tiled layout (tile_fp8 with 2 bytes per element),
   // and every rank's slices of the weights this rank's rows need whole (PLayer)
@@ -540,6 +541,10 @@ static void feat_write(const Prefill& p, const comm::DevChannel& ch, int a, int 
 
 // ---- Engram ---------------------------------------------------------------------------------------
 
+static inline int next_engram_bank(const Prefill& p) {
+  return p.paired ? (p.e_last < 2 ? 2 : 0) : (1 - p.e_last);
+}
+
 void Model::Impl::prefill_engram(int a, int M, int set) {
   Prefill& p = *pf;
   p.e_pos0[set] = a, p.e_n[set] = M;
@@ -567,9 +572,47 @@ void Model::Impl::prefill_engram(int a, int M, int set) {
   }
 }
 
+void Model::Impl::prefill_engram_pair(int a0, int M0, int set0, int a1, int M1, int set1) {
+  Prefill& p = *pf;
+  p.e_pos0[set0] = a0, p.e_n[set0] = M0;
+  p.e_pos0[set1] = a1, p.e_n[set1] = M1;
+  if (!store) return;
+  const int sets[2] = {set0, set1}, as[2] = {a0, a1}, Ms[2] = {M0, M1};
+  for (int h = 0; h < 2; ++h) {
+    const int s = sets[h];
+    for (int i = 2 * s; i < 2 * s + 2; ++i)
+      while (__atomic_load_n(&p.e_done[i], __ATOMIC_ACQUIRE) < p.e_wait[i]) {
+      }
+    if ((int)hist.size() < as[h] + Ms[h])
+      die("prefill_pair: Engram lookups for [%d, %d) with %zu tokens", as[h], as[h] + Ms[h], hist.size());
+    p.ids[s].resize((size_t)Ms[h] * 2 * kEngramCols);
+    engram::hash_positions(*emap, hist.data(), nullptr, as[h], Ms[h], p.ids[s].data());
+  }
+  // Submit Layer 1 (e=0) for BOTH halves before Layer 14 (e=1) so L=1 never waits behind L=14(C0).
+  for (int e = 0; e < 2; ++e) {
+    for (int h = 0; h < 2; ++h) {
+      const int s = sets[h];
+      engram::CellMap cm;
+      cm.build(store->split(), e, p.ids[s].data(), Ms[h]);
+      cm.offsets(p.e_off[s][e]);
+      p.e_seg[s][e] = cm.seg_bytes();
+      engram::Request rq;
+      rq.layer = e;
+      rq.ids = p.ids[s].data();
+      rq.n_pos = Ms[h];
+      rq.out = p.e_send[s][e];
+      rq.done = reinterpret_cast<std::atomic<uint64_t>*>(&p.e_done[2 * s + e]);
+      rq.seq = p.e_wait[2 * s + e] = ++e_seq;
+      store->submit(rq);
+    }
+  }
+}
+
 // This rank's rows: the lookups (every rank's cells, all-gathered), then every rank's quarter of the
 // keys and the value with every rank's weights (one GEMM of four segments), the partial dots in the
 // decode step's per-rank pieces, and the combine summing them in rank order.
+static comm::DevChannel pf_ag_ch(const comm::DevChannel& ch);
+
 void Model::Impl::engram_apply_p(int L, int M, int set) {
   NVTX_RANGE("engram L%02d", L);
   Prefill& p = *pf;
@@ -577,7 +620,7 @@ void Model::Impl::engram_apply_p(int L, int M, int set) {
   const LayerW& w = lw[L];
   const PLayer& g = p.pl[L];
   ops::wait_seq(&p.e_done[2 * set + e], &p.e_wait[2 * set + e], st);
-  comm::allgather(ch, p.e_send[set][e], p.e_gath, p.e_seg[set][e], st);
+  comm::allgather(pf_ag_ch(ch), p.e_send[set][e], p.e_gath, p.e_seg[set][e], st);
   const int n = p.n;
   if (n == 0) return;
   ops::engram_pack(p.e_gath, p.e_off[set][e] + (size_t)p.r0 * kEngramCols, n, p.e_xq, p.e_xs, st);
@@ -873,7 +916,9 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       }
       if (pr) prof_rec(p, Prefill::kPrAttnBnd, st);
       static const int pf_fp4_min_m = std::getenv("DSGB10_PF_FP4_MINM") ? std::atoi(std::getenv("DSGB10_PF_FP4_MINM")) : 1024;
-      const bool fp4_ffn = p.moe_fp4 && p.moe_at > 0 && L < 20 && (!dsk::moe_prefill_fuses(M) || M >= pf_fp4_min_m);
+      const bool fp4_down_ok =
+          p.moe_at > 0 || dsk::moe_down_p24a_dmr_can(ch, M, Q, nullptr, true, p.moe_bf16rs);
+      const bool fp4_ffn = p.moe_fp4 && fp4_down_ok && L < 20 && (!dsk::moe_prefill_fuses(M) || M >= pf_fp4_min_m);
       const bool fp8_ffn = !fp4_ffn && !dsk::moe_prefill_fuses(M) && L < 20;
       static const bool ag_split_a = [] {
         const char* e = std::getenv("DSGB10_PF_AG_SPLIT");
@@ -929,13 +974,15 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       }
     } else {
       static const int pf_fp4_min_m = std::getenv("DSGB10_PF_FP4_MINM") ? std::atoi(std::getenv("DSGB10_PF_FP4_MINM")) : 1024;
-      const bool fp4_ffn = p.moe_fp4 && p.moe_at > 0 && L < 20 && (!dsk::moe_prefill_fuses(M) || M >= pf_fp4_min_m);
+      const bool fp4_down_ok =
+          p.moe_at > 0 || dsk::moe_down_p24a_dmr_can(ch, M, Q, nullptr, true, p.moe_bf16rs);
+      const bool fp4_ffn = p.moe_fp4 && fp4_down_ok && L < 20 && (!dsk::moe_prefill_fuses(M) || M >= pf_fp4_min_m);
       const bool fp8_ffn = !fp4_ffn && !dsk::moe_prefill_fuses(M) && L < 20;
       static const bool ag_split_a = [] {
         const char* e = std::getenv("DSGB10_PF_AG_SPLIT");
         return !e || std::atoi(e) != 0;
       }();
-      const bool can_slice = ((fp4_ffn && g.sh_w1_4 && g.sh_w3_4 && g.sh_w2_4) || fp8_ffn) &&
+      const bool can_slice = !p.in_paired && ((fp4_ffn && g.sh_w1_4 && g.sh_w3_4 && g.sh_w2_4) || fp8_ffn) &&
                              p.dp_sh && ag_split_a && !ll && !(opt.wave_probe >> L & 1);
       const int ag_s = can_slice ? pf_ag_slices(Q) : 1;
       p.ag_slices = ag_s;
@@ -1099,7 +1146,7 @@ static const int* pf_rsb() {
 }
 
 
-// Paired 2-chunk FFN front: router + early allgather(yq, ys) + allgather(ridx, rwts) overlapped with dp_sh -> p.sh_sub.
+// Paired 2-chunk FFN front: router + early allgather(yq/yq4, ys/ys4) + allgather(ridx, rwts) overlapped with dp_sh -> p.sh_sub.
 void Model::Impl::ffn_front_paired_p(int L, int M, bool defer_join) {
   NVTX_RANGE("ffn_front L%02d", L);
   Prefill& p = *pf;
@@ -1107,8 +1154,10 @@ void Model::Impl::ffn_front_paired_p(int L, int M, bool defer_join) {
   const PLayer& g = p.pl[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
   const comm::AgSeg ag[4] = {
-      {p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
-      {p.ys + (size_t)r0 * (kDim / 32), p.ys, (size_t)Q * (kDim / 32)},
+      p.moe_fp4 ? comm::AgSeg{p.yq4 + (size_t)r0 * (kDim / 2), p.yq4, (size_t)Q * (kDim / 2)}
+                : comm::AgSeg{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
+      p.moe_fp4 ? comm::AgSeg{p.ys4 + (size_t)r0 * (kDim / 32), p.ys4, (size_t)Q * (kDim / 32)}
+                : comm::AgSeg{p.ys + (size_t)r0 * (kDim / 32), p.ys, (size_t)Q * (kDim / 32)},
       {p.ridx + (size_t)r0 * kTopK, p.ridx, (size_t)Q * kTopK * 4},
       {p.rwts + (size_t)r0 * kTopK, p.rwts, (size_t)Q * kTopK * 4},
   };
@@ -1126,10 +1175,17 @@ void Model::Impl::ffn_front_paired_p(int L, int M, bool defer_join) {
   cs_after(p, st, 3);
   comm::allgather_multi(pf_ag_ch(ch), ag + 2, 2, p.cs, pf_rsb()[3]);
   if (n > 0) {
-    dsk::gemm_fp8_swiglu_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.sh_w1, g.sh_s1, g.sh_w3,
-                           g.sh_s3, kRanks * kInterPart, kDim, p.shq_dp, p.shs_dp, st);
-    const dsk::Fp8Seg sh2{g.sh_w2, g.sh_s2, p.sh_sub, kDim};
-    dsk::gemm_fp8_p(p.shq_dp, p.shs_dp, n, &sh2, 1, kRanks * kInterPart, st);
+    if (p.moe_fp4 && g.sh_w1_4 && g.sh_w3_4 && g.sh_w2_4) {
+      dsk::gemm_mxf4_swiglu_p(p.yq4 + (size_t)r0 * (kDim / 2), p.ys4 + (size_t)r0 * (kDim / 32), n,
+                              g.sh_w1_4, g.sh_s1_4, g.sh_w3_4, g.sh_s3_4, kRanks * kInterPart, kDim,
+                              p.shq_dp, p.shs_dp, st);
+      dsk::gemm_mxf4_k64_p(p.shq_dp, p.shs_dp, n, g.sh_w2_4, g.sh_s2_4, kDim, kRanks * kInterPart, p.sh_sub, st);
+    } else {
+      dsk::gemm_fp8_swiglu_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.sh_w1, g.sh_s1, g.sh_w3,
+                             g.sh_s3, kRanks * kInterPart, kDim, p.shq_dp, p.shs_dp, st);
+      const dsk::Fp8Seg sh2{g.sh_w2, g.sh_s2, p.sh_sub, kDim};
+      dsk::gemm_fp8_p(p.shq_dp, p.shs_dp, n, &sh2, 1, kRanks * kInterPart, st);
+    }
   }
   if (!defer_join) rs_join(p, st);
 }
@@ -1141,7 +1197,9 @@ void Model::Impl::ffn_p(int L, int M) {
   const int Q = p.rq, r0 = p.r0, n = p.n;
   const bool pr = p.prof && L < 20;
   static const int pf_fp4_min_m = std::getenv("DSGB10_PF_FP4_MINM") ? std::atoi(std::getenv("DSGB10_PF_FP4_MINM")) : 1024;
-  const bool moe_fp4 = p.moe_fp4 && p.moe_at > 0 && L < 20 && (!dsk::moe_prefill_fuses(M) || M >= pf_fp4_min_m);
+  const bool fp4_down_ok =
+      p.moe_at > 0 || dsk::moe_down_p24a_dmr_can(ch, M, Q, nullptr, true, p.moe_bf16rs);
+  const bool moe_fp4 = p.moe_fp4 && fp4_down_ok && L < 20 && (!dsk::moe_prefill_fuses(M) || M >= pf_fp4_min_m);
   const bool fuses = dsk::moe_prefill_fuses(M) && !moe_fp4;
   const bool dp_sh = p.dp_sh && L < 20 && !fuses;
   const PLayer& g = p.pl[L];
@@ -1266,7 +1324,9 @@ void Model::Impl::ffn_p(int L, int M) {
   dsk::MoePCfg mc;
   mc.phases = (dp_sh || ll) ? (1 | 4) : (1 | 2 | 4);
   mc.fp4_act = moe_fp4;
-  const bool use_dmr = !fuses && p.moe_at == 0 && !moe_fp4 && dsk::moe_down_p24a_dmr_can(ch, M, Q, &mc.hq_perm);
+  const bool dmr_bf16 = moe_fp4 && p.moe_bf16rs;
+  const bool use_dmr = !fuses && p.moe_at == 0 &&
+                       dsk::moe_down_p24a_dmr_can(ch, M, Q, &mc.hq_perm, moe_fp4, dmr_bf16);
   if (rep_moe_opt) {
     mc.tile_rows = M <= 160 ? 16 : 32;
     if (!dp_sh && !ll) mc.side = p.cs;  // overlap shared expert with k_moe_bucket + up wave-tail on idle p.cs
@@ -1302,7 +1362,8 @@ void Model::Impl::ffn_p(int L, int M) {
     }
   } else if (use_dmr) {
     if (!dsk::moe_down_p24a_dmr(ch, p.moe_ws, M, kExperts, Q, w.moe, p.sub, kDim,
-                                dp_sh ? p.sh_sub : nullptr, st, p.cs, pf_rsb()[1], mc.hq_perm))
+                                dp_sh ? p.sh_sub : nullptr, st, p.cs, pf_rsb()[1], mc.hq_perm,
+                                moe_fp4, dmr_bf16))
       die("ffn_p: moe_down_p24a_dmr unexpectedly declined");
   } else if (use_fuse_bf16rs) {
     // Wave 8B: small-M fused MoE (incremental turns + CED replay) in fstrips + BF16-wire RS straight to p.sub
@@ -1637,10 +1698,12 @@ uint64_t Model::Impl::prefill_paired(int a, int M, const Sampling* sp, int handl
   const int r0_0 = rank * Q0, n0 = std::max(0, std::min(Q0, M0 - r0_0));
   const int r0_1 = rank * Q1, n1 = std::max(0, std::min(Q1, M1 - r0_1));
   bool hq_perm0 = false, hq_perm1 = false;
-  const bool dmr0 = dsk::moe_down_p24a_dmr_can(ch, M0, Q0, &hq_perm0);
-  const bool dmr1 = dsk::moe_down_p24a_dmr_can(ch, M1, Q1, &hq_perm1);
+  const bool pair_fp4 = p.moe_fp4;
+  const bool pair_bf16 = pair_fp4 && p.moe_bf16rs;
+  const bool dmr0 = dsk::moe_down_p24a_dmr_can(ch, M0, Q0, &hq_perm0, pair_fp4, pair_bf16);
+  const bool dmr1 = dsk::moe_down_p24a_dmr_can(ch, M1, Q1, &hq_perm1, pair_fp4, pair_bf16);
   const bool can_pair =
-      p.paired && p.dp_attn && p.dp_sh && p.moe_at == 0 && !p.moe_fp4 && img_span.empty() && opt.wave_probe == 0 &&
+      p.paired && p.dp_attn && p.dp_sh && p.moe_at == 0 && img_span.empty() && opt.wave_probe == 0 &&
       !(loop_depth >= 2 && loop_st.loaded) && M0 >= 4096 && M1 >= 4096 && M0 <= p.cap && M1 <= p.cap &&
       (M0 % 64 == 0) && dmr0 && dmr1 && (hq_perm0 == hq_perm1) &&
       dsk::moe_prefill_paired_fits(p.cap, M0, M1, kExperts);
@@ -1657,16 +1720,24 @@ uint64_t Model::Impl::prefill_paired(int a, int M, const Sampling* sp, int handl
   drain();
   dsk::prefill_tune_poll();
 
-  int set0 = -1;
-  for (int k = 0; k < 2; ++k)
+  const int n_esets = p.paired ? Prefill::kEngramSets : 2;
+  int set0 = -1, set1 = -1;
+  for (int k = 0; k < n_esets; ++k) {
     if (p.e_pos0[k] == a0 && p.e_n[k] == M0) set0 = k;
-  if (set0 < 0) {
-    set0 = 1 - p.e_last;
-    prefill_engram(a0, M0, set0);
+    if (p.e_pos0[k] == a1 && p.e_n[k] == M1) set1 = k;
   }
-  const int set1 = 1 - set0;
-  prefill_engram(a1, M1, set1);
-  p.e_last = set1;
+  if (set0 < 0 && set1 < 0) {
+    set0 = next_engram_bank(p);
+    set1 = set0 ^ 1;
+    prefill_engram_pair(a0, M0, set0, a1, M1, set1);
+  } else if (set0 < 0) {
+    set0 = set1 ^ 1;
+    prefill_engram(a0, M0, set0);
+  } else if (set1 < 0) {
+    set1 = set0 ^ 1;
+    prefill_engram(a1, M1, set1);
+  }
+  p.e_last = set0;
 
   std::vector<std::pair<int, uint8_t*>> snaps0, snaps1;
   for (int s : snap_pos) {
@@ -1683,6 +1754,7 @@ uint64_t Model::Impl::prefill_paired(int a, int M, const Sampling* sp, int handl
   float *const ap0 = p.a_pre, *const apo0 = p.a_post, *const ac0 = p.a_comb;
   float *const pm0 = p.pm, *const fp0 = p.f_post, *const fc0 = p.f_comb;
   uint8_t *const yq0 = p.yq, *const ys0 = p.ys;
+  uint8_t *const yq4_0 = p.yq4, *const ys4_0 = p.ys4;
   int* const ridx0 = p.ridx;
   float* const rwts0 = p.rwts;
   int* tk0[kIdxSlots];
@@ -1693,7 +1765,7 @@ uint64_t Model::Impl::prefill_paired(int a, int M, const Sampling* sp, int handl
       p.x = x0; p.mid = mid0; p.y = y0; p.sh_sub = sh0;
       p.a_pre = ap0; p.a_post = apo0; p.a_comb = ac0;
       p.pm = pm0; p.f_post = fp0; p.f_comb = fc0;
-      p.yq = yq0; p.ys = ys0; p.ridx = ridx0; p.rwts = rwts0;
+      p.yq = yq0; p.ys = ys0; p.yq4 = yq4_0; p.ys4 = ys4_0; p.ridx = ridx0; p.rwts = rwts0;
       for (int i = 0; i < kIdxSlots; ++i) p.topk[i] = tk0[i];
       p.rq = Q0; p.r0 = r0_0; p.n = n0; p.a_cur = a0;
     } else {
@@ -1702,6 +1774,10 @@ uint64_t Model::Impl::prefill_paired(int a, int M, const Sampling* sp, int handl
       p.pm = p.p2_pm; p.f_post = p.p2_f_post; p.f_comb = p.p2_f_comb;
       p.yq = yq0 + (size_t)M0 * kDim;
       p.ys = ys0 + (size_t)M0 * (kDim / 32);
+      if (pair_fp4) {
+        p.yq4 = yq4_0 + (size_t)M0 * (kDim / 2);
+        p.ys4 = ys4_0 + (size_t)M0 * (kDim / 32);
+      }
       p.ridx = ridx0 + (size_t)M0 * kTopK;
       p.rwts = rwts0 + (size_t)M0 * kTopK;
       for (int i = 0; i < kIdxSlots; ++i) p.topk[i] = p.p2_topk;
@@ -1747,25 +1823,37 @@ uint64_t Model::Impl::prefill_paired(int a, int M, const Sampling* sp, int handl
     ffn_front_paired_p(L, M1);
 
     const LayerW& w = lw[L];
-    dsk::moe_prefill_paired_up(yq0, ys0, M0, M1, ridx0, rwts0, kExperts, w.moe, p.moe_ws, st, hq_perm0);
+    dsk::moe_prefill_paired_up(pair_fp4 ? yq4_0 : yq0, pair_fp4 ? ys4_0 : ys0, M0, M1, ridx0, rwts0, kExperts,
+                               w.moe, p.moe_ws, st, hq_perm0, pair_fp4);
 
     const bool next_is_eng = (L + 1 < kLayers) && engram_layer(L + 1) && store;
     const int nL = (L + 1 < kLayers && !next_is_eng) ? L + 1 : -1;
+    static const bool paired_w2 =
+        !std::getenv("DSGB10_PF_PAIRED_W2") || std::atoi(std::getenv("DSGB10_PF_PAIRED_W2")) != 0;
+    if (pair_fp4 && pair_bf16 && paired_w2) {
+      if (!dsk::moe_down_p24a_dmr_paired_both(ch, p.moe_ws, M0, M1, kExperts, Q0, Q1, w.moe, p.sub, p.yraw, kDim,
+                                              sh0, p.p2_sh_sub, st, p.cs, pf_rsb()[1]))
+        die("prefill_paired: dmr_both declined");
+      use_half(0);
+      if (p.n > 0) boundary_p(p.n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, p.x, nL, 0, p.a_pre, p.a_post, p.a_comb);
+      use_half(1);
+      if (p.n > 0) boundary_p(p.n, p.yraw, p.mid, p.f_post, p.f_comb, p.pm, p.x, nL, 0, p.a_pre, p.a_post, p.a_comb);
+    } else {
+      use_half(0);
+      if (!dsk::moe_down_p24a_dmr_paired(ch, p.moe_ws, M0, M1, 0, kExperts, Q0, w.moe, p.sub, kDim, p.sh_sub, st,
+                                         p.cs, pf_rsb()[1], hq_perm0, pair_fp4, pair_bf16))
+        die("prefill_paired: dmr(C0) declined");
+      if (p.n > 0) boundary_p(p.n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, p.x, nL, 0, p.a_pre, p.a_post, p.a_comb);
 
-    use_half(0);
-    if (!dsk::moe_down_p24a_dmr_paired(ch, p.moe_ws, M0, M1, 0, kExperts, Q0, w.moe, p.sub, kDim, p.sh_sub, st,
-                                       p.cs, pf_rsb()[1], hq_perm0))
-      die("prefill_paired: dmr(C0) declined");
-    if (p.n > 0) boundary_p(p.n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, p.x, nL, 0, p.a_pre, p.a_post, p.a_comb);
-
-    use_half(1);
-    if (!dsk::moe_down_p24a_dmr_paired(ch, p.moe_ws, M0, M1, 1, kExperts, Q1, w.moe, p.sub, kDim, p.sh_sub, st,
-                                       p.cs, pf_rsb()[1], hq_perm1))
-      die("prefill_paired: dmr(C1) declined");
-    if (p.n > 0) boundary_p(p.n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, p.x, nL, 0, p.a_pre, p.a_post, p.a_comb);
+      use_half(1);
+      if (!dsk::moe_down_p24a_dmr_paired(ch, p.moe_ws, M0, M1, 1, kExperts, Q1, w.moe, p.sub, kDim, p.sh_sub, st,
+                                         p.cs, pf_rsb()[1], hq_perm1, pair_fp4, pair_bf16))
+        die("prefill_paired: dmr(C1) declined");
+      if (p.n > 0) boundary_p(p.n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, p.x, nL, 0, p.a_pre, p.a_post, p.a_comb);
+    }
   }
 
-  p.e_pos0[0] = p.e_pos0[1] = -1;
+  p.e_pos0[set0] = p.e_pos0[set1] = -1;
   CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
 
   use_half(0);
@@ -1828,11 +1916,12 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   drain();  // the decode buffers and the Engram sets are free; earlier steps' state is in place
   dsk::prefill_tune_poll();  // DSGB10_PF_TUNE=@FILE
   // this chunk's Engram lookups, unless prefill_lookup() started them
+  const int n_esets = p.paired ? Prefill::kEngramSets : 2;
   int set = -1;
-  for (int k = 0; k < 2; ++k)
+  for (int k = 0; k < n_esets; ++k)
     if (p.e_pos0[k] == a && p.e_n[k] == M) set = k;
-  if (set < 0) {  // after the drain either set is free on the device
-    set = 1 - p.e_last;
+  if (set < 0) {  // after the drain the next bank is free on the device
+    set = next_engram_bank(p);
     prefill_engram(a, M, set);
   }
   p.e_last = set;
@@ -2334,7 +2423,7 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
     die("model: prefill_batch M=%d M_rep=%d lin=%d (cap %d/%d)", M, M_rep, lin_off[N], p.cap, lin_cap);
   drain();
   dsk::prefill_tune_poll();
-  const int set = 1 - p.e_last;
+  const int set = next_engram_bank(p);
   prefill_engram_batch(N, slots, off.data(), lens, tokens, M, set, pos0);
   p.e_last = set;
 
@@ -2611,9 +2700,13 @@ size_t Model::prefill_init(comm::Ring& ring) {
 void Model::prefill_lookup(int a, int M) {
   d_->prefill_alloc();
   Prefill& p = *d_->pf;
-  if (p.paired) return;
-  // not the set of the chunk in flight; the other one's chunk has finished (prefill() drains first)
-  d_->prefill_engram(a, M, 1 - p.e_last);
+  const int bank = next_engram_bank(p);
+  if (p.paired && M > p.cap && M <= 2 * p.cap) {
+    const int M0 = paired_split_m0(M, p.cap), M1 = M - M0;
+    d_->prefill_engram_pair(a, M0, bank, a + M0, M1, bank + 1);
+  } else if (M >= 1 && M <= p.cap) {
+    d_->prefill_engram(a, M, bank);
+  }
 }
 
 uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced) {
