@@ -223,10 +223,12 @@ case "$PROFILE" in
   balanced)
     # Exact FP8 decode (DEC_FP4=0, DEC_GATE=0) + exact FP8 wide (WIDE_FP4=0) + MiaAI-Lab lossless-accuracy
     # OEA=4,12,9 (keeps top-4 experts exact, FQ_RENORM=0, THINK_EXACT=3, THINK_OEA=4,12, DSML_EXACT=1) + Wave 12 16K prefill
-    # + 100%-lossless ratio draft gate (cfmlp_wave12.bin): ~154 tok/s c=1, ~15.4-16K cold prefill, lossless quality.
-    test -f "$CF_MLP_FILE" || { echo "ERROR: Missing $CF_MLP_FILE"; exit 1; }
+    # + CML confidence gate (cfmlp_cml.bin when present, else cfmlp_wave12.bin) with DRAFT1=5 / DRAFT_DYN=5 / thresh gate.
+    BAL_CF_MLP="$CF_MLP_FILE"
+    [ -z "$ENV_CF_MLP_FILE" ] && [ -f "$CF_MLP_LOSSLESS_FILE" ] && BAL_CF_MLP="$CF_MLP_LOSSLESS_FILE"
+    test -f "$BAL_CF_MLP" || { echo "ERROR: Missing $BAL_CF_MLP"; exit 1; }
     ARGS+=(
-      "--setenv" "DSGB10_CF_MLP=$CF_MLP_FILE"
+      "--setenv" "DSGB10_CF_MLP=$BAL_CF_MLP"
       "--setenv" "DSGB10_DEC_FP4=0"
       "--setenv" "DSGB10_DEC_GATE=0"
       "--setenv" "DSGB10_WIDE_FP4=0"
@@ -249,9 +251,9 @@ case "$PROFILE" in
       "--setenv" "DSGB10_PF_AG_CHUNK=1048576"
       "--setenv" "DSGB10_PF_AG_SLICES=2"
       "--setenv" "DSGB10_PF_ZERO_ON_CONSUME=0"
-      "--setenv" "DSGB10_DRAFT_DYN=2"
-      "--spec-gate" "ratio"
-      "--spec-row-ms" "19.94,22.97,26.20,29.49,34.34,37.73,42.51,44.84"
+      "--setenv" "DSGB10_DRAFT1=5"
+      "--setenv" "DSGB10_DRAFT_DYN=5"
+      "--spec-gate" "thresh"
       "--setenv" "DSGB10_THINK_EXACT=3"
       "--setenv" "DSGB10_THINK_OEA=4,12"
       "--setenv" "DSGB10_DSML_EXACT=1"
