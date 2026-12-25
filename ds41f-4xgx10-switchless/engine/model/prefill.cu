@@ -2265,7 +2265,10 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
         const dsk::Fp8Seg wob_seg{g.wob_all, g.sob_all, p.sub, kDim};
         dsk::gemm_fp8_p(p.oq, p.os, n, &wob_seg, 1, kRanks * kOPart, st);
       }
-      const bool fp4_ffn = p.moe_fp4 && p.moe_at > 0 && !dsk::moe_prefill_fuses(M) && L < 20;
+      static const int pf_fp4_min_m = std::getenv("DSGB10_PF_FP4_MINM") ? std::atoi(std::getenv("DSGB10_PF_FP4_MINM")) : 1024;
+      const bool fp4_down_ok =
+          p.moe_at > 0 || dsk::moe_down_p24a_dmr_can(ch, M, Q, nullptr, true, p.moe_bf16rs);
+      const bool fp4_ffn = p.moe_fp4 && fp4_down_ok && L < 20 && (!dsk::moe_prefill_fuses(M) || M >= pf_fp4_min_m);
       p.ag_slices = 1;
       boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb, fp4_ffn);
     } else {

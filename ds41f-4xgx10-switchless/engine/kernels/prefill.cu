@@ -1814,6 +1814,150 @@ __global__ void __launch_bounds__(128, 4) k_moe_down_p16(MoePArgs a) {
   k_moe_down_p_body<FUSED, H, CS, 16>(a);
 }
 
+// 4-CTA/SM grouped-column-block down kernel for TR=16 (wide decode R=17..96 & ced_replay M=128):
+// loads the 16-row tile's hq/hs ONCE into static SMEM (~13.9 KB) and streams a.gcb consecutive 128-col
+// blocks continuously with D=3 lookahead (supporting CS 1-bit scale codes). 0-ULP bit-identical to k_moe_down_p16.
+template <int D, bool FUSED, bool H, bool CS = false>
+__global__ void __launch_bounds__(128, 4) k_moe_down_g16(MoePArgs a) {
+  constexpr int TR = 16, LDA = kInterP, LDO = 128 + 8, NS = kP2P;
+  static_assert(NS % D == 0, "the ring holds whole steps of a column block");
+  __shared__ __align__(16) uint8_t sA[TR * LDA];
+  __shared__ __align__(16) uint8_t sS[TR * kKB2P];
+  __shared__ __align__(16) __nv_bfloat16 sO[TR][LDO];
+  __shared__ int sgrp[TR], nsgrp;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  pdl_launch_dependents();
+  pdl_wait();
+  const int tile = FUSED ? blockIdx.x : blockIdx.y;
+  if (tile >= *a.ntiles) return;
+  const int4 te = a.tiles[tile];
+  const int cb1 = a.cb0 + (FUSED ? blockIdx.y : blockIdx.x) * a.gcb, nb = min(a.gcb, a.cb0 + a.ncb - cb1);
+  const int e = te.x, base = te.y, rows = te.z;
+  const uint64_t pol_w = l2_policy((a.l2 & 2) && te.w <= TR);
+  const uint64_t pol_h = l2_policy(a.l2 & 4 ? 2 : 0);
+  const uint64_t pol_o = l2_policy(FUSED ? (a.l2 & 4 ? 2 : 0) : (a.l2 & 2 ? 1 : 0));
+  const uint32_t sA0 = smem_addr(sA);
+  for (int i = tid; i < TR * (LDA / 16); i += 128) {
+    const int r = i / (LDA / 16), c16 = i % (LDA / 16);
+    cp_async16<H>(sA0 + r * LDA + 32 * ((c16 >> 1) ^ ((r >> 1) & 1)) + 16 * (c16 & 1),
+                  a.hq + (size_t)(base + (r < rows ? r : 0)) * kInterP + 16 * c16, r < rows, pol_h);
+  }
+  cp_async_commit();
+  for (int i = tid; i < TR * kKB2P; i += 128) {
+    const int r = i / kKB2P;
+    sS[i] = r < rows ? a.hs[(size_t)(base + r) * kKB2P + i % kKB2P] : 127;
+  }
+  const int ngroups = (a.M + kGroupRows - 1) / kGroupRows;
+  int grp = 0, target = 0;
+  if (FUSED && tid < rows) {
+    grp = a.perm_tok[base + tid] / kGroupRows;
+    target = kTopK * (min(a.M, (grp + 1) * kGroupRows) - grp * kGroupRows);
+  }
+  const int nq_base = cb1 * 8 + 2 * warp;
+  const uint8_t* w0 = a.w.w2 + (size_t)e * kW2P + ((size_t)nq_base * kP2P * 32 + lane) * 16;
+  const uint8_t* s0 = a.w.s2 + (size_t)e * kS2P + ((size_t)nq_base * kP2P * 8 + g) * 4;
+  const uint32_t* c0 = CS ? (a.w.c2.code + ((size_t)e * kT2P + nq_base) * kB2P) : nullptr;
+  uint32_t fl_cur[2] = {0, 0}, fl_nxt[2] = {0, 0};
+  if constexpr (CS) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) fl_cur[i] = __ldg(c0 + (size_t)i * kB2P + kP2P);
+  }
+  uint4 w[D][2];
+  uint32_t s[D][2];
+  auto load = [&](int j, int b, int p, const uint32_t (&fl)[2]) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const size_t st = (size_t)(8 * b + i) * kP2P + p;
+      w[j][i] = ldg128<H>(w0 + st * 512, pol_w);
+      if constexpr (CS)
+        s[j][i] = ldg32_sel<H>(fl[i] >> p, 1u, s0 + st * 32, c0 + (size_t)(8 * b + i) * kB2P + p, pol_w);
+      else
+        s[j][i] = ldg32<H>(s0 + st * 32, pol_w);
+    }
+  };
+#pragma unroll
+  for (int j = 0; j < D; ++j) load(j, 0, j, fl_cur);
+  cp_async_wait<0>();
+  __syncthreads();
+  for (int b = 0; b < nb; ++b) {
+    if constexpr (CS) {
+      if (b + 1 < nb) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) fl_nxt[i] = __ldg(c0 + (size_t)(8 * (b + 1) + i) * kB2P + kP2P);
+      }
+    }
+    float acc[4][4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+#pragma unroll
+    for (int p = 0; p < NS; ++p) {
+      const int j = p % D;
+      uint32_t sw[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        sw[i] = s[j][i];
+        if constexpr (CS)
+          if (!((fl_cur[i] >> p) & 1u)) sw[i] = ((s[j][i] >> g) & 0x01010101u) + a.w.c2.base4;
+      }
+#pragma unroll
+      for (int blk = 0; blk < 2; ++blk) {
+        const int unit = 2 * p + blk;
+        const int off = 32 * (unit ^ ((g >> 1) & 1)) + 8 * t;
+        const uint2 lo = *reinterpret_cast<const uint2*>(sA + g * LDA + off);
+        const uint2 hi = *reinterpret_cast<const uint2*>(sA + (g + 8) * LDA + off);
+        const uint32_t sfa = sS[(g + 8 * (lane & 1)) * kKB2P + unit];
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            const uint32_t word = (&w[j][i].x)[2 * h + blk];
+            const uint32_t b0 = e2m1x4_expand(word & 0xFFFFu), b1 = e2m1x4_expand(word >> 16);
+            if (h == 0) {
+              if (blk == 0) mma_e4m3_e2m1_b<0>(acc[2 * i + h], lo.x, hi.x, lo.y, hi.y, b0, b1, sfa, sw[i]);
+              else mma_e4m3_e2m1_b<1>(acc[2 * i + h], lo.x, hi.x, lo.y, hi.y, b0, b1, sfa, sw[i]);
+            } else {
+              if (blk == 0) mma_e4m3_e2m1_b<2>(acc[2 * i + h], lo.x, hi.x, lo.y, hi.y, b0, b1, sfa, sw[i]);
+              else mma_e4m3_e2m1_b<3>(acc[2 * i + h], lo.x, hi.x, lo.y, hi.y, b0, b1, sfa, sw[i]);
+            }
+          }
+      }
+      const int next_b = b + (p + D) / NS;
+      if (next_b < nb) load(j, next_b, (p + D) % NS, next_b == b ? fl_cur : fl_nxt);
+    }
+    if constexpr (CS) {
+      fl_cur[0] = fl_nxt[0];
+      fl_cur[1] = fl_nxt[1];
+    }
+    const int ng = cb1 + b;
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int c = 32 * warp + 8 * j + 2 * t;
+      *reinterpret_cast<uint32_t*>(&sO[g][c]) = pack_bf16x2(acc[j][0], acc[j][1]);
+      *reinterpret_cast<uint32_t*>(&sO[g + 8][c]) = pack_bf16x2(acc[j][2], acc[j][3]);
+    }
+    __syncthreads();
+    for (int i = tid; i < rows * 16; i += 128) {
+      const int r = i >> 4, c8 = i & 15;
+      stg128<H>(a.dout + (size_t)(base + r) * kDimP + ng * 128 + 8 * c8,
+                *reinterpret_cast<const uint4*>(&sO[r][8 * c8]), pol_o);
+    }
+    if constexpr (FUSED) {
+      if (tid == 0) nsgrp = 0;
+      __threadfence();
+      __syncthreads();
+      if (tid < rows) {
+        if (atomicAdd(&a.done[ng * ngroups + grp], 1) == target - 1) {
+          __threadfence();
+          sgrp[atomicAdd(&nsgrp, 1)] = grp;
+        }
+      }
+      __syncthreads();
+      for (int i = 0; i < nsgrp; ++i) combine_group<H>(a, ng, sgrp[i]);
+    }
+  }
+}
+
 // Down, a CTA per (tile, a.gcb column blocks of 128): the tile's h rows go to shared memory once, w2
 // streams from global into registers D steps of 64 k ahead with no break between column blocks, and
 // each block's bf16 outputs leave through shared memory, 32 rows at a time, while the next block's
@@ -4991,7 +5135,15 @@ void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* 
     if (G > 0)
       launch_down_g(a, G, maxt, fused, h, st);
     else if (fused) {
-      if (tr == 16)
+      static const int down16_gcb = std::getenv("DSGB10_PF_DOWN16_GCB") ? std::atoi(std::getenv("DSGB10_PF_DOWN16_GCB")) : 0;
+      if (tr == 16 && down16_gcb >= 2) {
+        MoePArgs ag = a;
+        ag.gcb = down16_gcb;
+        const int ngb = (ncb + down16_gcb - 1) / down16_gcb;
+        launch_pdl(cs2 ? (h ? k_moe_down_g16<3, true, true, true> : k_moe_down_g16<3, true, false, true>)
+                       : (h ? k_moe_down_g16<3, true, true, false> : k_moe_down_g16<3, true, false, false>),
+                   dim3(maxt, ngb), dim3(128), 0, st, true, ag);
+      } else if (tr == 16)
         launch_pdl(cs2 ? (h ? k_moe_down_p16<true, true, true> : k_moe_down_p16<true, false, true>)
                        : (h ? k_moe_down_p16<true, true, false> : k_moe_down_p16<true, false, false>),
                    dim3(maxt, ncb), dim3(128), 0, st, true, a);

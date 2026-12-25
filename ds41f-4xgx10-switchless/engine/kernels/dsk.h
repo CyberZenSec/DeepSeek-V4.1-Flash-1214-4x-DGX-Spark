@@ -22,6 +22,7 @@ namespace dsk {
 constexpr int kLowRows = 8;
 constexpr int kMaxRows = 16;
 constexpr int kWRows = 64;                    // exact wide / moe_rows row ceiling
+constexpr int kWRows128 = 128;                // extended moe_rows128 ceiling (c=32 wide + ced_replay M=128)
 constexpr int kTopK = 6;                      // routed experts per row
 constexpr int kMaxUnion = kMaxRows * kTopK;  // distinct experts one MoE call can touch
 // The rows a call's kernels are built for: 8 up to 8 rows, 16 above.
@@ -338,6 +339,8 @@ size_t moe_rows_workspace_bytes();
 void moe_init();
 void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
               float* y, cudaStream_t st, int gq = 0, bool top3 = false);
+void moe_rows128(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w,
+                 void* ws, float* y, cudaStream_t st, int gq = 0);
 // The same with the router's selection fused in: both kernels run router_topk's selection on the
 // gate's logits [M][E] (fp32, E <= 512) themselves, so no top-k launch sits between gate and MoE;
 // idx_out/wts_out [M][6] (optional) receive it.

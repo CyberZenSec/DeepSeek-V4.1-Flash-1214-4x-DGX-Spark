@@ -130,6 +130,8 @@ case "$PROFILE" in
       "--setenv" "DSGB10_WIDE_FP4=0"
       "--setenv" "DSGB10_WIDE_BF16RS=1"
       "--setenv" "DSGB10_WIDE_WOA_FP8=1"
+      "--setenv" "DSGB10_WIDE_MOE_RG_MAXR=112"
+      "--setenv" "DSGB10_WIDE_ATTN_PIPE_MIN=128"
       "--setenv" "DSGB10_WIDE_THRESH=0.12"
       "--setenv" "DSGB10_WIDE_COST=24,2.2,70,0.24"
       "--setenv" "DSGB10_L2PF=d:d0=30,da=25,db=35,dh=25/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=60,w2=30,w3=15,w3i=30,w4=35/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32"
@@ -223,9 +225,16 @@ case "$PROFILE" in
   balanced)
     # Exact FP8 decode (DEC_FP4=0, DEC_GATE=0) + exact FP8 wide (WIDE_FP4=0) + MiaAI-Lab lossless-accuracy
     # OEA=4,12,9 (keeps top-4 experts exact, FQ_RENORM=0, THINK_EXACT=3, THINK_OEA=4,12, DSML_EXACT=1) + Wave 12 16K prefill
-    # + CML confidence gate (cfmlp_cml.bin when present, else cfmlp_wave12.bin) with DRAFT1=5 / DRAFT_DYN=5 / thresh gate.
+    # + 1214 confidence gate (cfmlp_1214_w1g.bin when present, else cfmlp_cml.bin / cfmlp_wave12.bin) with calibrated
+    # --spec-row-ms, compact row-group MoE (WIDE_MOE_RG_MAXR=112), unsplit attention pipe below 128, and grouped down16 replay.
     BAL_CF_MLP="$CF_MLP_FILE"
-    [ -z "$ENV_CF_MLP_FILE" ] && [ -f "$CF_MLP_LOSSLESS_FILE" ] && BAL_CF_MLP="$CF_MLP_LOSSLESS_FILE"
+    if [ -z "$ENV_CF_MLP_FILE" ]; then
+      if [ -f "$DATA_DIR/cfmlp_1214_w1g.bin" ]; then
+        BAL_CF_MLP="$DATA_DIR/cfmlp_1214_w1g.bin"
+      elif [ -f "$CF_MLP_LOSSLESS_FILE" ]; then
+        BAL_CF_MLP="$CF_MLP_LOSSLESS_FILE"
+      fi
+    fi
     test -f "$BAL_CF_MLP" || { echo "ERROR: Missing $BAL_CF_MLP"; exit 1; }
     ARGS+=(
       "--setenv" "DSGB10_CF_MLP=$BAL_CF_MLP"
@@ -234,6 +243,8 @@ case "$PROFILE" in
       "--setenv" "DSGB10_WIDE_FP4=0"
       "--setenv" "DSGB10_WIDE_BF16RS=1"
       "--setenv" "DSGB10_WIDE_WOA_FP8=1"
+      "--setenv" "DSGB10_WIDE_MOE_RG_MAXR=112"
+      "--setenv" "DSGB10_WIDE_ATTN_PIPE_MIN=128"
       "--setenv" "DSGB10_WIDE_THRESH=0.12"
       "--setenv" "DSGB10_WIDE_COST=24,2.2,70,0.24"
       "--setenv" "DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32"
@@ -258,10 +269,12 @@ case "$PROFILE" in
       "--setenv" "DSGB10_PF_ZERO_ON_CONSUME=0"
       "--setenv" "DSGB10_PF_FUSE_STRIPS=2"
       "--setenv" "DSGB10_PF_NO_DOUT=1"
+      "--setenv" "DSGB10_PF_DOWN16_GCB=5"
       "--setenv" "DSGB10_DRAFT1=5"
       "--setenv" "DSGB10_DRAFT_DYN=5"
       "--setenv" "DSGB10_CF_TAIL=1,0"
       "--spec-gate" "thresh"
+      "--spec-row-ms" "19.6,22.8,26.1,29.1,32.3,35.0,37.8,39.8"
       "--setenv" "DSGB10_THINK_EXACT=3"
       "--setenv" "DSGB10_THINK_OEA=4,12"
       "--setenv" "DSGB10_FQ_THINK_K0=4"

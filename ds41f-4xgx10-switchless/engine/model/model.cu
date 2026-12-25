@@ -1681,9 +1681,15 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   const bool fqx = (fq_exact_layers() >> L) & 1ull;  // fq: this layer routes exactly (no re-routing, no pruning)
   dsk::g_fq_exact_moe = fqx;
   const int lx = R > dsk::kLowRows && !wide ? r16_exact() : 0;
+  static const int wide_moe_rg_maxr = [] {
+    const char* e = getenv("DSGB10_WIDE_MOE_RG_MAXR");
+    int v = e ? atoi(e) : 0;
+    return v > dsk::kWRows128 ? dsk::kWRows128 : (v < 0 ? 0 : v);
+  }();
+  const bool use_wide_rg = wide && ((wx & 72) == 72 || (R <= wide_moe_rg_maxr && !((wx | lx) & 8)));
   // the wide step's shared expert beside the gate and the router (side stream sb), whenever the wide
-  // MoE (moe_prefill) runs; not with DSGB10_WIDE_EXACT's decode MoE (bit 8), which computes the shared expert itself
-  const bool wsh = wide && !(wx & 8) && wide_sh();
+  // MoE (moe_prefill) runs; not with DSGB10_WIDE_EXACT's decode MoE (bit 8) or moe_rows, which compute it
+  const bool wsh = wide && !(wx & 8) && !use_wide_rg && wide_sh();
   auto shared_side = [&] {
     fork(sb);
     dsk::MoePCfg sh;
@@ -1743,7 +1749,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   }
   if (!wide && gate_sep == 1 && R >= gate_sep_lo && R <= gate_sep_hi) k_gate_sep<<<R, 128, 0, st>>>(gl, nullptr);  // WOA
   if (route_shift) route_rotate<<<R, 128, 0, st>>>(gl, route_shift, route_group);  // bench only
-  if ((wx & 72) == 72) {  // exact wide: the decode MoE's sums over the whole step's union, every expert read once
+  if (use_wide_rg) {  // exact wide / opt-in RG: the decode MoE's sums over the whole step's union, every expert read once
     static const std::pair<int, int> oea = [] {  // the wide step's re-routing (lossy), as the plain wide body below
       int k0 = 0, kp = 0, mr = 0;
       if (const char* e = getenv("DSGB10_WIDE_OEA")) std::sscanf(e, "%d,%d", &k0, &kp);
@@ -1755,7 +1761,10 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
                            &in_d->rows, in_d->tokens, in_d->pos, in_d->slot, dsml_state, kMaxUnits, gb_bos);
     else
       dsk::router_topk(gl, gb, R, kExperts, ridx, rwts, kRouteScale, st, gb_bos, gb_pos);
-    dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq());
+    if (R <= dsk::kWRows)
+      dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq());
+    else
+      dsk::moe_rows128(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq());
   } else if ((wx | lx) & 8) {  // exact: the decode MoE (its own top-6) in groups of 16 (wide) or 8 rows: each group reads its experts
     dsk::MoeWeights mw = w.moe;
     if (!(dec_fp4 & 1) || (wx & 8)) mw.sh_w1_4 = mw.sh_w3_4 = mw.sh_w2_4 = nullptr;
