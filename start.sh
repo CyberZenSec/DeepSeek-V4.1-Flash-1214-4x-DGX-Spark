@@ -49,6 +49,7 @@ KV_UNITS="${KV_UNITS:-0}"
 WIDE_ROWS="${WIDE_ROWS:-640}"
 ENABLE_VISION="${ENABLE_VISION:-0}"
 VISION_PORT="${VISION_PORT:-18950}"
+SESSION_GIB="${SESSION_GIB:-14}"
 SESSION_MARGIN_GIB="${SESSION_MARGIN_GIB:-}"
 if [ -z "$SESSION_MARGIN_GIB" ]; then
   if [ "$ENABLE_VISION" = "1" ]; then SESSION_MARGIN_GIB=6; else SESSION_MARGIN_GIB=4; fi
@@ -84,7 +85,7 @@ if [ "${KV_UNITS:-0}" -gt 0 ]; then
   SLOT_ARGS=("--kv-units" "$KV_UNITS")
 fi
 ARGS=(
-  "--max-ctx" "$MAX_CTX" "--slots" "$SLOTS" "${SLOT_ARGS[@]}" "--session-margin-gib" "$SESSION_MARGIN_GIB"
+  "--max-ctx" "$MAX_CTX" "--slots" "$SLOTS" "${SLOT_ARGS[@]}" "--session-gib" "$SESSION_GIB" "--session-margin-gib" "$SESSION_MARGIN_GIB"
   "--setenv" "DSGB10_PF_SCRATCH=$PF_SCRATCH"
   "--setenv" "DSGB10_BUDGET=1" "--setenv" "DSGB10_DRAFT1=6" "--setenv" "DSGB10_WIDE=$WIDE_ROWS"
   "--setenv" "DSGB10_BATCH_PREFILL=1024,4" "--setenv" "DSGB10_BATCH_PREFILL_WAIT_MS=6,5,35"

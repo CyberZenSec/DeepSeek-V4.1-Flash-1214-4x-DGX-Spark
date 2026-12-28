@@ -12,7 +12,8 @@ MODEL_REPO=deepseek-ai/DeepSeek-V4.1-Flash-1214
 MODEL_NAME=DeepSeek-V4.1-Flash-1214
 SLOTS=64
 BIG_SLOTS=0
-KV_UNITS=112
+KV_UNITS=144
+SESSION_GIB=14
 WIDE_ROWS=256
 ENABLE_VISION=1
 PICO_FRONT_EXTRA="--thinking --effort 25 --max-image-rows 80000 --max-image-rows-in-flight 80000 --max-body-mb 128"
@@ -24,7 +25,7 @@ MS_SET="HOST_WFE=7"
 ### Model, Quantization & Memory Footprint
 - **Checkpoint:** `deepseek-ai/DeepSeek-V4.1-Flash-1214` (40 layers, 384 routed MoE experts + 1 shared, top-6 active, 64 attention heads, 4 KV-source layers `[2, 8, 14, 20]` with 2× compression + 128-tok SWA + TopK-512 sparse indexer, 2 Engram layers `[1, 14]`, 3-layer DSpark MTP block drafter, 32-layer Vision encoder).
 - **Quants & Weights (`PROFILE=balanced`):** Native **FP4 MoE** (`32×32` `ue8m0` scales) + **FP8** (`ue8m0`) attention/dense + **BF16** norms/router/LM-head — **`72.38 GiB/rank` (`289.5 GiB` cluster)**, running exact FP8 decode (`DEC_FP4=0`, `DEC_GATE=0`) and exact FP8 wide (`WIDE_FP4=0`), `DRAFT_FP4=79` (100% lossless verify), `CERT=2` bit-exact LM-head, exact-FP8 `--spec-row-ms` (`19.94..44.84`), `--top-p 0.95`, and gentle `OEA=4,12,9` (`FQ_RENORM=0`, `THINK_EXACT=3`, `THINK_OEA=4,12`, inactive at `c≤8`). **Zero solo MoE pruning** and **exact draft verification** at all temperatures.
-- **Context, Dynamic Buddy KV Pool (PR #15) & `spark-attic v0.1.9`:** `1,048,576` (**1M**) max context/session (YaRN 16×); **`112` × 64K dynamic buddy KV units = `7.34M` active GPU tokens** shared across `64` logical slots + **`12.00 GiB/rank` (`11.25 GiB/rank` kept between requests, `+21.4%` via `+2,044 MiB/rank` / `+8.0 GiB` cluster `spark-attic v0.1.9` CUDA VMM)** + **`32 GiB/rank` (`128 GiB` cluster) persistent NVMe spill**.
+- **Context, Dynamic Buddy KV Pool (PR #15), Memory Reclamation (PR #70) & `spark-attic v0.1.9`:** `1,048,576` (**1M**) max context/session (YaRN 16×); **`144` × 64K dynamic buddy KV units = `9.44M` active GPU tokens** (up to **9 concurrent 1M-context sessions**) shared across `64` logical slots + **`14.00 GiB/rank` (`56.0 GiB` cluster, `13.12 GiB/rank` kept between requests, including `+2,044 MiB/rank` / `+8.0 GiB` cluster `spark-attic v0.1.9` CUDA VMM)** + **`32 GiB/rank` (`128 GiB` cluster) persistent NVMe spill**. Enabled by `ScaleCode::raw` + 5-group weight arenas freeing **`+4.5+ GiB/rank`** (`4.03 GiB` MoE scales/router/mHC + `0.44 GiB` gathered attention + `75 MiB` head + lazy VMM Engram + shared `rope_plain`), verified live with **`11.6–13.5 GiB/rank` idle `MemAvailable`** (`14.6–17.1 GiB/rank` at `KV_UNITS=112` / `SESSION_GIB=12`) and `125` kept sessions (`2.09M` positions / `4.72 GiB`) restored in `25.2 ms`.
 
 ## Live Concurrency Decode Scaling (`c=1` → `c=64`)
 
@@ -113,6 +114,7 @@ Key takeaways:
   - **Streaming smoothness (`35d0b77` / `d5c3add` / `99a8e88` / PR #21 `@Muwahhidun` / `v1.5` Tier 2 `caba885`+`64cc0ca`+`db1e92a`):** Adaptive `PREFILL_INTERLEAVE_ROWS=1088`, cached-image continuation interleaving (`!clear_imgs`), `Frame::Submit` outside mutex, `TCP_NODELAY`, Round 3 adaptive SSE jitter buffer, DSML truncation hardening, `SESSION_MARGIN_GIB=6` with Vision, plus `DSGB10_PAUSE_DRAIN=1` (productively drains queued steps on `kCtlPauseHi`, `discarded=0`), `DSGB10_TOKENS_BURST=1`, `DSGB10_PF_DUE_FIRST=1`, `DSGB10_SSE_URGENT_PREFIX=1`, and `DSGB10_SSE_AUTH_HOLDBACK=1` — cutting `C=4` max stall during `20K` cold prefill from **`438.8 ms` → `234.3 ms` (`-46.6%`)** and steady `C=4` p50 from `24.4 → 22.8 ms`.
   - **PR #18 & PR #19 (`@habituallyidle`):** Startup Vision warm-up (`0.317s` warm image E2E) and `SessionTable::unplan()` / `PlanGuard` disconnect cleanup.
   - **Commit `537b29f` (`@njs-io`), gentle `OEA=4,12,9` + `FQ_RENORM=0` + `THINK_OEA=4,12`, and nested `function.namespace` fix.**
+  - **PR #70 / #71 / #76 (`149fb37` — Memory reclamation, sparse multi-turn Vision & fleet resilience):** `ScaleCode::raw` compact overflow table + 5-group weight arenas freeing `4.5+ GiB/rank` (`24/24` MoE kernel paths verified **0-bit exact**, `0` `compute-sanitizer` errors), lazy CUDA VMM Engram + shared `rope_plain`, sparse prefix-cached multi-turn Vision (`kFlagImagesSparse=512`, 256-bit mask for `200` images, `ablit` isolation, `NeedImages` fallback — cutting 30-image warm TTFT **`25.4×`** from `3,619 ms → 142.4 ms` with `0 ms` ViT), glibc `M_MMAP_THRESHOLD` leak fix, RDMA peer-drop `leave()`, `service.sh` lock-fd + away-box recovery, and per-rank `memwatch.h` (`10/10` unit tests, `86/86` Rust tests).
 
 ### Frontend (`dsfront`) & Vision
 - **PR #19 (Prompt/stream disconnect cancel):** Aborts in-flight prefill/decode immediately on client disconnect (`42,176`-token cold prompt cancelled in `555 ms` / `0` decode tokens).

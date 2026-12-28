@@ -5,7 +5,7 @@
   <img src="https://img.shields.io/badge/hardware-4x%20NVIDIA%20DGX%20Spark%20(GB10)-76b900?style=flat-square&labelColor=000000" alt="Hardware">
   <img src="https://img.shields.io/badge/decode%20@%20c=64-1,223%20tok/s%20(exact%20FP8)-16a34a?style=flat-square&labelColor=000000" alt="Decode">
   <img src="https://img.shields.io/badge/prefill-17.5K%20cold%20%7C%200.178s%20warm%20@%20128K-2563eb?style=flat-square&labelColor=000000" alt="Prefill">
-  <img src="https://img.shields.io/badge/KV%20pool-7.34M%20GPU%20tok%20(64%20slots)-7c3aed?style=flat-square&labelColor=000000" alt="KV Pool">
+  <img src="https://img.shields.io/badge/KV%20pool-9.44M%20GPU%20tok%20(144u%20%7C%2064%20slots)-7c3aed?style=flat-square&labelColor=000000" alt="KV Pool">
   <img src="https://img.shields.io/badge/quality-AIME%20100%25%20%7C%20GPQA%2091.9%25%20%7C%20MATH--500%20L5%2099.3%25-10b981?style=flat-square&labelColor=000000" alt="Quality">
   <img src="https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square&labelColor=000000" alt="License">
 </p>
@@ -22,7 +22,7 @@ Built first and foremost on **Patrick Moorhead's [`Picom-code/pico-dgx-ds4`](htt
 
 ## Measured Results (`PROFILE=balanced`)
 
-All numbers below were measured directly on our live 4× DGX Spark ring running `DeepSeek-V4.1-Flash-1214` with the default **`PROFILE=balanced`** configuration (`DEC_FP4=0`, `WIDE_FP4=0`, `OEA=4,12,9`, `THINK_OEA=4,12`, `FQ_RENORM=0`, `CERT=2`, exact-FP8 `--spec-row-ms`, `--top-p 0.95`, `SLOTS=64`, `KV_UNITS=112`, `MAX_CTX=1048576`).
+All numbers below were measured directly on our live 4× DGX Spark ring running `DeepSeek-V4.1-Flash-1214` with the default **`PROFILE=balanced`** configuration (`DEC_FP4=0`, `WIDE_FP4=0`, `OEA=4,12,9`, `THINK_OEA=4,12`, `FQ_RENORM=0`, `CERT=2`, exact-FP8 `--spec-row-ms`, `--top-p 0.95`, `SLOTS=64`, `KV_UNITS=144`, `SESSION_GIB=14`, `MAX_CTX=1048576`).
 
 ### 1. Quality — AIME 25+26, GPQA-Diamond, MATH-500 L5, HumanEval-164, IFEval & TB4.1
 
@@ -74,7 +74,7 @@ Measured across 64 dynamic buddy slots (`SLOTS=64`, `KV_UNITS=112`, coding promp
 | **`390K` (`389,922` tok)** (`0d00e7b`) | Cold / Warm (`99.9997%`) | `23.17 s` / **`0.055 s`** | **`16,829` / `7.06M eff tok/s` (`421×`)** |
 | **`735K` (`735,076` tok + `32` images)** (`37b342b`) | Cold (`0%` cache, live multimodal) | `47.32 s` (`47.24s` engine) | **`15,561 tok/s`** |
 
-- **KV capacity:** `112` × `64K` dynamic buddy KV units = **`7.34M` active GPU KV tokens** shared across **`64` logical slots** (`1,048,576` max context per session) + **`12.00 GiB/rank` (`48.0 GiB` cluster, `11.25 GiB/rank` kept between requests) warm GPU session store** (including **`+2.00 GiB/rank` / `+8.0 GiB` cluster** via `spark-attic v0.1.9` VMM) + **`32 GiB/rank` (`128 GiB` cluster) persistent NVMe spill**.
+- **KV capacity & memory headroom:** `144` × `64K` dynamic buddy KV units = **`9.44M` active GPU KV tokens** (up to **9 concurrent 1M-context sessions**) shared across **`64` logical slots** (`1,048,576` max context per session) + **`14.00 GiB/rank` (`56.0 GiB` cluster, `13.12 GiB/rank` kept between requests) warm GPU session store** (including **`+2.00 GiB/rank` / `+8.0 GiB` cluster** via `spark-attic v0.1.9` VMM) + **`32 GiB/rank` (`128 GiB` cluster) persistent NVMe spill** — unlocked by `ScaleCode::raw` + 5-group arena reclamation (`+4.5+ GiB/rank` freed) while still preserving **`11.6–13.5 GiB/rank` idle `MemAvailable`** (`14.6–17.1 GiB/rank` at `KV_UNITS=112` / `SESSION_GIB=12`).
 
 ### 4. Live Acceptance Verification
 
