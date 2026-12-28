@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "attn/launch.h"
@@ -372,9 +373,9 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
     route_f = fopen(rd, "wb");
     if (!route_f) die("model: DSGB10_ROUTE_DUMP %s", rd);
   }
-  rope_plain = dalloc<float2>((size_t)opt.max_ctx * 32);
+  rope_plain = dalloc<float2>((size_t)(opt.max_ctx + 8) * 32);
   rope_yarn = dalloc<float2>((size_t)opt.max_ctx * 32);
-  attn::rope_table_build(rope_plain, opt.max_ctx, false, st);
+  attn::rope_table_build(rope_plain, opt.max_ctx + 8, false, st);
   attn::rope_table_build(rope_yarn, opt.max_ctx, true, st);
   kstride = std::max(opt.max_ctx, kPoolBlocks * 8);
   kstride = (kstride + attn::kScoreAlign - 1) / attn::kScoreAlign * attn::kScoreAlign;
@@ -518,6 +519,7 @@ void Model::Impl::inject(Sink* sink, int L, const char* name, int pos0, int R, v
 // ---- weights ----------------------------------------------------------------------------------
 
 void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
+  file = &wf;
   ch = ring.dev();
   auto need = [&](const std::string& n, dsw::DType t, std::initializer_list<int64_t> shape) -> uint8_t* {
     const dsw::DeviceTensor& d = wf[n];
@@ -572,7 +574,7 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
   }
   float* hc_local = nullptr;
   double code_share = 0;  // the experts' scale codes: the share of 32-scale groups coded, summed over layers
-  size_t code_bytes = 0;
+  size_t code_bytes = 0, raw_bytes = 0;
   for (int L = opt.first_layer; L < opt.n_layers; ++L) {
     LayerW& w = lw[L];
     const std::string p = "layers." + std::to_string(L) + ".";
@@ -690,19 +692,13 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       tile4(e + "w3", w3, s3, kExperts * kInterPart, kDim);
       tile4(e + "w2", w2, s2, kExperts * kDim, kInterPart);
       m.w1 = w1, m.s1 = s1, m.w3 = w3, m.s3 = s3, m.w2 = w2, m.s2 = s2;
-      // the scales' 1-bit codes (dsk::scale_code), which the decode and prefill MoE kernels read; the codes'
-      // raw groups read the scales themselves, which stay
-      const size_t n13 = dsk::scale_code_words(kExperts, kInterPart, kDim / 32);
-      const size_t n2 = dsk::scale_code_words(kExperts, kDim, kInterPart / 32);
-      uint32_t* code = dalloc<uint32_t>(2 * n13 + n2);
-      int b1, b3, b2;
-      code_share += dsk::scale_code(s1, kExperts, kInterPart, kDim / 32, code, &b1, st) / 3;  // as many groups each
-      code_share += dsk::scale_code(s3, kExperts, kInterPart, kDim / 32, code + n13, &b3, st) / 3;
-      code_share += dsk::scale_code(s2, kExperts, kDim, kInterPart / 32, code + 2 * n13, &b2, st) / 3;
-      m.c1 = {code, (uint32_t)b1 * 0x01010101u};
-      m.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
-      m.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
-      code_bytes += (2 * n13 + n2) * 4;
+      // The kernels read the scales from their 1-bit codes, and the few groups the codes leave out from beside them.
+      // The raw scales themselves go with weight group 1 below (saving ~3.83 GiB/rank).
+      const dsk::CodedScales cs = dsk::code_scales(m, kExperts, st);
+      code_share += (cs.share[0] + cs.share[1] + cs.share[2]) / 3;  // as many groups each
+      code_bytes += cs.code_bytes;
+      raw_bytes += cs.raw_bytes;
+      if (wf[e + "w1.scale"].group == 1) m.s1 = m.s3 = m.s2 = nullptr;
       f8("ffn.shared_experts.w1", kInterPart, kDim, &m.sh_w1, &m.sh_s1);
       f8("ffn.shared_experts.w3", kInterPart, kDim, &m.sh_w3, &m.sh_s3);
       f8("ffn.shared_experts.w2", kDim, kInterPart, &m.sh_w2, &m.sh_s2);
@@ -717,16 +713,14 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
         mk_fp4(m.sh_w1, m.sh_s1, kInterPart, kDim, &m.sh_w1_4, &m.sh_s1_4);
         mk_fp4(m.sh_w3, m.sh_s3, kInterPart, kDim, &m.sh_w3_4, &m.sh_s3_4);
         mk_fp4(m.sh_w2, m.sh_s2, kDim, kInterPart, &m.sh_w2_4, &m.sh_s2_4);
-        const size_t sn13 = dsk::scale_code_words(1, kInterPart, kDim / 32);
-        const size_t sn2 = dsk::scale_code_words(1, kDim, kInterPart / 32);
-        uint32_t* scode = dalloc<uint32_t>(2 * sn13 + sn2);
-        int sb1, sb3, sb2;
-        dsk::scale_code(m.sh_s1_4, 1, kInterPart, kDim / 32, scode, &sb1, st);
-        dsk::scale_code(m.sh_s3_4, 1, kInterPart, kDim / 32, scode + sn13, &sb3, st);
-        dsk::scale_code(m.sh_s2_4, 1, kDim, kInterPart / 32, scode + 2 * sn13, &sb2, st);
-        m.sh_c1 = {scode, (uint32_t)sb1 * 0x01010101u};
-        m.sh_c3 = {scode + sn13, (uint32_t)sb3 * 0x01010101u};
-        m.sh_c2 = {scode + 2 * sn13, (uint32_t)sb2 * 0x01010101u};
+        dsk::MoeWeights sh_tmp{};
+        sh_tmp.s1 = m.sh_s1_4;
+        sh_tmp.s3 = m.sh_s3_4;
+        sh_tmp.s2 = m.sh_s2_4;
+        (void)dsk::code_scales(sh_tmp, 1, st);
+        m.sh_c1 = sh_tmp.c1;
+        m.sh_c3 = sh_tmp.c3;
+        m.sh_c2 = sh_tmp.c2;
       }
       if ((fp4_layer && (dec_fp4 & 2)) || (wfp4_layer && (wide_fp4 & (2 | 16))))
         mk_fp4(w.wob, w.sob, kDim, kOPart, &w.wob_4, &w.sob_4);
@@ -773,9 +767,12 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
   scratch = nullptr;
   scratch_bytes = 0;
   if (hc_local) CUDA_CHECK(cudaFree(hc_local));
+  const uint64_t freed1 = wf.drop(1);
   if (opt.n_layers > opt.first_layer)
-    std::printf("moe: the experts' scale codes, %.1f MiB: %.2f %% of their 32-scale groups coded\n", code_bytes / 1048576.0,
-                100 * code_share / (opt.n_layers - opt.first_layer));
+    std::printf("moe: the experts' scales as codes, %.1f MiB: %.2f %% of their 32-scale groups coded, the others' %.1f MiB "
+                "beside them; %.2f GiB freed (the scales, the router's and mHC's slices)\n",
+                code_bytes / 1048576.0, 100 * code_share / (opt.n_layers - opt.first_layer), raw_bytes / 1048576.0,
+                freed1 / 1073741824.0);
   if (const char* ld = getenv("DSGB10_LOOP_ADAPTER")) {
     if (*ld && loop::load(loop_st, ld, rank, kRanks)) {
       loop::ensure_scratch(loop_st, 8192 + 16);
@@ -1032,11 +1029,17 @@ size_t Model::Impl::code_head(int* raw_tiles) {
     die("model: the coded head decodes wrong in %llu places", (unsigned long long)bad);
   if (raw_tiles) *raw_tiles = raw;
   if (bytes < (size_t)kVocabPart * kDim * 2) {
-    CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(head), x, bytes, cudaMemcpyDeviceToDevice, st));
     head_coded = true;
+    if (file && (*file)["head.weight"].group) {
+      sync();
+      head = std::exchange(x, nullptr);
+      file->drop(4);
+    } else {
+      CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(head), x, bytes, cudaMemcpyDeviceToDevice, st));
+    }
   }
   sync();
-  CUDA_CHECK(cudaFree(x));
+  if (x) CUDA_CHECK(cudaFree(x));
   if (head_coded && spec) spec_head_coded();
   return head_coded ? bytes : 0;
 }
@@ -3684,6 +3687,20 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
 
 Model::Model(int rank, const Options& opt) : d_(std::make_unique<Impl>(rank, opt)) {}
 Model::~Model() = default;
+int Model::weight_group(const std::string& name) {
+  if (name == "head.weight") return 4;
+  int L = -1, at = 0;
+  if (std::sscanf(name.c_str(), "layers.%d.%n", &L, &at) != 1 || !at) return 0;
+  const std::string n = name.substr(at);
+  if ((n.starts_with("ffn.experts.") && n.ends_with(".scale")) || n == "ffn.gate.weight" || n == "hc_attn_fn" ||
+      n == "hc_ffn_fn")
+    return 1;
+  for (const char* t : {"attn.wq_a.", "attn.wkv."})
+    if (n.starts_with(t)) return 2;
+  for (const char* t : {"attn.wq_b.", "attn.wo_a."})
+    if (L < 20 && n.starts_with(t)) return 3;
+  return 0;
+}
 void Model::bind(dsw::WeightFile& wf, comm::Ring& ring) { d_->bind(wf, ring); }
 void Model::bind_ring2(comm::Ring& ring) { d_->ch2 = ring.dev(), d_->has_ch2 = true; }
 size_t Model::code_head(int* raw_tiles) { return d_->code_head(raw_tiles); }

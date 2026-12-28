@@ -384,6 +384,8 @@ struct Model::Impl {
   }
 
   // ---- chunks of many rows (prefill.cu) -----------------------------------------------------
+  dsw::WeightFile* file = nullptr;  // bind's WeightFile, for dropping replaced weight groups
+  void use_gathered(int g, int n);
   void prefill_alloc(comm::Ring* ring = nullptr);
   void prefill_engram(int a, int M, int set);  // the Engram lookups of positions [a, a + M) (hist's tokens)
   void prefill_engram_pair(int a0, int M0, int set0, int a1, int M1, int set1);  // L1(C0,C1) before L14(C0,C1)

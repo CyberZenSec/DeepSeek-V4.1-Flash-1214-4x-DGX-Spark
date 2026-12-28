@@ -1,6 +1,7 @@
 // The many-row path (prefill.cu): buffers for chunks of up to `cap` rows, made on the first prefill.
 #pragma once
 #include "model/impl.h"
+#include "model/vmm.h"
 
 namespace model::detail {
 
@@ -124,6 +125,7 @@ struct Prefill {
   // so the next chunk's (or pair's) lookups run while the current one computes.
   static constexpr int kEngramSets = 4;
   uint8_t *e_send[kEngramSets][2]{}, *e_gath, *e_xq, *e_xs, *e_part;
+  model::vmm::Growing e_send_mem[kEngramSets][2], e_gath_mem;
   uint32_t* e_off[kEngramSets][2]{};
   uint64_t *e_done, *e_wait;  // pinned [set][layer]: the store's completion flags, the seqs to wait for
   size_t e_seg[kEngramSets][2] = {};

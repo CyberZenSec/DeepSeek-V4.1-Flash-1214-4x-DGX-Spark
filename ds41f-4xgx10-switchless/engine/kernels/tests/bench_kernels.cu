@@ -964,15 +964,10 @@ static void bench_moe_real() {
   dsk::MoeWeights mwc = mw;  // mw with the scales' code (PF_CODE 1)
   if (code) {
     const size_t nc13 = dsk::scale_code_words(E, kI, kD / 32), nc2 = dsk::scale_code_words(E, kD, kI / 32);
-    uint32_t* dc;
-    CUDA_CHECK(cudaMalloc(&dc, (2 * nc13 + nc2) * 4));
-    int b[3];
-    const double f1 = dsk::scale_code(mw.s1, E, kI, kD / 32, dc, &b[0], 0);
-    const double f3 = dsk::scale_code(mw.s3, E, kI, kD / 32, dc + nc13, &b[1], 0);
-    const double f2 = dsk::scale_code(mw.s2, E, kD, kI / 32, dc + 2 * nc13, &b[2], 0);
-    mwc.c1 = {dc, (uint32_t)b[0] * 0x01010101u};
-    mwc.c3 = {dc + nc13, (uint32_t)b[1] * 0x01010101u};
-    mwc.c2 = {dc + 2 * nc13, (uint32_t)b[2] * 0x01010101u};
+    const dsk::CodedScales cs = dsk::code_scales(mwc, E, 0);
+    const uint32_t* dc = mwc.c1.code;  // w1's code, then w3's and w2's
+    const int b[3] = {(int)(mwc.c1.base4 & 0xFF), (int)(mwc.c3.base4 & 0xFF), (int)(mwc.c2.base4 & 0xFF)};
+    const double f1 = cs.share[0], f3 = cs.share[1], f2 = cs.share[2];
     // the code against the scales, and each expert's raw groups
     std::vector<uint8_t> h[3];
     std::vector<uint32_t> hc[3];
@@ -1236,14 +1231,11 @@ static void bench_mscale() {
   dsk::MoeWeights base{};
   base.w1 = dev_fill(NE * w13, 1), base.w3 = dev_fill(NE * w13, 3), base.w2 = dev_fill(NE * w2, 5);
   uint8_t *ds1, *ds3, *ds2;
-  uint32_t *dc1, *dc3, *dc2;
+  void* code_mem = nullptr;  // the layer's codes
   const size_t nc13 = dsk::scale_code_words(NE, kI, kD / 32), nc2 = dsk::scale_code_words(NE, kD, kI / 32);
   CUDA_CHECK(cudaMalloc(&ds1, NE * s13));
   CUDA_CHECK(cudaMalloc(&ds3, NE * s13));
   CUDA_CHECK(cudaMalloc(&ds2, NE * s2));
-  CUDA_CHECK(cudaMalloc(&dc1, nc13 * 4));
-  CUDA_CHECK(cudaMalloc(&dc3, nc13 * 4));
-  CUDA_CHECK(cudaMalloc(&dc2, nc2 * 4));
   base.s1 = ds1, base.s3 = ds3, base.s2 = ds2;
   std::vector<dsk::MoeWeights> W(nsh, base);
   for (int i = 0; i < nsh; ++i) {
@@ -1280,14 +1272,17 @@ static void bench_mscale() {
     CUDA_CHECK(cudaMemcpy(ds1, h1.data(), h1.size(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(ds3, h3.data(), h3.size(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(ds2, h2.data(), h2.size(), cudaMemcpyHostToDevice));
-    int b1, b3, b2;
-    const double f1 = dsk::scale_code(ds1, NE, kI, kD / 32, dc1, &b1, st);
-    const double f3 = dsk::scale_code(ds3, NE, kI, kD / 32, dc3, &b3, st);
-    const double f2 = dsk::scale_code(ds2, NE, kD, kI / 32, dc2, &b2, st);
+    dsk::MoeWeights cw = base;
+    cw.s1 = ds1, cw.s3 = ds3, cw.s2 = ds2;
+    if (code_mem) CUDA_CHECK(cudaFree(code_mem));
+    const dsk::CodedScales coded = dsk::code_scales(cw, NE, st);
+    code_mem = coded.mem;
+    const int b1 = cw.c1.base4 & 0xFF, b3 = cw.c3.base4 & 0xFF, b2 = cw.c2.base4 & 0xFF;
+    const double f1 = coded.share[0], f3 = coded.share[1], f2 = coded.share[2];
     std::vector<uint32_t> c1(nc13), c3(nc13), c2(nc2);
-    CUDA_CHECK(cudaMemcpy(c1.data(), dc1, nc13 * 4, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(c3.data(), dc3, nc13 * 4, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(c2.data(), dc2, nc2 * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(c1.data(), cw.c1.code, nc13 * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(c3.data(), cw.c3.code, nc13 * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(c2.data(), cw.c2.code, nc2 * 4, cudaMemcpyDeviceToHost));
     std::vector<int> r1, r3, r2;
     const size_t bad = check_code(h1, c1, NE, kI, kD / 32, b1, r1) + check_code(h3, c3, NE, kI, kD / 32, b3, r3) +
                        check_code(h2, c2, NE, kD, kI / 32, b2, r2);
@@ -1299,11 +1294,7 @@ static void bench_mscale() {
     printf("%s %d: groups coded w1 %.2f %% (pair {%d, %d}), w3 %.2f %% ({%d, %d}), w2 %.2f %% ({%d, %d}); decode %s"
            " (%zu words wrong)\n",
            L < 0 ? "synthetic" : "layer", L, 100 * f1, b1, b1 + 1, 100 * f3, b3, b3 + 1, 100 * f2, b2, b2 + 1, bad ? "WRONG" : "exact", bad);
-    for (auto& w : WC) {
-      w.c1 = {dc1, (uint32_t)b1 * 0x01010101u};
-      w.c3 = {dc3, (uint32_t)b3 * 0x01010101u};
-      w.c2 = {dc2, (uint32_t)b2 * 0x01010101u};
-    }
+    for (auto& w : WC) w.c1 = cw.c1, w.c3 = cw.c3, w.c2 = cw.c2;
     struct Case { int M, nu; };
     const Case cases[] = {{1, 6}, {6, 12}, {6, 21}, {6, 36}, {8, 21}, {8, 48}, {12, 36}, {16, 64}};
     printf("  %-14s %8s %8s %7s %7s %6s | %8s %8s | %8s %8s | %s\n", "case", "raw us", "code us", "saved", "proj.",

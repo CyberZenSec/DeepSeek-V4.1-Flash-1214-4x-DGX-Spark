@@ -498,7 +498,12 @@ struct Ring::Impl {
   void bootstrap();
   void proxy_loop();
   void check_peers();
-  [[noreturn]] void leave(peers::Verdict v);
+  int peer_of(const Link& l) const;
+  [[noreturn]] void leave(int gone, bool shut,
+                          const char* how = "closed its socket (it or a rank beyond it left the ring)");
+  [[noreturn]] void leave(peers::Verdict v) {
+    leave(v.gone == peers::kPrev ? prev : next, v.shut);
+  }
   void put(const void* p, size_t n, peers::Side side = peers::kNext);
   void get(void* p, size_t n, peers::Side side = peers::kPrev);
   std::string describe();
@@ -824,12 +829,29 @@ std::string Ring::Impl::describe() {
 
 // ---------------------------------------------------------------- proxy
 
+// The rank at the other end of a link.
+int Ring::Impl::peer_of(const Link& l) const {
+  for (int d = 0; d < kDomains; ++d) {
+    if (&to_prev[d] == &l) return prev;
+    if (&to_opp[d] == &l) return (rank + 2) % kRanks;
+  }
+  return next;
+}
+
 int Ring::Impl::poll(Link& l) {
   ibv_wc wc[16];
   int n = ibv_poll_cq(l.cq, 16, wc);
   if (n < 0) die("comm: poll_cq failed");
   if (n > 0) l.pending_cqe = l.pending_cqe > n ? l.pending_cqe - n : 0;
   for (int i = 0; i < n; i++) {
+    // The NIC's retries ran out: the peer's box or the cable is gone, or its NIC stopped answering. No socket
+    // closes then, so this is the first a rank hears of it. It is that box's fault and not this process's, so
+    // leave as for a closed socket: an abort here writes a core, which holds the sockets open meanwhile.
+    if (wc[i].status == IBV_WC_RETRY_EXC_ERR || wc[i].status == IBV_WC_RNR_RETRY_EXC_ERR)
+      leave(peer_of(l), true,
+            wc[i].status == IBV_WC_RETRY_EXC_ERR
+                ? "does not answer on the fabric (transport retry counter exceeded)"
+                : "does not answer on the fabric (receiver-not-ready retry counter exceeded)");
     if (wc[i].status != IBV_WC_SUCCESS)
       die("comm: rank %d work completion error %s (wr_id %lx)", rank, ibv_wc_status_str(wc[i].status),
           (unsigned long)wc[i].wr_id);
@@ -876,14 +898,14 @@ void Ring::Impl::check_peers() {
 // The exit for a neighbour's death: status 3 and no core (the fault is in another rank, and writing one
 // would hold this rank's sockets open meanwhile). The neighbour named may itself have left for a rank
 // beyond it. Propagate first, even if stderr is locked or full.
-void Ring::Impl::leave(peers::Verdict v) {
+void Ring::Impl::leave(int gone, bool shut, const char* how) {
   constexpr int grace_us = 200000;
   static std::atomic<bool> leaving{false};
   if (leaving.exchange(true)) {  // shutdown may have woken this thread's read
     usleep(grace_us);
     _exit(3);
   }
-  if (v.shut) {  // the neighbours hear of it now, not after this process is torn down
+  if (shut) {  // the neighbours hear of it now, not after this process is torn down
     shutdown(sock_next, SHUT_RDWR);
     shutdown(sock_prev, SHUT_RDWR);
   }
@@ -902,12 +924,12 @@ void Ring::Impl::leave(peers::Verdict v) {
     _exit(3);
 
   // describe() reads live proxy-only state. Use only immutable ranks and atomic samples here.
-  char buf[256];
+  char buf[512];
   const int n = std::snprintf(buf, sizeof buf,
                               "rank %d proxy sample: posted %lu retries %lu\n"
-                              "comm: rank %d: rank %d closed its socket (it or a rank beyond it left the ring); leaving the ring\n",
+                              "comm: rank %d: rank %d %s; leaving the ring\n",
                               rank, sampled_posted.load(std::memory_order_relaxed),
-                              sampled_retries.load(std::memory_order_relaxed), rank, v.gone == peers::kPrev ? prev : next);
+                              sampled_retries.load(std::memory_order_relaxed), rank, gone, how);
   if (n > 0 && n < (int)sizeof buf) {
     const ssize_t written = write(STDERR_FILENO, buf, n);
     (void)written;

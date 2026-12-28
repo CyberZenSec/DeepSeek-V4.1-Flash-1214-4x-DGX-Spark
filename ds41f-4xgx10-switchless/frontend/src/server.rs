@@ -1292,6 +1292,12 @@ struct Gen {
     prompt_ids: Vec<u32>,
     /// Non-empty for vision sessions: `(start, rows, hash)` spans for collision-free prefix reuse.
     img_sigs: Vec<(usize, u32, u64)>,
+    img_raw_ids: Vec<u32>,
+    img_fps: Vec<Option<[u8; 32]>>,
+    img_adaptive: bool,
+    img_max_rows: usize,
+    sparse_fallback: Option<SparseImageFallback>,
+    submitted: bool,
     rx: mpsc::UnboundedReceiver<EngineEvent>,
     stop_ids: Vec<u32>,
     stopper: StopMatcher,
@@ -1403,6 +1409,9 @@ impl Gen {
             };
             match ev {
                 EngineEvent::Tokens(t) => {
+                    if self.sparse_fallback.is_some() {
+                        self.sparse_fallback = None;
+                    }
                     self.trace_frame += 1;
                     let out_before = out.len();
                     let in_tok_cnt = t.ids.len();
@@ -1531,8 +1540,27 @@ impl Gen {
                     }
                 }
                 EngineEvent::Done(d) => {
+                    if d.reason == DoneReason::NeedImages {
+                        if let Some(fb) = self.sparse_fallback.take() {
+                            self.submitted = false;
+                            match fb.retry(&self.prompt_ids, d.cached_tokens as usize).await {
+                                Ok((req_id, rx)) => {
+                                    self.req_id = req_id;
+                                    self.rx = rx;
+                                    self.submitted = true;
+                                    continue;
+                                }
+                                Err(e) => {
+                                    self.done = true;
+                                    self.app.sessions.lock().unwrap().unplan(self.session_id);
+                                    return Some(Err(e));
+                                }
+                            }
+                        }
+                    }
+                    self.sparse_fallback = None;
                     self.done = true;
-                    if d.reason == DoneReason::Error {
+                    if d.reason == DoneReason::Error || d.reason == DoneReason::NeedImages {
                         self.app.sessions.lock().unwrap().abandon(self.session_id);
                         self.app.engine.release(self.session_id);
                         return Some(Err(if d.error.is_empty() { "engine error".into() } else { d.error }));
@@ -1765,7 +1793,16 @@ impl Gen {
                         );
                         self.app.sessions.lock().unwrap().commit_prepared(self.session_id, prep);
                     } else {
-                        self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids);
+                        self.app.sessions.lock().unwrap().finish_images_meta(
+                            self.session_id,
+                            &self.prompt_ids,
+                            &self.img_raw_ids,
+                            &self.img_sigs,
+                            &self.img_fps,
+                            self.img_adaptive,
+                            self.img_max_rows,
+                            &self.ids,
+                        );
                     }
                     let usage = Usage {
                         prompt: prompt_len_ids,
@@ -1865,6 +1902,11 @@ impl Drop for Gen {
             self.app.metrics.abandon(self.produced);
         }
         if !self.done {
+            if !self.submitted {
+                // Dropped while encoding a `NeedImages` fallback before re-submission.
+                self.app.sessions.lock().unwrap().unplan(self.session_id);
+                return;
+            }
             // The client went away mid-request. A cancelled session keeps what it processed, of
             // which what we received is a prefix: still good for the conversation's next turn.
             self.app.engine.cancel(self.req_id);
@@ -1880,7 +1922,16 @@ impl Drop for Gen {
                 );
                 self.app.sessions.lock().unwrap().commit_prepared(self.session_id, prep);
             } else {
-                self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids);
+                self.app.sessions.lock().unwrap().finish_images_meta(
+                    self.session_id,
+                    &self.prompt_ids,
+                    &self.img_raw_ids,
+                    &self.img_sigs,
+                    &self.img_fps,
+                    self.img_adaptive,
+                    self.img_max_rows,
+                    &self.ids,
+                );
             }
         }
     }
@@ -1891,13 +1942,38 @@ impl Drop for Gen {
 struct PlanGuard {
     app: Arc<App>,
     session_id: u64,
+    fork_pin: u64,
     active: bool,
+}
+
+impl PlanGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+        if self.fork_pin != 0 {
+            let evicted = self.app.sessions.lock().unwrap().unpin_fork(self.fork_pin);
+            self.fork_pin = 0;
+            for s in evicted {
+                self.app.engine.release(s);
+            }
+        }
+    }
+
+    fn disarm_transfer_fork_pin(&mut self) {
+        self.active = false;
+        self.fork_pin = 0;
+    }
 }
 
 impl Drop for PlanGuard {
     fn drop(&mut self) {
+        let mut sessions = self.app.sessions.lock().unwrap();
         if self.active {
-            self.app.sessions.lock().unwrap().unplan(self.session_id);
+            sessions.unplan(self.session_id);
+        }
+        let evicted = if self.fork_pin != 0 { sessions.unpin_fork(self.fork_pin) } else { Vec::new() };
+        drop(sessions);
+        for s in evicted {
+            self.app.engine.release(s);
         }
     }
 }
@@ -1950,7 +2026,7 @@ async fn start(app: &Arc<App>, p: &mut Prepared, pass: Pass) -> Result<Gen, ApiE
             for s in released {
                 app2.engine.release(s);
             }
-            let guard = PlanGuard { app: app2, session_id: plan.session_id, active: true };
+            let guard = PlanGuard { app: app2, session_id: plan.session_id, fork_pin: 0, active: true };
             (text, plan, pred, guard)
         })
         .await
@@ -2027,6 +2103,12 @@ async fn start(app: &Arc<App>, p: &mut Prepared, pass: Pass) -> Result<Gen, ApiE
         prompt_text,
         prompt_ids: plan.ids,
         img_sigs: Vec::new(),
+        img_raw_ids: Vec::new(),
+        img_fps: Vec::new(),
+        img_adaptive: false,
+        img_max_rows: 0,
+        sparse_fallback: None,
+        submitted: true,
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
@@ -2161,32 +2243,162 @@ async fn encode_images_cached(
     Ok((crate::vision::Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3 }, hits))
 }
 
-/// A request with images (docs/vision.md): its images through the cached ViT encoder, the placeholders
-/// expanded into their spans, and collision-free vision prefix reuse via `SessionTable::plan_images`
-/// + `FLAG_KEEP` (exact `(start, rows, hash)` verification on both frontend and engine).
+fn build_image_part(
+    starts: &[u32],
+    rows: &[u32],
+    hashes: &[u64],
+    skipped: usize,
+    suffix_enc: Option<crate::vision::Encoded>,
+    base_flags: u32,
+) -> (u32, Vec<u8>) {
+    if skipped > 0 {
+        let mask = crate::vision::suffix_mask(skipped, rows.len());
+        let row_bytes = suffix_enc.as_ref().map_or(&[][..], |e| e.rows_bytes());
+        (
+            base_flags | crate::protocol::FLAG_IMAGES | crate::protocol::FLAG_IMAGES_SPARSE,
+            crate::vision::sparse_payload(starts, rows, hashes, mask, row_bytes),
+        )
+    } else {
+        let enc = suffix_enc.expect("full image encode when skipped == 0");
+        (base_flags | crate::protocol::FLAG_IMAGES, crate::vision::payload(starts, enc))
+    }
+}
+
+/// Held on `Gen` only until the first `Tokens` frame arrives on a sparse-image submit; dropped
+/// immediately once the engine accepts the prefix, or consumed at most once on `DoneReason::NeedImages`.
+struct SparseImageFallback {
+    app: Arc<App>,
+    vision_addr: String,
+    records: Vec<Value>,
+    starts: Vec<u32>,
+    rows: Vec<u32>,
+    hashes: Vec<u64>,
+    max_image_rows: usize,
+    base_flags: u32,
+    submit_template: Submit,
+}
+
+impl Drop for SparseImageFallback {
+    fn drop(&mut self) {
+        if self.submit_template.base_session_id != 0 {
+            let evicted = self.app.sessions.lock().unwrap().unpin_fork(self.submit_template.base_session_id);
+            for s in evicted {
+                self.app.engine.release(s);
+            }
+        }
+    }
+}
+
+impl SparseImageFallback {
+    async fn retry(
+        self,
+        prompt_ids: &[u32],
+        q: usize,
+    ) -> Result<(u64, mpsc::UnboundedReceiver<EngineEvent>), String> {
+        let first_need = self
+            .starts
+            .iter()
+            .zip(&self.rows)
+            .position(|(&st, &r)| (st as usize) + (r as usize) > q)
+            .unwrap_or(0);
+        let prefix_rows: usize = self.rows[..first_need].iter().map(|&r| r as usize).sum();
+        let rem_cap = self.max_image_rows.saturating_sub(prefix_rows);
+        let subset = &self.records[first_need..];
+        let timeout = Duration::from_secs(90 + 20 * subset.len().saturating_sub(1) as u64);
+        let (enc, _hits) = encode_images_cached(&self.app, &self.vision_addr, subset, timeout, rem_cap).await?;
+        if enc.rows != self.rows[first_need..] || enc.hashes != self.hashes[first_need..] {
+            return Err("image encoding changed during sparse-prefix verification".into());
+        }
+        let enc_ms = enc.ms;
+        let (flags, images) = build_image_part(&self.starts, &self.rows, &self.hashes, first_need, Some(enc), self.base_flags);
+        let mut submit = self.submit_template.clone();
+        submit.flags = flags;
+        submit.prefix_hint = q as u32;
+        submit.prompt = prompt_ids.to_vec();
+        submit.images = Some(images);
+        let (req_id, rx) = self.app.engine.submit(submit)?;
+        eprintln!(
+            "req {req_id} images: sparse fallback at q={q}, encoded {} of {} images in {:.0} ms",
+            subset.len(),
+            self.records.len(),
+            enc_ms
+        );
+        Ok((req_id, rx))
+    }
+}
+
+/// A request with images (docs/vision.md): probes cached session prefixes to skip re-encoding and
+/// re-sending leading images when the engine supports `HELLO_CAP_SPARSE_IMAGES`, falls back to the
+/// cached ViT encoder for new suffix images, and verifies collision-free `(start, rows, hash)` spans.
 async fn start_images(app: &Arc<App>, p: &mut Prepared, pass: Pass, info: crate::protocol::HelloEngine) -> Result<Gen, ApiError> {
     let bad = |msg: String| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), msg);
+    let map_vision_err = |e: String| {
+        if crate::vision::is_request_error(&e) {
+            bad(e)
+        } else {
+            ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e)
+        }
+    };
     let Some(addr) = app.cfg.vision_addr.clone() else {
         return Err(bad("image, audio and video input are not supported".into()));
     };
-    // Each URL fetch can take 20 s; allow a full 100-image request to finish encoding.
-    let image_timeout = Duration::from_secs(90 + 20 * p.images.len().saturating_sub(1) as u64);
-    let (enc, cached_imgs) = encode_images_cached(app, &addr, &p.images, image_timeout, app.cfg.max_image_rows).await.map_err(|e| {
-        if crate::vision::is_request_error(&e) { bad(e) } else { ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e) }
-    })?;
-    let (prompt_text, raw_ids) = {
+    let max_rows = app.cfg.max_image_rows;
+    // Tokenize unexpanded prompt and fingerprint inline images up front so sparse prefix probing
+    // runs before any ViT RPC or 243 MiB row copy.
+    let (prompt_text, raw_ids, img_fps) = {
         let app2 = app.clone();
         let text = std::mem::take(&mut p.prompt);
         let spans = std::mem::take(&mut p.special_spans);
+        let records = p.images.clone();
         tokio::task::spawn_blocking(move || {
             let ids = app2.tok.encode_spans(&text, &spans, app2.cfg.tokenize_threads);
-            (text, ids)
+            let fps: Vec<Option<[u8; 32]>> = records.iter().map(crate::vision::inline_fingerprint).collect();
+            (text, ids, fps)
         })
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
     };
-    let (ids, starts) = crate::vision::expand(&raw_ids, &enc.rows).map_err(bad)?;
-    let (n_images, n_rows, encoder_ms) = (enc.rows.len(), enc.rows.iter().sum::<u32>(), enc.ms);
+    let sparse_cap = (info.caps & crate::protocol::HELLO_CAP_SPARSE_IMAGES) != 0;
+    let probe = if sparse_cap {
+        app.sessions.lock().unwrap().probe_image_prefix_for(&raw_ids, &img_fps, max_rows, p.ablit_mode)
+    } else {
+        None
+    };
+
+    let (rows, hashes, mut suffix_enc, mut skipped, mut adaptive, mut encoder_ms, mut cached_imgs) = if let Some(hit) = probe {
+        let k = hit.rows.len();
+        let prefix_rows: usize = hit.rows.iter().map(|&r| r as usize).sum();
+        if prefix_rows > max_rows {
+            return Err(bad(crate::vision::too_many_rows_error(max_rows, prefix_rows)));
+        }
+        if k == p.images.len() {
+            (hit.rows, hit.hashes, None, k, hit.adaptive, 0.0, 0usize)
+        } else {
+            let tail = &p.images[k..];
+            let rem_cap = max_rows - prefix_rows;
+            if rem_cap == 0 {
+                return Err(bad(crate::vision::too_many_rows_error(max_rows, prefix_rows + 1)));
+            }
+            let timeout = Duration::from_secs(90 + 20 * tail.len().saturating_sub(1) as u64);
+            let (enc, hits) = encode_images_cached(app, &addr, tail, timeout, rem_cap).await.map_err(map_vision_err)?;
+            let ms = enc.ms;
+            let mut all_rows = hit.rows;
+            all_rows.extend_from_slice(&enc.rows);
+            let mut all_hashes = hit.hashes;
+            all_hashes.extend_from_slice(&enc.hashes);
+            let ad = hit.adaptive || crate::vision::is_adaptive_hash(&img_fps[k..], &enc.hashes);
+            (all_rows, all_hashes, Some(enc), k, ad, ms, hits)
+        }
+    } else {
+        let timeout = Duration::from_secs(90 + 20 * p.images.len().saturating_sub(1) as u64);
+        let (enc, hits) = encode_images_cached(app, &addr, &p.images, timeout, max_rows).await.map_err(map_vision_err)?;
+        let (r, h, ms) = (enc.rows.clone(), enc.hashes.clone(), enc.ms);
+        let ad = crate::vision::is_adaptive_hash(&img_fps, &h);
+        (r, h, Some(enc), 0usize, ad, ms, hits)
+    };
+
+    let (ids, starts) = crate::vision::expand(&raw_ids, &rows).map_err(bad)?;
+    let (n_images, n_rows) = (rows.len(), rows.iter().sum::<u32>());
     // the encoder has said what the images really take: hold that, not the estimate
     if let Some(held) = &p.rows_held {
         held.shrink_to(n_rows as usize);
@@ -2197,21 +2409,70 @@ async fn start_images(app: &Arc<App>, p: &mut Prepared, pass: Pass, info: crate:
     }
     let img_sigs: Vec<(usize, u32, u64)> = starts
         .iter()
-        .zip(&enc.rows)
-        .zip(&enc.hashes)
+        .zip(&rows)
+        .zip(&hashes)
         .map(|((&st, &r), &h)| (st as usize, r, h))
         .collect();
-    let (plan, released) = app.sessions.lock().unwrap().plan_images_for(&ids, &img_sigs, p.ablit_mode);
+    let (plan, released) = {
+        let mut sessions = app.sessions.lock().unwrap();
+        let (plan, released) = sessions.plan_images_for(&ids, &img_sigs, p.ablit_mode);
+        if skipped > 0 && plan.base_session_id != 0 {
+            sessions.pin_fork(plan.base_session_id);
+        }
+        (plan, released)
+    };
     for s in released {
         app.engine.release(s);
     }
-    let mut guard = PlanGuard { app: app.clone(), session_id: plan.session_id, active: true };
+    let mut guard = PlanGuard {
+        app: app.clone(),
+        session_id: plan.session_id,
+        fork_pin: if skipped > 0 { plan.base_session_id } else { 0 },
+        active: true,
+    };
+    // If a concurrent update shortened `plan.reused` below an omitted prefix span, encode the
+    // uncovered tail before submitting so the engine does not have to ask for it.
+    if skipped > 0 {
+        let first_uncovered = starts
+            .iter()
+            .zip(&rows)
+            .take(skipped)
+            .position(|(&st, &r)| (st as usize) + (r as usize) > plan.reused);
+        if let Some(from) = first_uncovered {
+            let prefix_rows: usize = rows[..from].iter().map(|&r| r as usize).sum();
+            let subset = &p.images[from..];
+            let timeout = Duration::from_secs(90 + 20 * subset.len().saturating_sub(1) as u64);
+            let (enc, hits) = encode_images_cached(app, &addr, subset, timeout, max_rows.saturating_sub(prefix_rows))
+                .await
+                .map_err(map_vision_err)?;
+            if enc.rows != rows[from..] || enc.hashes != hashes[from..] {
+                return Err(ApiError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_error".into(),
+                    "image encoding changed during sparse-prefix verification".into(),
+                ));
+            }
+            encoder_ms += enc.ms;
+            cached_imgs += hits;
+            adaptive = adaptive || crate::vision::is_adaptive_hash(&img_fps[from..], &enc.hashes);
+            suffix_enc = Some(enc);
+            skipped = from;
+        }
+    }
     let max_new = (p.max_tokens as usize).min(ctx - ids.len()) as u32;
     let mut stop_ids = p.stop_ids.clone();
     if !p.ignore_eos {
         stop_ids.push(info.eos_id);
     }
-    let submit = Submit {
+    let base_flags = FLAG_KEEP
+        | if p.seed.is_some() { FLAG_SEED } else { 0 }
+        | if p.logprobs { FLAG_LOGPROBS } else { 0 }
+        | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 }
+        | if p.loop_mode { crate::protocol::FLAG_LOOP } else { 0 }
+        | if p.ablit_mode { crate::protocol::FLAG_ABLIT } else { 0 }
+        | if p.no_cjk { crate::protocol::FLAG_NO_CJK } else { 0 };
+    let (flags, images_part) = build_image_part(&starts, &rows, &hashes, skipped, suffix_enc, base_flags);
+    let submit_template = Submit {
         req_id: 0,
         session_id: plan.session_id,
         base_session_id: plan.base_session_id,
@@ -2220,33 +2481,41 @@ async fn start_images(app: &Arc<App>, p: &mut Prepared, pass: Pass, info: crate:
         top_p: p.top_p,
         top_k: p.top_k,
         max_new_tokens: max_new,
-        flags: FLAG_KEEP
-            | crate::protocol::FLAG_IMAGES
-            | if p.seed.is_some() { FLAG_SEED } else { 0 }
-            | if p.logprobs { FLAG_LOGPROBS } else { 0 }
-            | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 }
-            | if p.loop_mode { crate::protocol::FLAG_LOOP } else { 0 }
-            | if p.ablit_mode { crate::protocol::FLAG_ABLIT } else { 0 }
-            | if p.no_cjk { crate::protocol::FLAG_NO_CJK } else { 0 },
+        flags,
         n_top_logprobs: if p.logprobs { p.top_logprobs } else { 0 },
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
-        prompt: ids.clone(),
-        images: Some(crate::vision::payload(&starts, enc)),
+        prompt: Vec::new(),
+        images: None,
         prediction: Vec::new(),
     };
+    let submit = Submit { prompt: ids.clone(), images: Some(images_part), ..submit_template.clone() };
     let (req_id, rx) = match app.engine.submit(submit) {
-        Ok(x) => {
-            guard.active = false;
-            x
-        }
+        Ok(x) => x,
         Err(e) => {
             drop(guard);
             return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e));
         }
     };
+    let sparse_fallback = if skipped > 0 {
+        guard.disarm_transfer_fork_pin();
+        Some(SparseImageFallback {
+            app: app.clone(),
+            vision_addr: addr,
+            records: p.images.clone(),
+            starts,
+            rows,
+            hashes,
+            max_image_rows: max_rows,
+            base_flags,
+            submit_template,
+        })
+    } else {
+        guard.disarm();
+        None
+    };
     eprintln!(
-        "req {req_id} images: {n_images} ({n_rows} rows, {cached_imgs} cached), encoder {encoder_ms:.0} ms; prompt {} ids; session {} (base {}, reused {})",
+        "req {req_id} images: {n_images} ({n_rows} rows, {skipped} skipped, {cached_imgs} cached), encoder {encoder_ms:.0} ms; prompt {} ids; session {} (base {}, reused {})",
         ids.len(),
         plan.session_id,
         plan.base_session_id,
@@ -2263,6 +2532,12 @@ async fn start_images(app: &Arc<App>, p: &mut Prepared, pass: Pass, info: crate:
         prompt_text,
         prompt_ids: ids,
         img_sigs,
+        img_raw_ids: raw_ids,
+        img_fps,
+        img_adaptive: adaptive,
+        img_max_rows: max_rows,
+        sparse_fallback,
+        submitted: true,
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),

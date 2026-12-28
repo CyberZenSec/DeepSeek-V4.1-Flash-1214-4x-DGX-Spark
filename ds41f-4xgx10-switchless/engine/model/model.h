@@ -213,6 +213,10 @@ class Model {
 
   // Binds the loaded weights: re-lays a version-1 file into the kernels' layouts (tile_fp8 / tile_fp4)
   // and all-gathers the mHC projections. Collective: every rank calls it.
+  // weight_group() assigns LoadOptions::group for tensors startup replaces and frees:
+  // 1: router & mHC slices (+ MoE raw scales once coded); 2: gathered attn.wq_a/wkv; 3: L<20 gathered wq_b/wo_a;
+  // 4: raw head (freed by code_head). attn.wo_b stays in group 0 for dual a4.0 overlay compatibility.
+  static int weight_group(const std::string& name);
   void bind(dsw::WeightFile& wf, comm::Ring& ring);
   void bind_ring2(comm::Ring& ring);  // --wave-probe
   // The vocab head coded in place (dsk::bf16x_encode: each tile of 8 rows x 32 values with its exponents as

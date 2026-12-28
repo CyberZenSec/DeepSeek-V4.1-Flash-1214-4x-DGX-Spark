@@ -131,6 +131,7 @@
 #include "model/model.h"
 #include "server/cmd.h"
 #include "server/golden.h"
+#include "server/memwatch.h"
 #include "server/serve.h"
 #include "weights/loader.h"
 
@@ -283,7 +284,7 @@ struct Args {
   int tree_sib = 0;
   std::string seq_list, route_file, props;  // EXPERIMENT (spectf, generate --loop): prompt-lookup drafts
   int route_every = 0, chain_every = 0;
-  int step_timeout_s = 120, engram_cache_mib = 4096;
+  int step_timeout_s = 120, mem_floor_mib = 1024, engram_cache_mib = 4096;
   bool engram_prefault = false;  // --engram-prefault: commit the whole Engram cache before serving (Picom #55)
   int engram_read_batch = 1;  // the fleet file's RANK<r>_ENGRAM_READ_BATCH
   float temp = 0.f, top_p = 1.f;
@@ -352,6 +353,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--layers") a.layers = std::atoi(val().c_str());
     else if (s == "--first") a.first = std::atoi(val().c_str());
     else if (s == "--step-timeout") a.step_timeout_s = std::atoi(val().c_str());
+    else if (s == "--mem-floor-mib") a.mem_floor_mib = std::atoi(val().c_str());
     else if (s == "--engram-cache-mib") a.engram_cache_mib = std::atoi(val().c_str());
     else if (s == "--engram-prefault") a.engram_prefault = true;
     else if (s == "--temp") a.temp = std::atof(val().c_str());
@@ -680,6 +682,7 @@ int main(int argc, char** argv) {
     }
     return true;
   };
+  lo.group = [](const dsw::DeviceTensor& t) { return model::Model::weight_group(t.name); };
   const dsw::LoadStats ls = wf.load(lo);
   std::printf("rank %d: %.2f GiB of weights in %.1f s (%.2f GB/s)\n", a.rank, ls.bytes / 1073741824.0, ls.seconds, ls.gbps);
   m.bind(wf, ring);
@@ -858,7 +861,7 @@ int main(int argc, char** argv) {
   pin_self(15);
   mem_report(a.rank, ("ready after " + std::to_string((int)(now_s() - t0)) + " s").c_str());
 
-  Watchdog wd(a.step_timeout_s, ring);
+  Watchdog wd(a.step_timeout_s, ring, a.rank, (uint64_t)std::max(0, a.mem_floor_mib) << 20);
   if (a.rank != 0) {  // follow rank 0
     follow(m, ring, wd, a.rank);
     mem_report(a.rank, "done");

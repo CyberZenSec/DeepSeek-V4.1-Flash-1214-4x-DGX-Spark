@@ -20,10 +20,13 @@ struct DeviceTensor {
   int64_t shape[4] = {0, 0, 0, 0};  // natural (logical) shape, whatever the layout
   uint64_t bytes = 0;
   uint64_t file_offset = 0;  // absolute, in the file
-  uint64_t offset = 0;       // in the arena, once loaded
+  uint64_t offset = 0;       // in its group's arena, once loaded
+  int group = 0;             // LoadOptions::group's: 0 the weights that stay
   uint32_t crc32c = 0;
   void* data = nullptr;  // device pointer, nullptr until loaded (or not selected)
 };
+
+constexpr int kGroups = 5;  // LoadOptions::group
 
 struct LoadOptions {
   int threads = 4;               // concurrent O_DIRECT reads
@@ -32,6 +35,9 @@ struct LoadOptions {
   bool verify_crc = false;       // afterwards copy every loaded tensor back and check its CRC
   // load only the tensors this accepts (in file order, packed into a smaller arena); empty = all
   std::function<bool(const DeviceTensor&)> select;
+  // a tensor's group, 0 .. kGroups - 1; empty = all 0. Each other group has an arena of its own, for tensors that go
+  // once something else replaces them: drop(group)
+  std::function<int(const DeviceTensor&)> group;
 };
 
 struct LoadStats {
@@ -57,6 +63,8 @@ class WeightFile {
   const Header& header() const { return header_; }
   void* arena() const { return arena_; }
   uint64_t arena_bytes() const { return arena_bytes_; }
+  // Frees the tensors of a LoadOptions::group past 0 (data: nullptr again); returns their bytes, 0 if none are loaded.
+  uint64_t drop(int group);
 
  private:
   std::string path_;
@@ -66,6 +74,8 @@ class WeightFile {
   std::unordered_map<std::string, size_t> index_;
   void* arena_ = nullptr;
   uint64_t arena_bytes_ = 0;
+  void* group_[kGroups] = {};  // [0]: unused (arena_)
+  uint64_t group_bytes_[kGroups] = {};
 };
 
 }  // namespace dsw

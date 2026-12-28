@@ -52,7 +52,18 @@ enum SubmitFlags : uint32_t {
   kFlagNoCjk = 128,
   // Dual wo_b overlay variant (e.g. Blackfrost-AI/Ablagent a4.0 L14..L39 wo_b).
   kFlagAblit = 256,
+  // vision (sparse prefix skip, ported from MiaAI-Lab PR #71, widened to 256-bit mask for kMaxImages=200):
+  // with kFlagImages, inserts uint64_t present[kSparseMaskWords] after ImageSpan[n_images] and carries BF16
+  // rows only for spans whose bit is 1. Spans with bit 0 are expected to fall inside the reused KV prefix.
+  kFlagImagesSparse = 512,
 };
+
+// Capability bits carried in FrameHeader::reserved on kHelloEngine (0 on older engines, ignored by older front-ends).
+enum EngineCaps : uint16_t {
+  kCapSparseImages = 1,
+};
+
+constexpr size_t kSparseMaskWords = 4;  // 256 bits >= kMaxImages (200)
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
 // its rows (the encoder's: IMAGE_START, the aligner rows with IMAGE_NEW_LINE after each grid row,
@@ -118,11 +129,12 @@ struct TopLogprob {
 };
 
 enum DoneReason : uint32_t {
-  kStop = 0,       // sampled a stop id (sent as the last token)
-  kLength = 1,     // max_new_tokens reached
-  kCancelled = 2,  // CANCEL
-  kContext = 3,    // context window full
-  kError = 4,      // rejected or failed; error text follows
+  kStop = 0,        // sampled a stop id (sent as the last token)
+  kLength = 1,      // max_new_tokens reached
+  kCancelled = 2,   // CANCEL
+  kContext = 3,     // context window full
+  kError = 4,       // rejected or failed; error text follows
+  kNeedImages = 5,  // sparse image SUBMIT needed omitted rows (cached_tokens holds engine restart point q)
 };
 
 struct DoneHeader {

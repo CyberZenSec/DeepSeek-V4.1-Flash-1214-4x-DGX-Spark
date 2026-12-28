@@ -50,6 +50,26 @@ namespace model {
 
 using namespace detail;
 
+void Model::Impl::use_gathered(int g, int n) {
+  if (!graphs.empty()) die("model: the steps' weights cannot move after a step graph is captured");
+  for (int L = 0; L < n; ++L) {
+    LayerW& w = lw[L];
+    const PLayer& G = pf->pl[L];
+    if (g == 2) {
+      w.wqa = G.wqa + (size_t)rank * kQaPart * kDim, w.sqa = G.sqa + (size_t)rank * (kQaPart / 32) * (kDim / 32);
+      w.wkv = G.wkv + (size_t)rank * kKvPart * kDim, w.skv = G.skv + (size_t)rank * (kKvPart / 32) * (kDim / 32);
+    } else {
+      w.wqb = G.wqb + (size_t)rank * kQ * kQLora, w.sqb = G.sqb + (size_t)rank * (kQ / 32) * (kQLora / 32);
+      w.woa = G.woa + (size_t)rank * kOPart * kWoaK, w.soa = G.soa + (size_t)rank * (kOPart / 32) * (kWoaK / 32);
+    }
+  }
+  if (file) {
+    if (const uint64_t b = file->drop(g))
+      std::printf("rank %d: %.2f GiB of attention weights (group %d) freed: the steps read the prefill's gathered copy\n",
+                  rank, b / 1073741824.0, g);
+  }
+}
+
 void Model::Impl::prefill_alloc(comm::Ring* ring) {
   if (pf) return;
   dsk::prefill_tune_env(rank);  // DSGB10_PF_TUNE
@@ -252,16 +272,18 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.ced_rows = dalloc<uint8_t>((size_t)kReplay * kCedRow);
   p.ced_gath = dalloc<uint8_t>((size_t)kRanks * kReplay * kCedRow);
   std::fill(p.ced_pos, p.ced_pos + kReplay, -1);
-  const size_t seg = (size_t)M * kEngramCols * kEngramRow;  // one rank may own every cell
+  // One rank may own every cell (a prompt of one token over and over), and then a segment is this large; as a rule
+  // it is a quarter. prefill_engram*() backs what each chunk's lookups actually need via VMM.
+  const size_t seg = (size_t)M * kEngramCols * kEngramRow;
   const int n_esets = alloc_paired ? Prefill::kEngramSets : 2;
   for (int set = 0; set < n_esets; ++set)
     for (int e = 0; e < 2; ++e) {
-      p.e_send[set][e] = halloc<uint8_t>(seg);
+      p.e_send[set][e] = p.e_send_mem[set][e].reserve(seg, true);
       p.e_off[set][e] = halloc<uint32_t>((size_t)M * kEngramCols);
     }
   p.e_done = halloc<uint64_t>((size_t)n_esets * 2);
   p.e_wait = halloc<uint64_t>((size_t)n_esets * 2);
-  p.e_gath = dalloc<uint8_t>(kRanks * seg);
+  p.e_gath = p.e_gath_mem.reserve(kRanks * seg, false);
   // bf16 weights the prefill GEMMs read in the GEMV's tiled layout (tile_fp8 with 2 bytes per element),
   // and every rank's slices of the weights this rank's rows need whole (PLayer)
   uint8_t* tmp = dalloc<uint8_t>((size_t)kHead * kDim * 2);  // a gathered compressor matrix before tiling
@@ -401,6 +423,10 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   CUDA_CHECK(cudaFree(tmp));
   if (tmp_wob) CUDA_CHECK(cudaFree(tmp_wob));
   if (tmp_sob) CUDA_CHECK(cudaFree(tmp_sob));
+  if (ring) {
+    use_gathered(2, kLayers);
+    if (p.dp_attn && !(p.dense_fp4 & 3)) use_gathered(3, 20);
+  }
   CUDA_CHECK(cudaMemGetInfo(&free1, &total));
   std::printf("rank %d: prefill buffers and gathered weights for %d-row chunks: %.2f GiB (%.2f GiB free)\n", rank,
               M, (double)(free0 - free1) / 1073741824.0, free1 / 1073741824.0);
@@ -561,6 +587,8 @@ void Model::Impl::prefill_engram(int a, int M, int set) {
     cm.build(store->split(), e, p.ids[set].data(), M);
     cm.offsets(p.e_off[set][e]);
     p.e_seg[set][e] = cm.seg_bytes();
+    p.e_send_mem[set][e].ensure(p.e_seg[set][e]);
+    p.e_gath_mem.ensure(kRanks * p.e_seg[set][e]);
     engram::Request rq;
     rq.layer = e;
     rq.ids = p.ids[set].data();
@@ -596,6 +624,8 @@ void Model::Impl::prefill_engram_pair(int a0, int M0, int set0, int a1, int M1, 
       cm.build(store->split(), e, p.ids[s].data(), Ms[h]);
       cm.offsets(p.e_off[s][e]);
       p.e_seg[s][e] = cm.seg_bytes();
+      p.e_send_mem[s][e].ensure(p.e_seg[s][e]);
+      p.e_gath_mem.ensure(kRanks * p.e_seg[s][e]);
       engram::Request rq;
       rq.layer = e;
       rq.ids = p.ids[s].data();
@@ -2112,6 +2142,8 @@ void Model::Impl::prefill_engram_batch(int N, const int* slots, const int* off, 
     cm.build(store->split(), e, p.ids[set].data(), M);
     cm.offsets(p.e_off[set][e]);
     p.e_seg[set][e] = cm.seg_bytes();
+    p.e_send_mem[set][e].ensure(p.e_seg[set][e]);
+    p.e_gath_mem.ensure(kRanks * p.e_seg[set][e]);
     engram::Request rq;
     rq.layer = e;
     rq.ids = p.ids[set].data();

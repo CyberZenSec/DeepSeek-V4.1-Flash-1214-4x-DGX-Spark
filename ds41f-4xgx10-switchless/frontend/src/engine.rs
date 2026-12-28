@@ -142,8 +142,8 @@ async fn run(inner: Arc<Inner>) {
 async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String> {
     let (mut rd, mut wr) = stream.into_split();
     wr.write_all(&Frame::Hello { version: VERSION }.encode()).await.map_err(|e| e.to_string())?;
-    let (ty, p) = read_frame(&mut rd).await.map_err(|e| e.to_string())?.ok_or("closed before HELLO")?;
-    let hello = match Frame::decode(ty, &p, |_| 0)? {
+    let (ty, reserved, p) = read_frame(&mut rd).await.map_err(|e| e.to_string())?.ok_or("closed before HELLO")?;
+    let hello = match Frame::decode_with_reserved(ty, reserved, &p, |_| 0)? {
         Frame::HelloEngine(h) => h,
         f => return Err(format!("expected HELLO, got {f:?}")),
     };
@@ -170,14 +170,14 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
         }
     });
     let result = loop {
-        let (ty, p) = match read_frame(&mut rd).await {
+        let (ty, reserved, p) = match read_frame(&mut rd).await {
             Ok(Some(f)) => f,
             Ok(None) => break Ok(()),
             Err(e) => break Err(e.to_string()),
         };
         let frame = {
             let c = inner.conn.lock().unwrap();
-            Frame::decode(ty, &p, |id| c.pending.get(&id).map_or(0, |p| p.n_top))
+            Frame::decode_with_reserved(ty, reserved, &p, |id| c.pending.get(&id).map_or(0, |p| p.n_top))
         };
         match frame {
             Ok(Frame::Tokens(t)) => {
