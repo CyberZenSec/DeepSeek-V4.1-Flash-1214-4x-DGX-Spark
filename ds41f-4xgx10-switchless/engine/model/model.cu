@@ -1819,7 +1819,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       dsk::router_topk(gl, gb, R, kExperts, ridx, rwts, kRouteScale, st, gb_bos, gb_pos);
     if (R <= dsk::kWRows) {
       dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq());
-    } else {
+    } else if (R <= dsk::kWRows128) {
       const int rg_strips = wide_rg_pipe_cfg == 0 ? 0
                           : (wide_rg_pipe_cfg == 2 || wide_rg_pipe_cfg == 4 || wide_rg_pipe_cfg == 5) ? wide_rg_pipe_cfg
                           : wide_pipe;
@@ -1854,6 +1854,12 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
         return;
       }
       dsk::moe_rows128(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq());
+    } else {
+      for (int r0 = 0; r0 < R; r0 += dsk::kWRows128) {
+        const int m = std::min(dsk::kWRows128, R - r0);
+        dsk::moe_rows128(yq + (size_t)r0 * kDim, ys + (size_t)r0 * (kDim / 32), m, ridx + (size_t)r0 * kTopK,
+                         rwts + (size_t)r0 * kTopK, w.moe, moe_pws, ymoe + (size_t)r0 * kDim, st, wide_gq());
+      }
     }
   } else if ((wx | lx) & 8) {  // exact: the decode MoE (its own top-6) in groups of 16 (wide) or 8 rows: each group reads its experts
     dsk::MoeWeights mw = w.moe;
@@ -3791,8 +3797,9 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
   static const bool headg = !getenv("DSGB10_HEADG") || atoi(getenv("DSGB10_HEADG")) != 0;
   const bool exact_wide_head = detail::g_xbody || (batch_exact() && wide_exact() != 0);
   if (cert_cap) cert_head(R);  // stack4: a certified body of the one-session spec graph
-  else if (R > kDecodeRows && R <= kMaxRows && cert.on && cert.wide && head_coded && !dumps && !(flags & kFlagLogits) && !exact_wide_head)
-    cert_head_wide(R);  // Wave 1F/4B: Wide CERT=2 exact 2D-masked LM-head pruning (R=17..640)
+  else if (R > kDecodeRows && R <= kMaxRows && cert.on && cert.wide && head_coded && !dumps && !(flags & kFlagLogits) &&
+           (!exact_wide_head || (cert.use_g16 && R <= cert.g16_max_r)))
+    cert_head_wide(R);  // Wave 1F/4B + g16 0-ULP: Wide CERT=2 (g16 is 0-ULP bit-exact to gemv_bf16_norm_rows for R<=g16_max_r)
   else if (R > kDecodeRows && headg) {
     static const bool head_gemm = !getenv("DSGB10_HEAD_GEMM") || atoi(getenv("DSGB10_HEAD_GEMM")) != 0;
     if (head_gemm && head_coded && !dumps && !exact_wide_head && R >= 32 && R <= kMaxRows) {

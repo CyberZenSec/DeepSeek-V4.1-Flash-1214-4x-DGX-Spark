@@ -1644,12 +1644,25 @@ void gemv_woa(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S,
 
 void gemv_bf16_rows(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st) {
   if (M <= kMaxRows) return gemv_bf16(x, M, W, N, K, yf, nullptr, cfg, false, st);
+  if (M > 4 * kMaxRows) {
+    for (int r0 = 0; r0 < M; r0 += 4 * kMaxRows)
+      gemv_bf16_rows(x + (size_t)r0 * K, std::min(4 * kMaxRows, M - r0), W, N, K, yf + (size_t)r0 * N, cfg, st);
+    return;
+  }
   dispatch16rgx<kBF16>(x, M, W, nullptr, N, K, N, yf, nullptr, nullptr, nullptr, cfg, st);
 }
 
 void gemv_woa_rows(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
                    __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st, uint8_t* q, uint8_t* qs) {
   if (M <= kMaxRows) return gemv_woa(x, M, W, S, N, K, group_rows, y, cfg, false, st, q, qs);
+  if (M > 4 * kMaxRows) {
+    const size_t xstride = (size_t)(N / group_rows) * K;
+    for (int r0 = 0; r0 < M; r0 += 4 * kMaxRows)
+      gemv_woa_rows(x + (size_t)r0 * xstride, std::min(4 * kMaxRows, M - r0), W, S, N, K, group_rows,
+                    y ? y + (size_t)r0 * N : nullptr, cfg, st, q ? q + (size_t)r0 * N : nullptr,
+                    qs ? qs + (size_t)r0 * (N / 32) : nullptr);
+    return;
+  }
   dispatch16rgx<kWOA>(x, M, W, S, N, K, group_rows, nullptr, y, q, qs, cfg, st);
 }
 

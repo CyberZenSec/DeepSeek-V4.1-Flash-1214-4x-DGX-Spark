@@ -312,17 +312,36 @@ case "$PROFILE" in
     )
     ;;
   lossless)
-    # Strictly 0-ULP batch-invariant lossless (Mia v1.9.1 DSGB10_BATCH_EXACT=1 + exact wide/norm/head/attn + solo prefill)
-    test -f "$CF_MLP_LOSSLESS_FILE" || { echo "ERROR: Missing $CF_MLP_LOSSLESS_FILE"; exit 1; }
+    # Strictly 0-ULP batch-invariant lossless (DSGB10_BATCH_EXACT=1 + exact wide/norm/head/attn + pure BF16/FP8 prefill)
+    # Unlocks 0-ULP Wave C/D/E wins: WIDE=128 (single-pass moe_rows128 + 2-strip exact-FP32 FFN AR overlap),
+    # 0-ULP lmhead_g16 up to R=64, AR_FUSE_RS=26 (exact FP32), MOE_REDASYNC=6, DRAFT_MAXB=7 + CF_MLP_BATCH=1,
+    # and calibrated wide draft allocation (WIDE_THRESH=0.12, BATCH_ALLOC_V7=0).
+    LOS_CF_MLP="$CF_MLP_LOSSLESS_FILE"
+    if [ -z "$ENV_CF_MLP_FILE" ] && [ -f "$DATA_DIR/cfmlp_1214_w1g.bin" ]; then
+      LOS_CF_MLP="$DATA_DIR/cfmlp_1214_w1g.bin"
+    fi
+    test -f "$LOS_CF_MLP" || { echo "ERROR: Missing $LOS_CF_MLP"; exit 1; }
     [ -z "$ENV_NON_BOS_GUARD" ] && NON_BOS_GUARD=0
     ARGS+=(
-      "--setenv" "DSGB10_CF_MLP=$CF_MLP_LOSSLESS_FILE"
-      "--setenv" "DSGB10_WIDE=64"
-      "--setenv" "DSGB10_WIDE_COST=24,2.2,57,1.1"
+      "--setenv" "DSGB10_CF_MLP=$LOS_CF_MLP"
+      "--setenv" "DSGB10_WIDE=128"
+      "--setenv" "DSGB10_WIDE_RG_PIPE=2"
+      "--setenv" "DSGB10_WIDE_ATTN_PIPE_MIN=128"
+      "--setenv" "DSGB10_AR_FUSE_RS=26"
+      "--setenv" "DSGB10_AR_FUSE_RS_MINR=5"
+      "--setenv" "DSGB10_MOE_REDASYNC=6"
+      "--setenv" "DSGB10_CERT_G16_MAXR=64"
+      "--setenv" "DSGB10_WIDE_THRESH=0.12"
+      "--setenv" "DSGB10_WIDE_COST=25,1.8,65,0.60"
+      "--setenv" "DSGB10_BATCH_ALLOC_V7=0"
+      "--setenv" "DSGB10_BATCH_GLOBAL=0"
+      "--setenv" "DSGB10_BATCH_GATE=0"
       "--setenv" "DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32"
       "--setenv" "DSGB10_PF_ATTN32=1"
       "--setenv" "DSGB10_PF_ATTN64=1"
       "--setenv" "DSGB10_PF_UP96=1"
+      "--setenv" "DSGB10_PF_W1W3_PIPE=1"
+      "--setenv" "DSGB10_PF_L2_PERSIST_MIB=8"
       "--setenv" "DSGB10_PF_IDX_PRUNE=0"
       "--setenv" "DSGB10_PF_IDX_HIST=0"
       "--setenv" "DSGB10_PF_IDX_BATCH=96"
@@ -332,18 +351,24 @@ case "$PROFILE" in
       "--setenv" "DSGB10_PF_PAIRED=1"
       "--setenv" "DSGB10_PF_DMR_RSB=1"
       "--ring-cap" "16777216"
-      "--prefill-rows" "16384"
-      "--setenv" "DSGB10_PF_RSB=32,8,8"
+      "--prefill-rows" "8192"
+      "--setenv" "DSGB10_PF_RSB=16,8,8"
       "--setenv" "DSGB10_PF_AG_SLICES=2"
       "--setenv" "DSGB10_PF_WOA_FP8=0"
       "--setenv" "DSGB10_BATCH_PREFILL=0,4"
-      "--setenv" "DSGB10_DRAFT1=5"
-      "--setenv" "DSGB10_DRAFT_MAXB=4"
-      "--setenv" "DSGB10_DRAFT_DYN=5"
+      "--setenv" "DSGB10_DRAFT1=4"
+      "--setenv" "DSGB10_DRAFT_MAXB=7"
+      "--setenv" "DSGB10_DRAFT_WIDE_ND=48:5"
+      "--setenv" "DSGB10_DRAFT_AR_BULK=32,48"
+      "--setenv" "DSGB10_DRAFT_DYN=2"
+      "--setenv" "DSGB10_CF_TAIL=1,0"
+      "--spec-gate" "net"
+      "--spec-row-ms" "16.5,19.5,22.4,24.8,27.2,29.5,32.0,35.2"
       "--setenv" "DSGB10_GSAMPLE=2"
       "--setenv" "DSGB10_GCOUPLE=0"
       "--setenv" "DSGB10_TOP2=1.5,0.2,1.3,1.1,0.05,3.5"
       "--setenv" "DSGB10_CF_GUMBEL_MLP=1"
+      "--setenv" "DSGB10_CF_MLP_BATCH=1"
       "--setenv" "DSGB10_WIDE_BF16RS=0"
       "--setenv" "DSGB10_WIDE_CERT=1"
       "--setenv" "DSGB10_HEAD_GEMM=0"

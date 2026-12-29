@@ -1233,7 +1233,21 @@ void gemv_fp8_multi(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* s
 void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg,
                    cudaStream_t st, const uint8_t* skip_seg1) {
   if (M <= kMaxRows) return gemv_fp8_multi(xq, xs, M, seg, nseg, K, cfg, st, skip_seg1);
-  if (M > 4 * kMaxRows || K % 64 || nseg < 1 || nseg > kMaxSegs || cfg.wn * cfg.wk > 16)
+  if (M > 4 * kMaxRows) {
+    if (K % 64 || nseg < 1 || nseg > kMaxSegs || cfg.wn * cfg.wk > 16)
+      die("gemv_fp8_rows: unsupported call M=%d K=%d nseg=%d", M, K, nseg);
+    for (int r0 = 0; r0 < M; r0 += 4 * kMaxRows) {
+      const int m = std::min(4 * kMaxRows, M - r0);
+      Fp8Seg sub[kMaxSegs];
+      for (int i = 0; i < nseg; ++i) {
+        sub[i] = seg[i];
+        sub[i].y = seg[i].y + (size_t)r0 * (seg[i].ld ? seg[i].ld : seg[i].N);
+      }
+      gemv_fp8_rows(xq + (size_t)r0 * K, xs + (size_t)r0 * (K / 32), m, sub, nseg, K, cfg, st, skip_seg1);
+    }
+    return;
+  }
+  if (K % 64 || nseg < 1 || nseg > kMaxSegs || cfg.wn * cfg.wk > 16)
     die("gemv_fp8_rows: unsupported call M=%d K=%d nseg=%d", M, K, nseg);
   Segs segs{};
   segs.n = nseg;
