@@ -1,0 +1,32 @@
+{
+  "benchmark": "HumanEval-164 Think ON (lossless 5f74a07, c=16, high, 8K max)",
+  "passed": 161,
+  "total": 164,
+  "pct": 98.17,
+  "tokens": 108334,
+  "elapsed_s": 370.0,
+  "agg_tps": 292.8,
+  "misses": [
+    {
+      "task_id": "HumanEval/40",
+      "passed": false,
+      "error": "  ~~~~~^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/eval.py\", line 49, in check\n    assert candidate([1, 3, 5, 0]) == False\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError\n",
+      "finish_reason": "stop",
+      "completion_tokens": 169
+    },
+    {
+      "task_id": "HumanEval/47",
+      "passed": false,
+      "error": "^^^^^^\n  File \"/tmp/eval.py\", line 32, in check\n    assert candidate([-10, 4, 6, 1000, 10, 20]) == 8.0\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError\n",
+      "finish_reason": "stop",
+      "completion_tokens": 6512
+    },
+    {
+      "task_id": "HumanEval/145",
+      "passed": false,
+      "error": "qJ0/tmpi7i20uf2.py\", line 40, in check\n    assert candidate([1, -11, -32, 43, 54, -98, 2, -3]) == [-3, -32, -98, -11, 1, 2, 43, 54]\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError\n",
+      "finish_reason": "stop",
+      "completion_tokens": 8380
+    }
+  ]
+}

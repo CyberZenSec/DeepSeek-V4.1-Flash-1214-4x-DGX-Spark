@@ -80,6 +80,23 @@ Summary of our verified quality & calibration passes on **`37b342b` + `93eddc6`*
 - **Default `--effort 25` for OpenAI chat + monotonic `EFFORT_LEVELS` (`13dfb9b`):** Sweeping `chat/0`, `10`, `15`, `25`, `35`, `50` showed a trained-anchor U-curve where `effort=25` cuts thinking tokens by **40.4%** (`1,925 → 1,146`) and mean coding wall time by **29.0%** (`19.60s → 13.91s`) while preserving coding pass@1. `server.rs` maps strictly monotonic anchors: `none=0`, `minimal=1`, **`low=25`**, **`medium=50`**, **`high=75`**, **`xhigh=90`**, `ultra=95`, `max=100` (Claude Code passes explicit `high` = `75`).
 - **`cfmlp_1214` empirical audit:** Testing a bespoke `1214` gate on `9,847` live exact-FP8 anchors confirmed shipped `cfmlp_wave12.bin` already beats it on sampled `T>0, p=0.95` (`0.3795` vs `0.3824` BCE, `99.01` vs `98.85 tok/s`) and trails by only `0.5%` on greedy, so `cfmlp_wave12.bin` stays the default.
 
+## Strictly `0-ULP` Batch-Invariant Profile (`PROFILE=lossless`, `DSGB10_BATCH_EXACT=1`)
+
+When strict `c=1 == c=N` bit-for-bit reproducibility and pure BF16/FP8 prefill are required (`OEA` off, `DSGB10_BATCH_EXACT=1`, `DSGB10_BATCH_PREFILL=0,4`), **`PROFILE=lossless`** applies our pure-lossless (`0-ULP`) Wave C/D/E accelerations without breaking batch invariance:
+
+- **Single-weight-read `G=5..8` (`M=65..128`) exact-wide kernels** (`gemv_fp8_rows`, `gemv_bf16_rows`, `gemv_woa_rows`, single-buffered `KU=1` for `G>=5`, zero-spill `kBF16` / `STACK: 0..16`, `LOCAL: 0`; verified `0 / 624,640` bit diffs vs `M=1` and **0 `compute-sanitizer` errors** across `M=65, 80, 96, 112, 128`).
+- **2-pass `0-ULP` `lmhead_g16` for `R=65..128`** (`cert_head_wide` chunks into `<= 64`-row `0-ULP` `lmhead_g16` passes under `exact_wide_head`, replacing slow `gemv_bf16_norm_rows` above `R=64`).
+- **Exact-FP32 wide overlap & calibrated allocation:** `DSGB10_WIDE=128`, `WIDE_RG_PIPE=2` (exact FP32 RS), `AR_FUSE_RS=26` (`MINR=5`), `MOE_REDASYNC=6`, `WIDE_THRESH=0.12`, `WIDE_COST=25,1.8,60,0.48`, `BATCH_ALLOC_V7=0`, `DRAFT_MAXB=7`, `CF_MLP_BATCH=1`, `--prefill-rows 8192` (`16K` paired BF16/FP8 prefill + `PF_W1W3_PIPE=1` + `PF_RSB=16,8,8`).
+
+| Metric (`PROFILE=lossless`, `DSGB10_BATCH_EXACT=1`) | Verified Live Result | Notes / Artifacts |
+| :--- | :---: | :--- |
+| **Strict `c=1 == c=32` Parity (`slot 31`, `R > 64`)** | **`match=True` (`1081/1081` chars)** | `wave12_gate.py` **6/6 PASS**, `smoke.sh` **3/3 PASS** (`144.7 eff tok/s`), `compute-sanitizer` **0 errors** |
+| **Decode (`bench.py`, `T=0.0`, Think OFF)** | `c=1` code **`161.0`** (`165.8` pk) · `c=1` chat **`88.8`** (`104.3` pk)<br>`distinct 16` **`369.4–373.4 tok/s`**<br>`copies 32` **`499.3–508.4`** · `copies 64` **`527.3–532.0 tok/s`** | **`+35.7–37.2%`** `d16` vs prior lossless (`272.2`), **`+4.9–6.1%`** over Mia `v1.9.1` (`352.0`); **`+17.1–23.7%`** on `c32/c64` |
+| **Cold Prefill (Pure BF16/FP8, `0%` KV cache)** | `16K` prose **`1.227 s` TTFT** (`13.19K` raw / **`14.31K`** L0–19)<br>`64K` **`13,532 tok/s`** · `128K` **`13,908 tok/s`** · `64K+2img` **`13,059 tok/s`** | **`+4.4%`** (`64K`) & **`+7.0%`** (`128K`) faster raw TTFT than Mia `v1.9.1` lossless (`12,961` / `12,993`) |
+| **HumanEval-164 (Think ON, `c=16`, `T=0.0`, `effort=high`)** | **`161 / 164` (`98.17%`) @ `292.8 tok/s`** | `0` cuts · [`humaneval-164-lossless-thinkon-c16.json`](../results/1214/humaneval-164-lossless-thinkon-c16.json) |
+| **HumanEval-164 (Think OFF, `c=16`, `T=0.0`, `512` max)** | **`159 / 164` (`96.95%`) @ `321.4 tok/s`** | **`+18.6%`** faster than Mia lossless (`271.1`) · [`humaneval-164-lossless-thinkoff-c16.json`](../results/1214/humaneval-164-lossless-thinkoff-c16.json) |
+| **MATH-500 Level 5 (`134`, `c=16`, `T=0.0`, `effort=high`)** | **`131 / 134` (`97.76%`) exact** *(`127` strict)* @ **`331.3 tok/s`** | `0` cuts; **`+47.1%`** faster than Mia lossless (`225.2`) · [`math500-l5-lossless-c16.json`](../results/1214/math500-l5-lossless-c16.json) |
+
 ## Terminal-Bench 4.1 Agentic Validation (63 Trials: Lossless vs Max-Speed & Claude Code vs OpenCode)
 
 Controlled evaluation on the fixed 10-task runnable slice of **`terminal-bench/terminal-bench-cpu-only`** (`T=1.0, top_p=1.0`, `1M` ctx, raw artifacts in [`results/1214/tb4-master-comparison.json`](../results/1214/tb4-master-comparison.json) & [`results/1214/tb4-master-comparison.md`](../results/1214/tb4-master-comparison.md)):

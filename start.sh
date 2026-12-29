@@ -332,7 +332,7 @@ case "$PROFILE" in
       "--setenv" "DSGB10_MOE_REDASYNC=6"
       "--setenv" "DSGB10_CERT_G16_MAXR=64"
       "--setenv" "DSGB10_WIDE_THRESH=0.12"
-      "--setenv" "DSGB10_WIDE_COST=25,1.8,65,0.60"
+      "--setenv" "DSGB10_WIDE_COST=25,1.8,60,0.48"
       "--setenv" "DSGB10_BATCH_ALLOC_V7=0"
       "--setenv" "DSGB10_BATCH_GLOBAL=0"
       "--setenv" "DSGB10_BATCH_GATE=0"

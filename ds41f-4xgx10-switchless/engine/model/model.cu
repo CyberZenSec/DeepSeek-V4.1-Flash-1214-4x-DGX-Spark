@@ -3482,24 +3482,25 @@ __global__ void __launch_bounds__(1024) k_cert_check_wide(const float* logits, c
 }
 __global__ void __launch_bounds__(64) k_cert_g16_rows(const ops::StepIn* in_d, int R, int vocab0, bool sampled,
                                                       bool relax_ok, int force, uint32_t* stats,
-                                                      dsk::LmHeadG16Row* out) {
+                                                      dsk::LmHeadG16Row* out, int r0 = 0) {
   const int b = threadIdx.x;
   if (b == 0 && stats) stats[0] += 1;
   if (b >= R) return;
+  const int rb = r0 + b;
   const bool forced = force > 0 && stats && (stats[0] % (uint32_t)force == 0);
   dsk::LmHeadG16Row r{0ull, 1.0f, forced ? dsk::kG16FlagFallbackAll : 0u, -1, 0};
   if (in_d) {
-    const ops::StepSamp& sp = in_d->samp[min(max(in_d->sess[b], 0), ops::kMaxSess - 1)];
+    const ops::StepSamp& sp = in_d->samp[min(max(in_d->sess[rb], 0), ops::kMaxSess - 1)];
     const bool no_cjk = sp.top_k > 0 && (sp.top_k & ops::kSampNoCjk) != 0;
     if (no_cjk) r.flags |= dsk::kG16FlagNoCjk;
     if (sp.n_top > 0) r.flags |= dsk::kG16FlagFallbackAll;
     if (sampled && sp.temperature > 0.f) {
       r.flags |= dsk::kG16FlagGumbel;
       r.invT = 1.f / sp.temperature;
-      r.gumbel_base = ops::mix64(sp.seed) ^ ((uint64_t)(uint32_t)in_d->pos[b] * 0x9E3779B97F4A7C15ull);
+      r.gumbel_base = ops::mix64(sp.seed) ^ ((uint64_t)(uint32_t)in_d->pos[rb] * 0x9E3779B97F4A7C15ull);
     }
     if (relax_ok && !(r.flags & dsk::kG16FlagGumbel) && in_d->spec == ops::kSpecVerify && !in_d->sbatch && b + 1 < R) {
-      const int d = in_d->tokens[b + 1];
+      const int d = in_d->tokens[rb + 1];
       if (d >= vocab0 && d < vocab0 + kVocabPart) r.force_vocab_id = d - vocab0;
     }
   }
@@ -3555,17 +3556,22 @@ void Model::Impl::cert_head(int R) {
 
 void Model::Impl::cert_head_wide(int R) {
   if (R < 1 || R > kMaxRows) die("model: wide certified head of %d rows", R);
-  if (cert.use_g16 && R <= cert.g16_max_r) {
-    const int R_pad = (R + 1) & ~1;
+  const bool exact_wide_head = detail::g_xbody || (batch_exact() && wide_exact() != 0);
+  const int g16_lim = exact_wide_head ? 2 * cert.g16_max_r : cert.g16_max_r;
+  if (cert.use_g16 && R <= g16_lim) {
     dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 256);
-    k_cert_g16_rows<<<1, 64, 0, st>>>((const ops::StepIn*)in_d, R, kVocabPart * rank, cert.sampled, cert.relax_ok,
-                                      cert.force, cert.stats, cert.g16.rows_d);
-    CUDA_CHECK(cudaGetLastError());
-    dsk::lmhead_g16_stage1(cert.g16, hfin, R, R_pad, head, head_coded, kVocabPart * rank, cert.g16.rows_d,
-                           cert.cand, st, cert.bscale);
-    comm::argmax_rows(ch, cert.cand, cert.gcand, R_pad, st);
-    dsk::lmhead_g16_finish(cert.g16, hfin, R, head, head_coded, kVocabPart * rank, cert.g16.rows_d, cert.gcand, logits,
-                           st);
+    for (int r0 = 0; r0 < R; r0 += cert.g16_max_r) {
+      const int m = std::min(cert.g16_max_r, R - r0);
+      const int m_pad = (m + 1) & ~1;
+      k_cert_g16_rows<<<1, 64, 0, st>>>((const ops::StepIn*)in_d, m, kVocabPart * rank, cert.sampled, cert.relax_ok,
+                                        cert.force, r0 == 0 ? cert.stats : nullptr, cert.g16.rows_d, r0);
+      CUDA_CHECK(cudaGetLastError());
+      dsk::lmhead_g16_stage1(cert.g16, hfin + (size_t)r0 * kDim, m, m_pad, head, head_coded, kVocabPart * rank,
+                             cert.g16.rows_d, cert.cand, st, cert.bscale);
+      comm::argmax_rows(ch, cert.cand, cert.gcand, m_pad, st);
+      dsk::lmhead_g16_finish(cert.g16, hfin + (size_t)r0 * kDim, m, head, head_coded, kVocabPart * rank,
+                             cert.g16.rows_d, cert.gcand, logits + (size_t)r0 * kVocabPart, st);
+    }
     if (cert.check) {
       dsk::gemm_bf16x_head(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, cert.logits2, hfin, st);
       attn::launch(k_cert_check_wide, dim3(R), dim3(1024), 0, st, false, (const float*)logits,
@@ -3798,8 +3804,8 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
   const bool exact_wide_head = detail::g_xbody || (batch_exact() && wide_exact() != 0);
   if (cert_cap) cert_head(R);  // stack4: a certified body of the one-session spec graph
   else if (R > kDecodeRows && R <= kMaxRows && cert.on && cert.wide && head_coded && !dumps && !(flags & kFlagLogits) &&
-           (!exact_wide_head || (cert.use_g16 && R <= cert.g16_max_r)))
-    cert_head_wide(R);  // Wave 1F/4B + g16 0-ULP: Wide CERT=2 (g16 is 0-ULP bit-exact to gemv_bf16_norm_rows for R<=g16_max_r)
+           (!exact_wide_head || (cert.use_g16 && R <= 2 * cert.g16_max_r)))
+    cert_head_wide(R);  // Wave 1F/4B + g16 0-ULP: Wide CERT=2 (g16 is 0-ULP bit-exact to gemv_bf16_norm_rows for R<=2*g16_max_r)
   else if (R > kDecodeRows && headg) {
     static const bool head_gemm = !getenv("DSGB10_HEAD_GEMM") || atoi(getenv("DSGB10_HEAD_GEMM")) != 0;
     if (head_gemm && head_coded && !dumps && !exact_wide_head && R >= 32 && R <= kMaxRows) {

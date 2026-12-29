@@ -326,7 +326,7 @@ template <bool TILED, int G, int MT, bool kSkipSeg1 = false>
 __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
                                                          int M, Segs segs, int K, int wn, int wk,
                                                          const uint8_t* skip_seg1) {
-  constexpr int RB = kMaxRows, KUL = (MT == 1 && G <= 2) ? kU : (MT == 1 ? 2 : 1);  // zero-spill register budget
+  constexpr int RB = kMaxRows, KUL = (MT == 1 && G <= 2) ? kU : (MT == 1 && G <= 4 ? 2 : 1);  // zero-spill register budget
   extern __shared__ float red[];  // [wk][RB][rows_cta]
   const int rows_cta = wn * 8 * MT;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -1233,11 +1233,11 @@ void gemv_fp8_multi(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* s
 void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg,
                    cudaStream_t st, const uint8_t* skip_seg1) {
   if (M <= kMaxRows) return gemv_fp8_multi(xq, xs, M, seg, nseg, K, cfg, st, skip_seg1);
-  if (M > 4 * kMaxRows) {
+  if (M > 8 * kMaxRows) {
     if (K % 64 || nseg < 1 || nseg > kMaxSegs || cfg.wn * cfg.wk > 16)
       die("gemv_fp8_rows: unsupported call M=%d K=%d nseg=%d", M, K, nseg);
-    for (int r0 = 0; r0 < M; r0 += 4 * kMaxRows) {
-      const int m = std::min(4 * kMaxRows, M - r0);
+    for (int r0 = 0; r0 < M; r0 += 8 * kMaxRows) {
+      const int m = std::min(8 * kMaxRows, M - r0);
       Fp8Seg sub[kMaxSegs];
       for (int i = 0; i < nseg; ++i) {
         sub[i] = seg[i];
@@ -1254,7 +1254,23 @@ void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* se
   segs.row0[0] = 0;
   for (int i = 0; i < nseg; ++i) segs.s[i] = seg[i], segs.row0[i + 1] = segs.row0[i] + seg[i].N;
   if (cfg.mt != 1 && cfg.mt != 2) die("gemv_fp8_rows: mt=%d (1 or 2)", cfg.mt);
-  switch (((M + kMaxRows - 1) / kMaxRows * 2 + cfg.tiled) * 2 + (cfg.mt == 2)) {
+  const int G = (M + kMaxRows - 1) / kMaxRows;
+  // G=5..8 (M=65..128): single weight read with MT=1 (<=32 accum regs, 0 spills, 0-ULP bit-exact to G=1..4)
+  if (G > 4) {
+    cfg.mt = 1;
+    switch (G * 2 + (cfg.tiled ? 1 : 0)) {
+      case 10: launch_fp8_rg<false, 5, 1>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+      case 11: launch_fp8_rg<true, 5, 1>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+      case 12: launch_fp8_rg<false, 6, 1>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+      case 13: launch_fp8_rg<true, 6, 1>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+      case 14: launch_fp8_rg<false, 7, 1>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+      case 15: launch_fp8_rg<true, 7, 1>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+      case 16: launch_fp8_rg<false, 8, 1>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+      case 17: launch_fp8_rg<true, 8, 1>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+    }
+    return;
+  }
+  switch ((G * 2 + cfg.tiled) * 2 + (cfg.mt == 2)) {
     case 8: launch_fp8_rg<false, 2, 1>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
     case 9: launch_fp8_rg<false, 2, 2>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
     case 10: launch_fp8_rg<true, 2, 1>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;

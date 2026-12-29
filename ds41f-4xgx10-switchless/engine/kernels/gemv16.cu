@@ -777,7 +777,7 @@ __global__ void __launch_bounds__(512, 1) k_gemv16_rgx(const __nv_bfloat16* __re
   static_assert(FMT == kBF16 || FMT == kWOA, "bf16 or widened FP8 weights");
   constexpr int RB = kMaxRows;
   constexpr bool kB16 = FMT != kWOA;
-  constexpr int KU = kB16 ? 4 : (G >= 3 ? 1 : 2), VPS = kB16 ? 32 : 64;
+  constexpr int KU = (G >= 5) ? 1 : (kB16 ? 4 : (G >= 3 ? 1 : 2)), VPS = kB16 ? 32 : 64;
   extern __shared__ float red[];  // [wk][RB][rows_cta]
   const int rows_cta = wn * 8 * MT;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -862,15 +862,25 @@ __global__ void __launch_bounds__(512, 1) k_gemv16_rgx(const __nv_bfloat16* __re
       }
     }
   };
-  load(ba, sa, p0);
-  pdl_launch_dependents();
-  pdl_wait();
-  for (int p = p0; p < p1; p += 2 * KU) {
-    if (p + KU < p1) load(bb, sb, p + KU);
-    comp(ba, sa, p);
-    if (p + KU >= p1) break;
-    if (p + 2 * KU < p1) load(ba, sa, p + 2 * KU);
-    comp(bb, sb, p + KU);
+  if constexpr (G >= 5) {
+    pdl_launch_dependents();
+    pdl_wait();
+#pragma unroll 1
+    for (int p = p0; p < p1; ++p) {
+      load(ba, sa, p);
+      comp(ba, sa, p);
+    }
+  } else {
+    load(ba, sa, p0);
+    pdl_launch_dependents();
+    pdl_wait();
+    for (int p = p0; p < p1; p += 2 * KU) {
+      if (p + KU < p1) load(bb, sb, p + KU);
+      comp(ba, sa, p);
+      if (p + KU >= p1) break;
+      if (p + 2 * KU < p1) load(ba, sa, p + 2 * KU);
+      comp(bb, sb, p + KU);
+    }
   }
 #pragma unroll
   for (int q = 0; q < G; ++q) {  // each group through the 16-row kernel's reduction and epilogue
@@ -936,6 +946,10 @@ void dispatch16rgx(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
     case 2: launch16rgx<FMT, 2>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, cfg, st); break;
     case 3: launch16rgx<FMT, 3>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, cfg, st); break;
     case 4: launch16rgx<FMT, 4>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, cfg, st); break;
+    case 5: launch16rgx<FMT, 5>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, cfg, st); break;
+    case 6: launch16rgx<FMT, 6>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, cfg, st); break;
+    case 7: launch16rgx<FMT, 7>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, cfg, st); break;
+    case 8: launch16rgx<FMT, 8>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, cfg, st); break;
     default: die("gemv16 (row groups): %d rows", M);
   }
 }
@@ -1644,9 +1658,9 @@ void gemv_woa(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S,
 
 void gemv_bf16_rows(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st) {
   if (M <= kMaxRows) return gemv_bf16(x, M, W, N, K, yf, nullptr, cfg, false, st);
-  if (M > 4 * kMaxRows) {
-    for (int r0 = 0; r0 < M; r0 += 4 * kMaxRows)
-      gemv_bf16_rows(x + (size_t)r0 * K, std::min(4 * kMaxRows, M - r0), W, N, K, yf + (size_t)r0 * N, cfg, st);
+  if (M > 8 * kMaxRows) {
+    for (int r0 = 0; r0 < M; r0 += 8 * kMaxRows)
+      gemv_bf16_rows(x + (size_t)r0 * K, std::min(8 * kMaxRows, M - r0), W, N, K, yf + (size_t)r0 * N, cfg, st);
     return;
   }
   dispatch16rgx<kBF16>(x, M, W, nullptr, N, K, N, yf, nullptr, nullptr, nullptr, cfg, st);
@@ -1655,10 +1669,10 @@ void gemv_bf16_rows(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int 
 void gemv_woa_rows(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
                    __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st, uint8_t* q, uint8_t* qs) {
   if (M <= kMaxRows) return gemv_woa(x, M, W, S, N, K, group_rows, y, cfg, false, st, q, qs);
-  if (M > 4 * kMaxRows) {
+  if (M > 8 * kMaxRows) {
     const size_t xstride = (size_t)(N / group_rows) * K;
-    for (int r0 = 0; r0 < M; r0 += 4 * kMaxRows)
-      gemv_woa_rows(x + (size_t)r0 * xstride, std::min(4 * kMaxRows, M - r0), W, S, N, K, group_rows,
+    for (int r0 = 0; r0 < M; r0 += 8 * kMaxRows)
+      gemv_woa_rows(x + (size_t)r0 * xstride, std::min(8 * kMaxRows, M - r0), W, S, N, K, group_rows,
                     y ? y + (size_t)r0 * N : nullptr, cfg, st, q ? q + (size_t)r0 * N : nullptr,
                     qs ? qs + (size_t)r0 * (N / 32) : nullptr);
     return;
