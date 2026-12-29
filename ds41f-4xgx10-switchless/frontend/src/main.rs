@@ -41,6 +41,8 @@ fn usage() -> ! {
                                 413. Raise it for requests that carry many large images or video
                                 inline; a body costs several times its size in memory while its
                                 request is prepared (docs/vision.md)
+      --max-images N            at most this many still images and video frames combined per request:
+                                1 to 200 (default 200)
       --max-image-rows N        the most image tokens (embedding rows) the images of one request may
                                 take together: 40000; more is answered 400. Memory on rank 0's box
                                 follows rows, not the number of images (docs/vision.md); at most 110000
@@ -144,6 +146,7 @@ fn serve(args: &[String]) {
         dump_dir: opt(args, "--dump-dir").map(Into::into),
         hold: std::time::Duration::from_secs(parse_opt(args, "--hold-s", 600u64)),
         vision_addr: opt(args, "--vision-addr"),
+        max_images: max_images(args),
         max_image_rows: max_image_rows(args),
         max_body_bytes: max_body_bytes(args),
         max_image_rows_in_flight: max_image_rows_in_flight(args),
@@ -294,7 +297,17 @@ fn max_body_bytes(args: &[String]) -> usize {
     mb << 20
 }
 
-/// --max-image-rows: 1 to what the engine's frame has room for (100 images of 1100 rows).
+fn max_images(args: &[String]) -> usize {
+    use dsfront::vision::MAX_IMAGES;
+    let n = parse_opt(args, "--max-images", MAX_IMAGES);
+    if !(1..=MAX_IMAGES).contains(&n) || args.last().is_some_and(|a| a == "--max-images") {
+        eprintln!("--max-images requires an integer from 1 to {MAX_IMAGES}");
+        std::process::exit(2);
+    }
+    n
+}
+
+/// --max-image-rows: 1 to what the engine's frame has room for (200 images of 1100 rows).
 fn max_image_rows(args: &[String]) -> usize {
     use dsfront::vision::{DEFAULT_MAX_IMAGE_ROWS, MAX_TOTAL_IMAGE_ROWS};
     let n = parse_opt(args, "--max-image-rows", DEFAULT_MAX_IMAGE_ROWS);
@@ -318,7 +331,7 @@ fn max_image_rows_in_flight(args: &[String]) -> usize {
 
 #[cfg(test)]
 mod limit_tests {
-    use super::{max_body_bytes, max_image_rows, max_image_rows_in_flight};
+    use super::{max_body_bytes, max_image_rows, max_image_rows_in_flight, max_images};
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
@@ -328,6 +341,9 @@ mod limit_tests {
     fn request_limits() {
         assert_eq!(max_body_bytes(&args("dsfront serve")), 64 << 20, "the body limit is 64 MiB unless raised");
         assert_eq!(max_body_bytes(&args("dsfront serve --max-body-mb 256")), 256 << 20);
+        assert_eq!(max_images(&args("dsfront serve")), 200);
+        assert_eq!(max_images(&args("dsfront serve --max-images 1")), 1);
+        assert_eq!(max_images(&args("dsfront serve --max-images 100")), 100);
         assert_eq!(max_image_rows(&args("dsfront serve")), 40_000);
         assert_eq!(max_image_rows(&args("dsfront serve --max-image-rows 99400")), 99_400);
         assert_eq!(max_image_rows_in_flight(&args("dsfront serve")), 80_000, "two full requests unless set");

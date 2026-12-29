@@ -18,10 +18,12 @@
 #include "comm/collectives.h"
 #include "common/check.h"
 #include "kernels/dsk.h"
+#include "kernels/lmhead_g16.h"
 #include "model/model.h"
 #include "model/loop.h"
 #include "model/ops.h"
 #include "model/spec_batch.h"
+#include "weights/page_sort.h"
 
 namespace model {
 namespace detail {
@@ -35,7 +37,7 @@ inline const uint16_t* U(const bf16* p) { return reinterpret_cast<const uint16_t
 template <class T>
 T* dalloc(size_t n) {
   void* p = nullptr;
-  CUDA_CHECK(cudaMalloc(&p, n * sizeof(T)));
+  CUDA_CHECK(dsw::sorted_malloc(&p, n * sizeof(T)));
   CUDA_CHECK(cudaMemset(p, 0, n * sizeof(T)));
   CUDA_CHECK(cudaStreamSynchronize(0));
   return static_cast<T*>(p);
@@ -64,7 +66,9 @@ struct LayerW {
   const uint8_t *ix_wqb = nullptr, *ix_sqb = nullptr;
   const bf16* ix_wproj = nullptr;
   // FFN
-  uint8_t* gate = nullptr;  // bf16 [384][5120], tile_fp8 layout: every rank's 96 rows, all-gathered at bind
+  uint8_t* gate = nullptr;          // bf16 [384][5120], tile_fp8 layout: every rank's 96 rows, all-gathered at bind
+  const uint8_t* gate_x = nullptr;  // Wave D-1: lossless kBF16X 12-bit coded gate (DSGB10_GATE_BF16X=1, dec_gate==0)
+  size_t gate_x_bytes = 0;
   uint8_t *gate_8 = nullptr, *gate_8s = nullptr;  // Wave 5C: FP8 L1 decode router gate (DSGB10_DEC_GATE=1, L2..38)
   const float* gate_bias = nullptr;
   const float* gate_bias_vl = nullptr;  // vision: image-span rows' selection bias (nullptr: the file lacks it)
@@ -296,7 +300,8 @@ struct Model::Impl {
   // cross-rank threshold per step row, and the exact head kernel on the CTAs that the bound cannot exclude. The
   // sampler then finds the token the full head gives (cert_head, model.cu).
   struct Cert {
-    bool on = false, sampled = false, check = false, relax_ok = false, wide = false;
+    bool on = false, sampled = false, check = false, relax_ok = false, wide = false, use_g16 = false;
+    int g16_max_r = 64;   // DSGB10_CERT_G16_MAXR: max rows served by 4-bit two-plane g16 head (default 64)
     int force = 0;        // DSGB10_CERT_FORCE=N: every Nth step runs every CTA (the fallback, exercised)
     float bscale = 1.f;   // DSGB10_CERT_BSCALE: the bound scaled up (more survivors; measurement)
     const uint8_t *h8 = nullptr, *h8s = nullptr;  // the FP8 copy and its scales (dspark's)
@@ -306,6 +311,7 @@ struct Model::Impl {
     comm::ArgMax *cand = nullptr, *gcand = nullptr;
     uint8_t* mask = nullptr;
     uint32_t* stats = nullptr;  // steps, rows checked, mismatches, surviving CTAs (sum), max ratio bits, max CTAs, forced
+    dsk::LmHeadG16 g16{};       // MIT knapcio/ds41-fast 4-bit two-plane certified LM head (93.1 MB coarse, 0-ULP)
   } cert;
   bool cert_cap = false;  // capturing a certified body
   void cert_setup(const uint8_t* head_raw, const uint8_t* q, const uint8_t* s);

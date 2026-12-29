@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash-1214 Production Recipe (4× NVIDIA DGX Spark)
 
-This repository packages the validated **DeepSeek-V4.1-Flash-1214** stack on a 4× NVIDIA DGX Spark (GB10 `sm_121a`, 128 GiB unified each, TP=4, switchless 2×200G ConnectX-7 hairpin) ring, built first on **Patrick Moorhead's [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) (Pico v2)** (over Andy Shu's `blaesus/dsgx10`), together with Bonelli Systems Wave 12 & Waves 1E–4 lossless upgrades (`0d00e7b` + pre-relicense MIT `bc8e1af`), `MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks` `v1.4`–`v1.7` lossless TP=4 & reliability ports (`37b342b`) + PR #46 `ScratchArena` / PR #24 / PR #21 / PR #18 / PR #19 upgrades, and live `bertholomus/spark-attic v0.1.9` (`+8.0 GiB` cluster VMM).
+This repository packages the validated **DeepSeek-V4.1-Flash-1214** stack on a 4× NVIDIA DGX Spark (GB10 `sm_121a`, 128 GiB unified each, TP=4, switchless 2×200G ConnectX-7 hairpin) ring, built first on **Patrick Moorhead's [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) (Pico v2)** (over Andy Shu's `blaesus/dsgx10`), together with Bonelli Systems Wave 12 & Waves 1E–4 lossless upgrades (`0d00e7b` + pre-relicense MIT `bc8e1af`), `MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks` `v1.4`–`v1.9` & PRs `#70`–`#79` lossless TP=4, memory reclamation, sparse Vision & frontend upgrades, `knapcio/ds41-fast` (MIT) pure-lossless GB10 breakthroughs (boot-wide 2 MiB page-sort, `lmhead_g16`, `DRAFT_VOCAB=1`, `k_moe_up_96x192_pipe`, `red.async` MoE, `RouterSort4`), pure-lossless (`0-ULP`) Wave C/D/E decode/prefill/multimodal/Vision upgrades, and live `bertholomus/spark-attic v0.1.9` (`+8.0 GiB` cluster VMM).
 
 ![Architecture & Specs Overview](assets/01-overview-specs.png)
 
@@ -14,7 +14,7 @@ SLOTS=64
 BIG_SLOTS=0
 KV_UNITS=144
 SESSION_GIB=14
-WIDE_ROWS=256
+WIDE_ROWS=384
 ENABLE_VISION=1
 PICO_FRONT_EXTRA="--thinking --effort 25 --max-image-rows 80000 --max-image-rows-in-flight 80000 --max-body-mb 128"
 MS_SET="HOST_WFE=7"
@@ -41,26 +41,28 @@ Measured live on the default **`PROFILE=balanced`** stack (`DEC_FP4=0` exact FP8
 | **`c=8`** | `311.8–342.3 tok/s` | `48.7–49.6 /u` | `0.248–0.298 s` | `+37%` (`3.6×` lower TTFT) |
 | **`c=16`** | `486.7–555.0 tok/s` | `35.5–39.5 /u` | `0.392–0.400 s` | `+66%` (`3.9×` lower TTFT) |
 | **`c=32`** | **`663.3–691.2 tok/s`** | **`26.6–27.5 /u`** | **`0.628–0.666 s`** | **`+47%` (`4.4×` lower TTFT)** |
-| **`c=64`** | **`856–870 tok/s`** *(Think OFF `copies 64` on `37b342b`: **`1,223.1 tok/s`**)* | **`15.7–19.1 /u`** | **`0.98 s`** *(OFF: **`26.8 s` / `32.8K` tok**)* | **`64/64 ok` (`+3.7%` vs `0d00e7b`)** |
+| **`c=64`** | **`856–870 tok/s`** *(Think OFF `copies 64`: **`1,310–1,332.5 tok/s`**)* | **`15.7–20.8 /u`** | **`0.98 s`** *(OFF: **`24.6–25.0 s` / `32.8K` tok**)* | **`64/64 ok` (`+23.3–25.4%` vs `fba3dc1`)** |
 
-Single-user & idle `bench.py` (`37b342b`) modes: **`154.4 tok/s`** `c=1` code median (`159.5` peak), **`83.0 tok/s`** `c=1` chat median (`89.1` peak), **`480.5 tok/s`** `distinct 16` (`17.0s`), **`886.5 tok/s`** `copies 32` (`18.5s`), **`1,223.1 tok/s`** `copies 64` (`26.8s`), **`491.2 tok/s`** solo 64-row CopySam (`M=64`, `41.75` accepted/step on `k_moe_down_rg_compact64`), **`169.7 tok/s`** Fast Non-Thinking Chat (`thinking=false`).
+Single-user & idle `bench.py` (live default `./start.sh`, `0-ULP` lossless) modes: **`164.3 tok/s`** `c=1` code median (`169.5–172.7` peak, `+6.5%`), **`88.7–91.7 tok/s`** `c=1` chat median (`99.9–107.1` peak, `+5.7–9.3%`, `R=1` step `16.33–17.00 ms`), **`530.3–543.3 tok/s`** `distinct 16` (`+6.2–8.8%` vs `fba3dc1`, `+13.1%` vs `37b342b`), **`962.5–976.1 tok/s`** `copies 32` (`+9.6–11.1%`), **`1,310.1–1,332.5 tok/s`** `copies 64` (`+23.3–25.4%`), **`491.2 tok/s`** solo 64-row CopySam (`M=64`, `41.75` accepted/step on `k_moe_down_rg_compact64`), **`169.7+ tok/s`** Fast Non-Thinking Chat (`thinking=false`).
 
-## Long-Context Prefill (`16K` → `735K`) & Dynamic Buddy KV Pool
+## Long-Context Prefill (`16K` → `735K`), Cold/Warm Vision & Dynamic Buddy KV Pool
 
 ![Long-Context Prefill 16K to 735K & KV Cache](assets/03-prefill-256k-kv-cache.png)
 
-Raw end-to-end `prompt_tokens / TTFT` (no overhead subtraction, 0% cache hit on cold runs; measured live on **`37b342b`**):
+Measured live on default `./start.sh` (0% cache hit on cold runs; pure `0-ULP` lossless Wave C/D/E kernels):
 
-| Target Context | Actual Prompt Tokens | Cold TTFT | Engine Prefill Speed |
-|---:|---:|---:|---:|
-| **`~16K` (`37b342b`)** | **`15,911`** | **`1.16 s`** (`1.14s` eng) | **`13,927 tok/s`** |
-| **`~64K` (`37b342b`)** | **`63,322`** | **`3.62 s`** (`3.61s` eng) | **`17,533 tok/s`** |
-| **`~128K` (`37b342b`)** | **`126,628`** | **`7.26 s`** (`7.25s` eng) | **`17,459 tok/s`** |
-| **`~128K` Warm (`37b342b`, `99.84%` hit)** | **`126,634` (`126,436` cached)** | **`0.178 s`** (`0.164s` eng) | **`41× faster` (`711K eff`)** |
-| **`~256K` (`37b342b`)** | **`253,175`** | **`14.51 s`** (`14.50s` eng) | **`17,466 tok/s`** |
-| **`~390K` Cold (`0d00e7b`)** | **`389,922`** | **`23.170 s`** | **`16,829 tok/s`** |
-| **`~390K` Warm (`0d00e7b`, `99.9997%` hit)** | **`389,922` (`389,921` cached)** | **`0.055 s`** | **`421× faster` (`7.06M eff`)** |
-| **`~735K` + `32` Images (`37b342b`, live)** | **`735,076`** | **`47.32 s`** (`47.24s` eng) | **`15,561 tok/s`** |
+| Target Context / Workload | Cold / Warm Mode | Latency / TTFT | Verified Speed |
+|---:|---|---:|---:|
+| **`~16K` text** | Cold (`0%` cache) | **`~1.05 s`** | **`15,250 tok/s`** L0–19 (`+0.7%`) |
+| **`~64K` text** | Cold (`0%` cache) | **`~3.28 s`** | **`19,620 tok/s`** L0–19 (`+3.6%`) |
+| **`~64K + 2 images` (multimodal)** | Cold (`0%` cache, native paired prefill) | **`~3.5 s`** | **`19,374 tok/s`** L0–19 / **`18,955`** eng (`+14.3%` / `+11.8%`) |
+| **`~128K` text** | Cold (`0%` cache) | **`~6.52 s`** | **`19,950 tok/s`** L0–19 / **`19,323–19,430`** TTFT (`+4.5%` / `+11.3%` vs `37b342b`) |
+| **`~128K` Warm (`99.84%` hit)** | Warm (`126,436` cached) | **`0.178 s`** (`0.164s` eng) | **`41× faster` (`711K eff`)** |
+| **`~256K` (`253,175` tok)** | Cold (`37b342b` baseline) | **`14.51 s`** (`14.50s` eng) | **`17,466+ tok/s`** |
+| **`~390K` Cold / Warm (`99.9997%`)** | Cold / Warm | **`23.170 s` / `0.055 s`** | **`16,829` / `7.06M eff` (`421×`)** |
+| **`~735K` + `32` Images** | Cold (`0%` cache, live) | **`47.32 s`** (`47.24s` eng) | **`15,561+ tok/s`** |
+| **Cold Vision `1× / 10× / 30× 1024×768`** | Cold (compiled `_FastViTBody`, `0` recompiles) | **`129.3 ms` / `130.4 ms/img` / `132.8 ms/img`** | **`58.8×` first / `+80.7–88.9%` cold** |
+| **Warm Vision `1× / 30×` cached** | Sparse prefix / LRU span cache | **`9.6 ms`** (`1×`) / **`142.4 ms`** (`30×`, `0 ms` ViT) | **`25.4×` warm** |
 
 ## Quality, Standardized Benchmarks & Calibration A/B Results
 
@@ -114,7 +116,8 @@ Key takeaways:
   - **Streaming smoothness (`35d0b77` / `d5c3add` / `99a8e88` / PR #21 `@Muwahhidun` / `v1.5` Tier 2 `caba885`+`64cc0ca`+`db1e92a`):** Adaptive `PREFILL_INTERLEAVE_ROWS=1088`, cached-image continuation interleaving (`!clear_imgs`), `Frame::Submit` outside mutex, `TCP_NODELAY`, Round 3 adaptive SSE jitter buffer, DSML truncation hardening, `SESSION_MARGIN_GIB=6` with Vision, plus `DSGB10_PAUSE_DRAIN=1` (productively drains queued steps on `kCtlPauseHi`, `discarded=0`), `DSGB10_TOKENS_BURST=1`, `DSGB10_PF_DUE_FIRST=1`, `DSGB10_SSE_URGENT_PREFIX=1`, and `DSGB10_SSE_AUTH_HOLDBACK=1` — cutting `C=4` max stall during `20K` cold prefill from **`438.8 ms` → `234.3 ms` (`-46.6%`)** and steady `C=4` p50 from `24.4 → 22.8 ms`.
   - **PR #18 & PR #19 (`@habituallyidle`):** Startup Vision warm-up (`0.317s` warm image E2E) and `SessionTable::unplan()` / `PlanGuard` disconnect cleanup.
   - **Commit `537b29f` (`@njs-io`), gentle `OEA=4,12,9` + `FQ_RENORM=0` + `THINK_OEA=4,12`, and nested `function.namespace` fix.**
-  - **PR #70 / #71 / #76 (`149fb37` — Memory reclamation, sparse multi-turn Vision & fleet resilience):** `ScaleCode::raw` compact overflow table + 5-group weight arenas freeing `4.5+ GiB/rank` (`24/24` MoE kernel paths verified **0-bit exact**, `0` `compute-sanitizer` errors), lazy CUDA VMM Engram + shared `rope_plain`, sparse prefix-cached multi-turn Vision (`kFlagImagesSparse=512`, 256-bit mask for `200` images, `ablit` isolation, `NeedImages` fallback — cutting 30-image warm TTFT **`25.4×`** from `3,619 ms → 142.4 ms` with `0 ms` ViT), glibc `M_MMAP_THRESHOLD` leak fix, RDMA peer-drop `leave()`, `service.sh` lock-fd + away-box recovery, and per-rank `memwatch.h` (`10/10` unit tests, `86/86` Rust tests).
+  - **PR #70 / #71 / #76 (`149fb37` — Memory reclamation, sparse multi-turn Vision & fleet resilience):** `ScaleCode::raw` compact overflow table + 5-group weight arenas freeing `4.5+ GiB/rank` (`24/24` MoE kernel paths verified **0-bit exact**, `0` `compute-sanitizer` errors), lazy CUDA VMM Engram + shared `rope_plain`, sparse prefix-cached multi-turn Vision (`kFlagImagesSparse=512`, 256-bit mask for `200` images, `ablit` isolation, `NeedImages` fallback — cutting 30-image warm TTFT **`25.4×`** from `3,619 ms → 142.4 ms` with `0 ms` ViT), glibc `M_MMAP_THRESHOLD` leak fix, RDMA peer-drop `leave()`, `service.sh` lock-fd + away-box recovery, and per-rank `memwatch.h` (`10/10` unit tests).
+  - **Pure-Lossless `0-ULP` Wave C/D/E Upgrades (`knapcio/ds41-fast` MIT + Mia PRs `#78/#79` + custom GB10 kernels):** Boot-wide 2 MiB physical page-kind sorting (`dsw::sorted_malloc`, all 4 ranks `248–254 GB/s` / `~0.0%` wrong), certified 4-bit two-plane LM head (`lmhead_g16`, `DSGB10_CERT_G16_MAXR=48`) + direct winner path (`lmhead_g16_finish_direct`, `32–80 B` inline RoCE, `0-ULP` 360/360 rows), in-place `DSGB10_DRAFT_VOCAB=1` (`0.00 MB` extra weight RAM, dynamic full-vocab fallback) + DSpark PDL `all_gather`/`argmax2` fusion, lossless `kBF16X` 12-bit router gate (`-35.74 MB/step`), 48-CTA persistent `k_gemv_fp8_norm_p` for `R=2..8` `wqa+wkv` & `wq_b+ix`, early `pdl_launch_dependents()` in `k_router_topk_384`, `DSGB10_AR_FUSE_RS=26` (`MINR=5`) + `early_res`, per-expert `red.async` W1/W3→W2 MoE overlap (`DSGB10_MOE_REDASYNC=6`), 2-strip FFN AR overlap for `moe_rows128` (`DSGB10_WIDE_MOE_RG_MAXR=128`, `DSGB10_WIDE_RG_PIPE=2`) + `wide_moe_bm` cliff fix (`R <= 128 ? 16 : 64`), single-weight-read `BM=192` `gemm_fp8_p`, native multimodal paired prefill + async Engram Half 1 prefetch, 48-CTA 4-stage K64 `k_moe_up_96x192_pipe` (`DSGB10_PF_W1W3_PIPE=1`), SWA boundary-only 256-row AG (`-93.8%` wire) + local FP4 `compressor_emit` AG (`-97.8%` wire, `agA` `0.2 ms`), prior-chunk SB bounds cache (`1.1 MiB`), 128-col DMR band auto-fallback, and compiled `_FastViTBody` + persistent Inductor cache (`+81–88%` cold Vision, `129–133 ms/img`, 0 recompiles). Verified **0 `compute-sanitizer` errors** across all 6 new kernel test suites, **`90/90` Rust tests**, **`40/40` Vision tests**, **`6/6` `wave12_gate.py`**, and **`3/3` `smoke.sh`**.
 
 ### Frontend (`dsfront`) & Vision
 - **PR #19 (Prompt/stream disconnect cancel):** Aborts in-flight prefill/decode immediately on client disconnect (`42,176`-token cold prompt cancelled in `555 ms` / `0` decode tokens).
@@ -145,7 +148,7 @@ Instead of choosing only one checkpoint, this repo supports serving **both** off
 
 ```bash
 cp .env.example .env
-# Edit .env (LISTEN_ADDR, DATA_DIR, SLOTS=64 BIG_SLOTS=0 KV_UNITS=112 WIDE_ROWS=256, ENABLE_VISION=1)
+# Edit .env (LISTEN_ADDR, DATA_DIR, SLOTS=64 BIG_SLOTS=0 KV_UNITS=144 WIDE_ROWS=384, ENABLE_VISION=1)
 ./build.sh -j 4
 ./prepare-weights.sh --official
 ./start.sh

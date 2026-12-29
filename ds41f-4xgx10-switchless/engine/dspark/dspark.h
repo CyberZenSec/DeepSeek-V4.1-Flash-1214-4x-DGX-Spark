@@ -208,6 +208,18 @@ class Comm {
   virtual void argmax2_rows(const Cand2* src, Cand2* dst, int rows, cudaStream_t s) {
     for (int r = 0; r < rows; ++r) argmax2(src + r, dst + r, s);
   }
+  // Optional fused argmax2_rows + 16-byte/row cf_rec all-gather (eliminates a separate cf_rec collective).
+  // Rank r's row q cf_rec (16 B from cf_src + q * cf_src_stride_bytes) lands at
+  // cf_dst + r * cf_rank_stride_bytes + q * cf_dst_row_stride_bytes. Returns true if executed.
+  virtual bool argmax2_cf_rows(const Cand2* src, Cand2* dst, int rows, const float* cf_src,
+                               size_t cf_src_stride_bytes, float* cf_dst, size_t cf_dst_row_stride_bytes,
+                               size_t cf_rank_stride_bytes, cudaStream_t s) {
+    return false;
+  }
+  bool argmax2_cf(const Cand2* src, Cand2* dst, const float* cf_src, float* cf_dst,
+                  size_t cf_rank_stride_bytes, cudaStream_t s) {
+    return argmax2_cf_rows(src, dst, 1, cf_src, 0, cf_dst, 0, cf_rank_stride_bytes, s);
+  }
   // the one-session draft pass's L2 prefetch (dsk::l2pf_draft; DSGB10_L2PF "d:" budgets). At `site`
   // the pass names the weights it reads next; the runner may prefetch them on a side stream that starts when the
   // kernels launched on s so far have ended, while the pass's collectives and mHC fronts leave DRAM idle. It writes
@@ -352,6 +364,10 @@ class Draft {
   const float* survival() const { return conf_ + 8; }  // [5]: P(d_1 .. d_j all accepted) = prod sigmoid(conf)
   const float* logits() const;                         // [5][32320]: this rank's slice of the biased logits
   attn::Window window(int b) const;  // block b's window KV in the current slot (ring slot = position & 255)
+  // Draft vocabulary pruning (DSGB10_DRAFT_VOCAB): active status and per-rank kept rows (multiple of 64).
+  bool draft_vocab_active() const { return dvoc_mode_ > 0; }
+  int draft_vocab_kept_rows() const { return dvoc_kept_rows_; }
+  const int32_t* draft_vocab_use_full() const;  // device [1]: last dynamic fallback decision (0 = pruned, 1 = full)
 
   Taps taps;
   Inject inject;
@@ -375,6 +391,9 @@ class Draft {
   // EXPERIMENT, bench only (the draft pass study): DSPARK_VROWS, the vocabulary rows the FP8 head GEMV and the
   // Markov chain cover (a multiple of 64; the pass's time with a vocabulary subset of 4x that, not its drafts)
   int vrows_ = kVocabRank;
+  bool vrows_env_ = false;
+  int dvoc_mode_ = 0;               // DSGB10_DRAFT_VOCAB: 0 off, 1 dynamic fallback, 2 static pruned-only
+  int dvoc_kept_rows_ = kVocabRank; // per-rank kept rows (multiple of 64)
   float *cf_w_ = nullptr, *cf_rec_ = nullptr, *cf_grec_ = nullptr, *cf_raw_ = nullptr;  // stack4: the confidence MLP (enable_cf)
   int cf_dbg_ = 0;
   bool cf_batch_on_ = false;  // Wave 1E Branch B (DSGB10_CF_MLP_BATCH): fuse CF-MLP into batch markov_wide_kernel

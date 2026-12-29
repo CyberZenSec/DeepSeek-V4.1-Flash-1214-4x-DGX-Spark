@@ -141,12 +141,14 @@ void gemv_bf16_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float e
 // *raw tiles kept raw; synchronises); bf16x_check counts the 16-byte pieces of W that X does not decode
 // to (0: exact). gemv_bf16x / gemv_bf16x_norm read X and give gemv_bf16's / gemv_bf16_norm's bits (tensor
 // cores, mt 1 or 2; the one-tile-per-CTA kernel whatever cfg.ring says).
-uint8_t* bf16x_encode(const uint8_t* W, int N, int K, size_t* bytes, int* raw, cudaStream_t st);
+uint8_t* bf16x_encode(const uint8_t* W, int N, int K, size_t* bytes, int* raw, cudaStream_t st,
+                      cudaError_t (*alloc_fn)(void**, size_t) = nullptr);
 uint64_t bf16x_check(const uint8_t* X, const uint8_t* W, int N, int K, cudaStream_t st);
 void gemv_bf16x(const __nv_bfloat16* x, int M, const uint8_t* X, int N, int K, float* yf, __nv_bfloat16* yb, GemvCfg cfg,
                 cudaStream_t st);
 void gemv_bf16x_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N, int K,
-                     float* yf, __nv_bfloat16* yb, GemvCfg cfg, cudaStream_t st);
+                     float* yf, __nv_bfloat16* yb, GemvCfg cfg, cudaStream_t st, uint8_t* q_out = nullptr,
+                     uint8_t* qs_out = nullptr);
 // stack4 (the certified head): gemv_bf16x_norm (mt 2, M <= 8, fp32 out) for the CTAs (cfg.wn * 16 output rows each) whose
 // byte of mask is non-zero: those outputs are gemv_bf16x_norm's bits; the other CTAs touch nothing.
 void gemv_bf16x_norm_masked(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N,
@@ -320,7 +322,8 @@ struct CodedScales {
   size_t code_bytes = 0, raw_bytes = 0;
   double share[3] = {};  // w1's, w3's and w2's groups in the pair
 };
-CodedScales code_scales(MoeWeights& w, int experts, cudaStream_t st);
+CodedScales code_scales(MoeWeights& w, int experts, cudaStream_t st,
+                        cudaError_t (*alloc_fn)(void**, size_t) = nullptr);
 // Dies if s, the scales a kernel without a build for the code is about to read, are gone.
 void need_scales(const uint8_t* s, const char* kernel);
 
@@ -335,6 +338,7 @@ struct MoeCfg {
   int up16 = 4, down16 = 2;  // 9..16 rows: variants from moe.cu's run_moe16 lists (tensor cores only); the
                              // fastest pair at 9, 12 and 16 rows (README, 9-16 rows)
   bool compact3 = false;     // true: DSpark top-3 distinct experts (4-slot single-fold k_moe_down_compact)
+  int redasync = -1;         // -1: DSGB10_MOE_REDASYNC env (default on), 0: force off, 1: force on
 };
 
 size_t moe_workspace_bytes();
@@ -361,6 +365,10 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
               float* y, cudaStream_t st, int gq = 0, bool top3 = false);
 void moe_rows128(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w,
                  void* ws, float* y, cudaStream_t st, int gq = 0);
+void moe_rows128_up(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w,
+                    void* ws, cudaStream_t st, int gq = 0);
+void moe_rows128_down_strip(int M, const int* idx, const MoeWeights& w, void* ws, float* y, int col0, int cols,
+                            cudaStream_t st, int gq = 0);
 // The same with the router's selection fused in: both kernels run router_topk's selection on the
 // gate's logits [M][E] (fp32, E <= 512) themselves, so no top-k launch sits between gate and MoE;
 // idx_out/wts_out [M][6] (optional) receive it.

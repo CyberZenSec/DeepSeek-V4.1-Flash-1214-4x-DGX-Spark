@@ -87,6 +87,8 @@ struct Params {
   int fq_think_k0 = 0;        // fq: DSGB10_FQ_THINK_K0 (norm_router.cu fq_row_k0): <think> rows re-routed past their top K
   const float* bias_bos = nullptr;  // DSGB10_NON_BOS_GUARD: unmasked bias for pos == 0 (BOS) rows
   const int32_t* pos = nullptr;
+  // Wave C (DSGB10_MOE_REDASYNC): self-resetting per-slot ready counters [0..kLowRows*kTopK] + down_arrive at [+1]
+  uint32_t* red_done = nullptr;
 };
 
 // fq: row r inside <think> (the think guard's test, as build_union's)
@@ -467,6 +469,67 @@ __device__ __forceinline__ void act_frag(uint2 (&a)[2], uint32_t (&sfa)[2], cons
     a[h] = live ? __ldg(reinterpret_cast<const uint2*>(arow + (2 * p + h) * 32)) : make_uint2(0, 0);
     sfa[h] = (odd || !live) ? 127u : __ldg(srow + 2 * p + h);
   }
+}
+
+// L2-coherent (bypass L1) activation loads and GPU-scope acquire/release atomics for per-expert red.async overlap.
+constexpr int kRedDoneSlots = kLowRows * kTopK + 1;  // 0..47 routed experts, 48 shared expert
+constexpr int kRedArriveIdx = kRedDoneSlots;         // 49: down grid arrival counter
+constexpr int kRedStateStride = 64;                  // 256 B aligned per workspace slot
+constexpr int kRedPoolSlots = 16;
+
+__device__ __forceinline__ uint2 ld_cg_u2(const void* p) {
+  uint2 r;
+  asm volatile("ld.global.cg.v2.u32 {%0,%1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p));
+  return r;
+}
+__device__ __forceinline__ uint32_t ld_cg_u8(const uint8_t* p) {
+  uint16_t v;
+  asm volatile("ld.global.cg.u8 %0, [%1];" : "=h"(v) : "l"(p));
+  return (uint32_t)v;
+}
+__device__ __forceinline__ void act_frag_cg(uint2 (&a)[2], uint32_t (&sfa)[2], const uint8_t* arow, const uint8_t* srow,
+                                            int p, bool live, bool odd) {
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    a[h] = live ? ld_cg_u2(arow + (2 * p + h) * 32) : make_uint2(0, 0);
+    sfa[h] = (odd || !live) ? 127u : ld_cg_u8(srow + 2 * p + h);
+  }
+}
+__device__ __forceinline__ void red_async_release_gpu_add_u32(uint32_t* ptr, uint32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+  asm volatile("red.async.release.gpu.global.add.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+#else
+  asm volatile("red.release.gpu.global.add.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+#endif
+}
+__device__ __forceinline__ uint32_t atom_acq_rel_gpu_add_u32(uint32_t* ptr, uint32_t val) {
+  uint32_t old;
+  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(ptr), "r"(val) : "memory");
+  return old;
+}
+__device__ __forceinline__ uint32_t ld_acquire_gpu_u32(const uint32_t* ptr) {
+  uint32_t v;
+  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+  return v;
+}
+__device__ __forceinline__ void wait_slot_ready(const uint32_t* red_done, int slot, uint64_t& ready_mask) {
+  const uint64_t bit = 1ull << slot;
+  if (ready_mask & bit) return;
+  uint32_t v = ld_acquire_gpu_u32(red_done + slot);
+  if (__any_sync(0xffffffffu, v < (uint32_t)kJB)) {
+    if ((threadIdx.x & 31) == 0) {
+      uint32_t backoff = 16u;
+      while (v < (uint32_t)kJB) {
+        __nanosleep(backoff);
+        if (backoff < 256u) backoff <<= 1;
+        v = ld_acquire_gpu_u32(red_done + slot);
+      }
+    }
+    __syncwarp();
+    // Coalesced acquire across all 32 lanes so every thread establishes a GPU-scope acquire edge before hq/hs reads.
+    (void)ld_acquire_gpu_u32(red_done + slot);
+  }
+  ready_mask |= bit;
 }
 __device__ __forceinline__ void act_frag_16(uint2 (&a)[2], uint32_t (&sfa)[2], const uint8_t* arow, const uint8_t* srow,
                                             int p, bool live, bool odd) {
@@ -954,6 +1017,10 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up(Params a) {
       if (lane == 0) a.hs[((size_t)slot * kMaxRows + m) * kJB + jb] = (uint8_t)e;
     }
     __syncthreads();
+    if (a.red_done && threadIdx.x == 0) {
+      const int slot = sh ? kSlotSh : u;
+      red_async_release_gpu_add_u32(a.red_done + slot, 1u);
+    }
     task = a.ctr ? s_next[it & 1] : task + (int)gridDim.x;  // s_next[it & 1] is rewritten two tasks on
   }
   if (a.ctr && threadIdx.x == 0) {
@@ -1453,7 +1520,9 @@ static const DownGeom& down_geom() {
 
 // Compact (K+1)-slot single-fold moe_down for M <= 8: static [8][K+1][16R+2], barrier-free warp streaming,
 // per-expert live_u activation gating, and 1 single unrolled (K+1)-term fold. Supports non-divisible R (e.g. R=7, grid=46).
-template <int W, int R, bool CS = false, int K = kTopK, bool FusedRouter = true>
+// RedAsync: per-expert ld.acquire.gpu spin-wait on a.red_done[slot] == kJB (with ld.global.cg activation reads) so
+// k_moe_down_compact overlaps k_moe_up's tail wave without a full-grid pdl_wait stall; self-resets on last arriving CTA.
+template <int W, int R, bool CS = false, int K = kTopK, bool FusedRouter = true, bool RedAsync = false>
 __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
   constexpr int kMaxRows = kLowRows, kSlotSh = kLowRows * kTopK;
   constexpr int kCols = 16 * R, kStride = kCols + 2;
@@ -1526,7 +1595,8 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
       code_steps_down(sfl[q], x, y, g, base4, raw, [&](int p, uint32_t sc) {
         uint2 av[2];
         uint32_t sfa[2];
-        act_frag(av, sfa, arow, srow, p, live_u, odd);
+        if constexpr (RedAsync) act_frag_cg(av, sfa, arow, srow, p, live_u, odd);
+        else act_frag(av, sfa, arow, srow, p, live_u, odd);
         mma4_b<0>(c[0], av[0], b[p].x, sfa[0], sc);
         mma4_b<1>(c[0], av[1], b[p].y, sfa[1], sc);
         mma4_b<2>(c[1], av[0], b[p].z, sfa[0], sc);
@@ -1549,7 +1619,8 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
       for (int p = 0; p < kP2; ++p) {
         uint2 av[2];
         uint32_t sfa[2];
-        act_frag(av, sfa, arow, srow, p, live, odd);
+        if constexpr (RedAsync) act_frag_cg(av, sfa, arow, srow, p, live, odd);
+        else act_frag(av, sfa, arow, srow, p, live, odd);
         mma8(c[0], av, sfa, b[p], __shfl_sync(~0u, x, p), lo);
       }
       if (live) {
@@ -1594,7 +1665,8 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
       for (int p = 0; p < kP2; ++p) {
         uint2 av[2];
         uint32_t sfa[2];
-        act_frag(av, sfa, arow, srow, p, live_u, odd);
+        if constexpr (RedAsync) act_frag_cg(av, sfa, arow, srow, p, live_u, odd);
+        else act_frag(av, sfa, arow, srow, p, live_u, odd);
         mma4_b<0>(c[0], av[0], b[p].x, sfa[0], s[p]);
         mma4_b<1>(c[0], av[1], b[p].y, sfa[1], s[p]);
         mma4_b<2>(c[1], av[0], b[p].z, sfa[0], s[p]);
@@ -1617,7 +1689,8 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
       for (int p = 0; p < kP2; ++p) {
         uint2 av[2];
         uint32_t sfa[2];
-        act_frag(av, sfa, arow, srow, p, live, odd);
+        if constexpr (RedAsync) act_frag_cg(av, sfa, arow, srow, p, live, odd);
+        else act_frag(av, sfa, arow, srow, p, live, odd);
         mma8(c[0], av, sfa, b[p], s[p], lo);
       }
       if (live) {
@@ -1627,34 +1700,55 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
     }
   };
 
+  uint64_t ready_mask = 0ull;
+  auto wait_unit = [&](int uq) {
+    if constexpr (RedAsync) {
+      const int slot = (uq < nr) ? (uq / R) : kSlotSh;
+      wait_slot_ready(a.red_done, slot, ready_mask);
+    }
+  };
+
   uint4 ba[kP2], bb[kP2];
   int q = warp;
   if constexpr (CS) {
     uint32_t xa = 0, ya = 0, xb = 0, yb = 0;
     if (q < nunits) load_cs(ba, xa, ya, q);
-    pdl_wait();
-    pdl_launch_dependents();
+    if constexpr (!RedAsync) {
+      pdl_wait();
+      pdl_launch_dependents();
+    }
     for (; q < nunits; q += 2 * W) {
       if (q + W < nunits) load_cs(bb, xb, yb, q + W);
+      wait_unit(q);
       comp_cs(ba, xa, ya, q);
       if (q + W >= nunits) break;
       if (q + 2 * W < nunits) load_cs(ba, xa, ya, q + 2 * W);
+      wait_unit(q + W);
       comp_cs(bb, xb, yb, q + W);
     }
   } else {
     uint32_t sa[kP2], sb[kP2];
     if (q < nunits) load(ba, sa, q);
-    pdl_wait();
-    pdl_launch_dependents();
+    if constexpr (!RedAsync) {
+      pdl_wait();
+      pdl_launch_dependents();
+    }
     for (; q < nunits; q += 2 * W) {
       if (q + W < nunits) load(bb, sb, q + W);
+      wait_unit(q);
       comp(ba, sa, q);
       if (q + W >= nunits) break;
       if (q + 2 * W < nunits) load(ba, sa, q + 2 * W);
+      wait_unit(q + W);
       comp(bb, sb, q + W);
     }
   }
   __syncthreads();
+  if constexpr (RedAsync) {
+    // PTX §9.7.13.13 / CUDA §4.6.5: execute griddepcontrol.wait before resetting counters / exiting.
+    pdl_wait();
+    pdl_launch_dependents();
+  }
   for (int i = threadIdx.x; i < M * kCols; i += blockDim.x) {
     const int m = i / kCols, r = i % kCols;
     if constexpr (kOverlap) {
@@ -1667,6 +1761,21 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
       if (s < cnt) v += __bfloat162float(outs[m][s][r]);
     v += __bfloat162float(outs[m][K][r]);
     a.y[(size_t)m * kDim + 16 * tile0 + r] = v;
+  }
+  if constexpr (RedAsync) {
+    __shared__ int s_last;
+    __syncthreads();
+    if (threadIdx.x == 0)
+      s_last = (atom_acq_rel_gpu_add_u32(a.red_done + kRedArriveIdx, 1u) + 1u == gridDim.x) ? 1 : 0;
+    __syncthreads();
+    if (s_last) {
+      for (int s = threadIdx.x; s < U.n; s += blockDim.x) a.red_done[s] = 0u;
+      if (threadIdx.x == 0) {
+        a.red_done[kSlotSh] = 0u;
+        a.red_done[kRedArriveIdx] = 0u;
+      }
+      __threadfence();
+    }
   }
 }
 
@@ -3196,6 +3305,7 @@ static bool g_compact64_ok[16] = {};
 static bool g_compact64_top3_ok[16] = {};
 static bool g_compact112_ok[16] = {};
 static bool g_compact128_ok[16] = {};
+static uint32_t* g_redasync_pool[16] = {};
 
 // Extended 0-ULP row-group MoE for 65..128 rows (c=32 wide steps & ced_replay M=128).
 constexpr int kWPicks128 = kWRows128 * kTopK;
@@ -3590,21 +3700,22 @@ __device__ void build_union_w128d(UnionW128D& U, uint32_t* rmask, const Params& 
 }
 
 template <bool CS, int W = 8, int R = 4>
-__global__ void __launch_bounds__(32 * W, 1) k_moe_down_rg_compact128(Params a) {
+__global__ void __launch_bounds__(32 * W, 1) k_moe_down_rg_compact128(Params a, int tile_base, int n_tiles) {
   static_assert(W > 0 && kP2 <= 9, "compact128 sfl supports kP2 <= 9");
   constexpr bool kSfl9 = (kP2 > 8);
   constexpr int RB = kMaxRows, K = kTopK;
   constexpr int kCols = 16 * R, kStride = kCols + 2;
-  constexpr bool kOverlap = (kT2 % R) != 0;
-  constexpr int kLastCta = (kT2 + R - 1) / R - 1;
-  constexpr int kOverlapCols = kOverlap ? (kLastCta * R - (kT2 - R)) * 16 : 0;
+  const int tile_end = tile_base + n_tiles;
+  const bool has_overlap = (n_tiles % R) != 0;
+  const int last_cta = (int)gridDim.x - 1;
+  const int overlap_cols = has_overlap ? (last_cta * R - (n_tiles - R)) * 16 : 0;
   extern __shared__ __align__(16) __nv_bfloat16 outs[];
   auto out_at = [&](int m, int s, int col) -> __nv_bfloat16& { return outs[(m * K + s) * kStride + col]; };
   __shared__ UnionW128D U;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int M = a.M;
   const bool odd = lane & 1, lo = t < 2;
-  const int tile0 = kOverlap ? min(int(blockIdx.x) * R, kT2 - R) : int(blockIdx.x) * R;
+  const int tile0 = has_overlap ? min(tile_base + int(blockIdx.x) * R, tile_end - R) : (tile_base + int(blockIdx.x) * R);
   build_union_w128d(U, reinterpret_cast<uint32_t*>(outs), a, M);
   const int nr = U.n * R;
   __shared__ uint8_t sfl[CS ? kMaxE128 * R : 1];
@@ -3739,9 +3850,7 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_rg_compact128(Params a) 
   const int ko = 16 * (t & 1) + 8 * (t >> 1);
 #pragma unroll 1
   for (int j = warp; j < 2 * R; j += W) {
-    if constexpr (kOverlap) {
-      if (int(blockIdx.x) == kLastCta && 8 * j < kOverlapCols) continue;
-    }
+    if (has_overlap && int(blockIdx.x) == last_cta && 8 * j < overlap_cols) continue;
     const int tile = tile0 + (j >> 1), nt = 2 * tile + (j & 1);
     const int col = 8 * j + 2 * t;
     const uint8_t* sh_w = a.w.sh_w2 + (size_t)nt * 8 * kInter + g * 64 + 16 * t;
@@ -3987,13 +4096,29 @@ void launch_up(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
   launch_pdl(fn, dim3(grid), dim3(threads), 0, st, cfg.pdl, p);
 }
 
-template <int W, int R, int RB = kLowRows>
-void launch_down(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
+static bool down_compact_enabled() {
   static const bool compact = [] {
     const char* v = std::getenv("DSGB10_DOWN_COMPACT");
     return !v || std::atoi(v) != 0;
   }();
+  return compact;
+}
+
+static int redasync_minr() {
+  static const int minr = [] {
+    const char* v = std::getenv("DSGB10_MOE_REDASYNC");
+    if (!v || !v[0]) return 6;  // silicon-verified GB10 sweet spot: -1.07 ms/40L at R=6, avoids R=2 stall
+    int x = std::atoi(v);
+    return x <= 0 ? (kLowRows + 1) : x;
+  }();
+  return minr;
+}
+
+template <int W, int R, int RB = kLowRows>
+void launch_down(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
+  const bool compact = down_compact_enabled();
   const bool ext = p.logits == nullptr;
+  const bool ra = (RB == kLowRows) && (p.red_done != nullptr);
   if constexpr (RB == kLowRows) {
     // the builds that read the scale code: the engine's (variant 2 at one row, 4 above)
     constexpr bool kCs = (W == 4 && R == 1) || (W == 16 && R == 4);
@@ -4005,24 +4130,38 @@ void launch_down(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
           if constexpr (W == 16 && R == 4) {
             if (down_geom().small == 1) {
               constexpr int kGrid = (kT2 + 7 - 1) / 7;
-              launch_pdl(k_moe_down_compact<16, 7, false, 3, false>, dim3(kGrid), dim3(512), 0, st, cfg.pdl, p);
+              auto fn = ra ? k_moe_down_compact<16, 7, false, 3, false, true>
+                           : k_moe_down_compact<16, 7, false, 3, false, false>;
+              launch_pdl(fn, dim3(kGrid), dim3(512), 0, st, cfg.pdl, p);
               return;
             }
           }
-          launch_pdl(k_moe_down_compact<W, R, false, 3, false>, dim3(kDim / 16 / R), dim3(32 * W), 0, st, cfg.pdl, p);
+          auto fn = ra ? k_moe_down_compact<W, R, false, 3, false, true>
+                       : k_moe_down_compact<W, R, false, 3, false, false>;
+          launch_pdl(fn, dim3(kDim / 16 / R), dim3(32 * W), 0, st, cfg.pdl, p);
           return;
         }
         if constexpr (W == 16 && R == 4) {
           if (down_geom().small == 1) {
             constexpr int kGrid = (kT2 + 7 - 1) / 7;
-            auto fn = ext ? (cs ? k_moe_down_compact<16, 7, true, 6, false> : k_moe_down_compact<16, 7, false, 6, false>)
-                          : (cs ? k_moe_down_compact<16, 7, true, 6, true> : k_moe_down_compact<16, 7, false, 6, true>);
+            auto fn = ext
+                          ? (ra ? (cs ? k_moe_down_compact<16, 7, true, 6, false, true>
+                                      : k_moe_down_compact<16, 7, false, 6, false, true>)
+                                : (cs ? k_moe_down_compact<16, 7, true, 6, false, false>
+                                      : k_moe_down_compact<16, 7, false, 6, false, false>))
+                          : (cs ? k_moe_down_compact<16, 7, true, 6, true, false>
+                                : k_moe_down_compact<16, 7, false, 6, true, false>);
             launch_pdl(fn, dim3(kGrid), dim3(512), 0, st, cfg.pdl, p);
             return;
           }
         }
-        auto fn = ext ? (cs ? k_moe_down_compact<W, R, true, 6, false> : k_moe_down_compact<W, R, false, 6, false>)
-                      : (cs ? k_moe_down_compact<W, R, true, 6, true> : k_moe_down_compact<W, R, false, 6, true>);
+        auto fn = ext
+                      ? (ra ? (cs ? k_moe_down_compact<W, R, true, 6, false, true>
+                                  : k_moe_down_compact<W, R, false, 6, false, true>)
+                            : (cs ? k_moe_down_compact<W, R, true, 6, false, false>
+                                  : k_moe_down_compact<W, R, false, 6, false, false>))
+                      : (cs ? k_moe_down_compact<W, R, true, 6, true, false>
+                            : k_moe_down_compact<W, R, false, 6, true, false>);
         launch_pdl(fn, dim3(kDim / 16 / R), dim3(32 * W), 0, st, cfg.pdl, p);
         return;
       }
@@ -4156,7 +4295,8 @@ void scale_raw(const uint8_t* s, int E, int N, int KB, const uint32_t* code, int
   if (bad) die("scale_raw: %llu of %zu scale words come back wrong from their code", bad, steps * 8);
 }
 
-CodedScales code_scales(MoeWeights& w, int E, cudaStream_t st) {
+CodedScales code_scales(MoeWeights& w, int E, cudaStream_t st,
+                        cudaError_t (*alloc_fn)(void**, size_t)) {
   const uint8_t* s[3] = {w.s1, w.s3, w.s2};
   ScaleCode* c[3] = {&w.c1, &w.c3, &w.c2};
   const int N[3] = {kInter, kInter, kDim}, KB[3] = {kKB1, kKB1, kKB2};
@@ -4172,7 +4312,8 @@ CodedScales code_scales(MoeWeights& w, int E, cudaStream_t st) {
     r.share[i] = scale_code(s[i], E, N[i], KB[i], tmp + at[i], &b[i], &n_raw[i], st);
     r.raw_bytes += n_raw[i] * 32;
   }
-  CUDA_CHECK(cudaMalloc(&r.mem, r.code_bytes + r.raw_bytes));
+  CUDA_CHECK(alloc_fn ? alloc_fn(&r.mem, r.code_bytes + r.raw_bytes)
+                      : cudaMalloc(&r.mem, r.code_bytes + r.raw_bytes));
   CUDA_CHECK(cudaMemcpyAsync(r.mem, tmp, r.code_bytes, cudaMemcpyDeviceToDevice, st));
   const uint32_t* code = static_cast<const uint32_t*>(r.mem);
   uint8_t* raw = static_cast<uint8_t*>(r.mem) + r.code_bytes;
@@ -4213,8 +4354,26 @@ void run_moe16(const Params& p, MoeCfg cfg, cudaStream_t st) {
   }
 }
 
-void run_moe(const Params& p, MoeCfg cfg, cudaStream_t st) {
+void run_moe(const Params& p_in, MoeCfg cfg, cudaStream_t st) {
+  Params p = p_in;
   if (p.M > kLowRows) return run_moe16(p, cfg, st);
+  const bool ra_want = (cfg.redasync >= 0 ? (cfg.redasync != 0) : (p.M >= redasync_minr()));
+  const bool ra_elig = ra_want && cfg.pdl && cfg.phases == 3 && p.logits == nullptr &&
+                       down_compact_enabled() && (cfg.down == 2 || cfg.down == 4) && cfg.up_grid == 0;
+  if (ra_elig) {
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev >= 0 && dev < 16) {
+      if (!g_redasync_pool[dev]) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) moe_init();
+      }
+      if (g_redasync_pool[dev]) {
+        const size_t slot_idx = ((uintptr_t)p.hq >> 16) & (kRedPoolSlots - 1);
+        p.red_done = g_redasync_pool[dev] + slot_idx * kRedStateStride;
+      }
+    }
+  }
   if (cfg.phases & 1) switch (cfg.up) {
     case 0: launch_up<1, 4, 4>(p, cfg, st); break;
     case 1: launch_up<2, 4, 4>(p, cfg, st); break;
@@ -4330,6 +4489,55 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
   else run_moe_rows<false>(p, w, st, gq);
 }
 
+void moe_rows128_up(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w,
+                    void* ws, cudaStream_t st, int gq) {
+  if (M < 1 || M > kWRows128) die("moe_rows128_up: M=%d", M);
+  uint8_t* hq = static_cast<uint8_t*>(ws);
+  Params p{xq, xs, idx, wts, M, w, hq, hq + (size_t)(kWPicks128 + kWRows128) * kInter, nullptr};
+  p.E = kMaxE128;
+  const bool raw = (gq & 16) != 0;
+  const bool csu = !raw && w.c1.code && w.c3.code;
+  if (!csu) need_scales(w.s1, "moe_up (wide128)");
+  static const int res[2] = {resident_ctas(k_moe_up_rg128<4, false>, 256, 0),
+                             resident_ctas(k_moe_up_rg128<4, true>, 256, 0)};
+  const int grid = res[csu ? 1 : 0];
+  if (csu) launch_pdl(k_moe_up_rg128<4, true>, dim3(grid), dim3(256), 0, st, true, p);
+  else launch_pdl(k_moe_up_rg128<4, false>, dim3(grid), dim3(256), 0, st, true, p);
+}
+
+void moe_rows128_down_strip(int M, const int* idx, const MoeWeights& w, void* ws, float* y, int col0, int cols,
+                            cudaStream_t st, int gq) {
+  if (M < 1 || M > kWRows128) die("moe_rows128_down_strip: M=%d", M);
+  if (col0 < 0 || cols <= 0 || col0 + cols > kDim || (col0 & 15) || (cols & 15))
+    die("moe_rows128_down_strip: bad strip col0=%d cols=%d", col0, cols);
+  const int tile_base = col0 / 16, n_tiles = cols / 16;
+  uint8_t* hq = static_cast<uint8_t*>(ws);
+  Params p{nullptr, nullptr, idx, nullptr, M, w, hq, hq + (size_t)(kWPicks128 + kWRows128) * kInter, y};
+  p.E = kMaxE128;
+  const bool raw = (gq & 16) != 0;
+  const bool csd = !raw && w.c2.code;
+  if (!csd) need_scales(w.s2, "moe_down (wide128)");
+  moe_init();
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  const size_t min_smem = (size_t)kMaxE128 * 4 * sizeof(uint32_t);
+  if (M <= 112 && n_tiles >= 4 && dev >= 0 && dev < 16 && g_compact112_ok[dev]) {
+    const int grid = (n_tiles + 3) / 4;
+    const size_t smem = std::max(min_smem, (size_t)M * kTopK * (16 * 4 + 2) * sizeof(__nv_bfloat16));
+    if (csd) launch_pdl(k_moe_down_rg_compact128<true, 8, 4>, dim3(grid), dim3(256), smem, st, true, p, tile_base, n_tiles);
+    else launch_pdl(k_moe_down_rg_compact128<false, 8, 4>, dim3(grid), dim3(256), smem, st, true, p, tile_base, n_tiles);
+    return;
+  }
+  if (n_tiles >= 3 && dev >= 0 && dev < 16 && g_compact128_ok[dev]) {
+    const int grid = (n_tiles + 2) / 3;
+    const size_t smem = std::max(min_smem, (size_t)M * kTopK * (16 * 3 + 2) * sizeof(__nv_bfloat16));
+    if (csd) launch_pdl(k_moe_down_rg_compact128<true, 8, 3>, dim3(grid), dim3(256), smem, st, true, p, tile_base, n_tiles);
+    else launch_pdl(k_moe_down_rg_compact128<false, 8, 3>, dim3(grid), dim3(256), smem, st, true, p, tile_base, n_tiles);
+    return;
+  }
+  die("moe_rows128_down_strip: compact128 shared memory not available on device %d (M=%d n_tiles=%d)", dev, M, n_tiles);
+}
+
 void moe_rows128(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w,
                  void* ws, float* y, cudaStream_t st, int gq) {
   if (M < 1 || M > kWRows128) die("moe_rows128: M=%d", M);
@@ -4337,36 +4545,8 @@ void moe_rows128(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
     moe_rows(xq, xs, M, idx, wts, w, ws, y, st, gq, false);
     return;
   }
-  uint8_t* hq = static_cast<uint8_t*>(ws);
-  Params p{xq, xs, idx, wts, M, w, hq, hq + (size_t)(kWPicks128 + kWRows128) * kInter, y};
-  p.E = kMaxE128;
-  const bool raw = (gq & 16) != 0;
-  const bool csu = !raw && w.c1.code && w.c3.code, csd = !raw && w.c2.code;
-  if (!csu) need_scales(w.s1, "moe_up (wide128)");
-  if (!csd) need_scales(w.s2, "moe_down (wide128)");
-  static const int res[2] = {resident_ctas(k_moe_up_rg128<4, false>, 256, 0),
-                             resident_ctas(k_moe_up_rg128<4, true>, 256, 0)};
-  const int grid = res[csu ? 1 : 0];
-  if (csu) launch_pdl(k_moe_up_rg128<4, true>, dim3(grid), dim3(256), 0, st, true, p);
-  else launch_pdl(k_moe_up_rg128<4, false>, dim3(grid), dim3(256), 0, st, true, p);
-  moe_init();
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  if (M <= 112 && dev >= 0 && dev < 16 && g_compact112_ok[dev]) {
-    constexpr int kGrid = kT2 / 4;
-    const size_t smem = (size_t)M * kTopK * (16 * 4 + 2) * sizeof(__nv_bfloat16);
-    if (csd) launch_pdl(k_moe_down_rg_compact128<true, 8, 4>, dim3(kGrid), dim3(256), smem, st, true, p);
-    else launch_pdl(k_moe_down_rg_compact128<false, 8, 4>, dim3(kGrid), dim3(256), smem, st, true, p);
-    return;
-  }
-  if (dev >= 0 && dev < 16 && g_compact128_ok[dev]) {
-    constexpr int kGrid = (kT2 + 2) / 3;
-    const size_t smem = (size_t)M * kTopK * (16 * 3 + 2) * sizeof(__nv_bfloat16);
-    if (csd) launch_pdl(k_moe_down_rg_compact128<true, 8, 3>, dim3(kGrid), dim3(256), smem, st, true, p);
-    else launch_pdl(k_moe_down_rg_compact128<false, 8, 3>, dim3(kGrid), dim3(256), smem, st, true, p);
-    return;
-  }
-  die("moe_rows128: compact128 shared memory not available on device %d (M=%d)", dev, M);
+  moe_rows128_up(xq, xs, M, idx, wts, w, ws, st, gq);
+  moe_rows128_down_strip(M, idx, w, ws, y, 0, kDim, st, gq);
 }
 
 void moe_init() {
@@ -4420,6 +4600,14 @@ void moe_init() {
                     k_moe_down_rg_compact128<true, 8, 3>, kSmem128, g_compact128_ok[dev]);
         }
         (void)cudaGetLastError();
+      }
+      {
+        uint32_t* pool = nullptr;
+        const size_t bytes = (size_t)kRedPoolSlots * kRedStateStride * sizeof(uint32_t);
+        CUDA_CHECK(cudaMalloc(&pool, bytes));
+        CUDA_CHECK(cudaMemset(pool, 0, bytes));
+        CUDA_CHECK(cudaStreamSynchronize(0));
+        g_redasync_pool[dev] = pool;
       }
     });
   }

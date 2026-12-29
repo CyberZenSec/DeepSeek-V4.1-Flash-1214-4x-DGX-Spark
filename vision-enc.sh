@@ -25,11 +25,13 @@ if docker ps --format "{{.Names}}" | grep -qx dsgx10-vision; then
   exit 0
 fi
 
+mkdir -p "$HOME/.cache/torch_inductor"
 docker rm -f dsgx10-vision >/dev/null 2>&1 || true
 docker run -d --name dsgx10-vision --restart unless-stopped --gpus all --net=host --memory=6g \
   -e VISION_PRELOAD=1 \
   -v "$CKPT_REAL:/model:ro" \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface:ro" \
+  -v "$HOME/.cache/torch_inductor:/tmp/torchinductor_root" \
   -v "$ROOT/ds41f-4xgx10-switchless/tools/vision:/app:ro" \
   --entrypoint python3 \
   "$VISION_IMAGE" \

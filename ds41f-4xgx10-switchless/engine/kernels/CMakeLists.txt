@@ -4,6 +4,7 @@ add_library(dsk_kernels STATIC
   moe.cu
   gemv16.cu
   gemv_fp4.cu
+  lmhead_g16.cu
   l2pf.cu
   norm_router.cu
   prefill.cu
@@ -16,6 +17,27 @@ target_include_directories(dsk_kernels PUBLIC ${CMAKE_SOURCE_DIR})
 
 add_executable(test_kernels tests/test_kernels.cu)
 target_link_libraries(test_kernels dsk_kernels)
+
+add_executable(test_lmhead_g16 tests/test_lmhead_g16.cu)
+target_link_libraries(test_lmhead_g16 dsk_kernels)
+
+add_executable(test_moe_wavec tests/test_moe_wavec.cu)
+target_link_libraries(test_moe_wavec dsk_kernels)
+
+add_executable(test_attn_idx_wavec tests/test_attn_idx_wavec.cu)
+target_link_libraries(test_attn_idx_wavec dsk_kernels dsattn)
+
+add_executable(test_prefill_wavec tests/test_prefill_wavec.cu)
+target_link_libraries(test_prefill_wavec dsk_kernels)
+
+add_executable(test_waved_c1 tests/test_waved_c1.cu)
+target_link_libraries(test_waved_c1 dsk_kernels)
+
+add_executable(test_lmhead_direct tests/test_lmhead_direct.cu)
+target_link_libraries(test_lmhead_direct dsk_kernels)
+
+add_executable(test_dmr_band128 tests/test_dmr_band128.cu)
+target_link_libraries(test_dmr_band128 dsk_kernels)
 
 add_executable(bench_kernels tests/bench_kernels.cu)
 target_link_libraries(bench_kernels dsk_kernels)

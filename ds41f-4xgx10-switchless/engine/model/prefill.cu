@@ -30,6 +30,11 @@ namespace dsk {
 void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
                         const MoeWeights& w, void* ws, float* y, cudaStream_t st, MoePCfg cfg, int ag_slices,
                         int ag_q);
+void index_topk_p_cached(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n,
+                         int batch, uint16_t* keys, int keys_stride, int kmax, int* out_pos, uint16_t* out_key,
+                         uint16_t* bkeys, int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s,
+                         uint32_t* gh, uint16_t* bmax_scratch, uint64_t cache_tag, int prev_valid_entries,
+                         int cur_rank_entries);
 }
 #include "model/spec_batch.h"
 
@@ -84,8 +89,10 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     p.dp_attn = dp_e && std::atoi(dp_e) != 0;
     const char* a32_e = std::getenv("DSGB10_PF_ATTN32");
     p.dp_attn32 = a32_e && std::atoi(a32_e) != 0;
+    const char* a64_e = std::getenv("DSGB10_PF_ATTN64");
+    const bool dp_attn64 = a64_e && std::atoi(a64_e) != 0;
     const char* wfp8_e = std::getenv("DSGB10_PF_WOA_FP8");
-    p.woa_fp8 = p.dp_attn32 && wfp8_e && std::atoi(wfp8_e) != 0;
+    p.woa_fp8 = (p.dp_attn32 || dp_attn64) && wfp8_e && std::atoi(wfp8_e) != 0;
     const char* sh_e = std::getenv("DSGB10_PF_SH");
     p.dp_sh = sh_e && std::atoi(sh_e) != 0;
     const char* at_e = std::getenv("DSGB10_PF_MOE_AT");
@@ -119,6 +126,8 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.y = dalloc<bf16>((size_t)Q * kDim);
   p.yraw = dalloc<bf16>((size_t)Q * kDim);
   p.sub = dalloc<bf16>((size_t)Q * kDim);
+  p.kvx_bnd = dalloc<bf16>((size_t)kRanks * 256 * kHead);
+  p.carry_ag = dalloc<float>((size_t)kRanks * 32 * kHead);
   p.a_pre = dalloc<float>((size_t)Q * kHc);
   p.a_post = dalloc<float>((size_t)Q * kHc);
   p.a_comb = dalloc<float>((size_t)Q * kHc * kHc);
@@ -778,9 +787,47 @@ void Model::Impl::index_p(int L, int a, int M) {
       const int batch = std::max(1, std::min({n, idx_bcap, (int)((size_t)kIdxBatch * kstride / ks)}));
       const attn::IndexQ q{p.iqf, p.iqsc, p.iqw};
       attn::index_q_prep(U(p.iq), p.wpf, p.pos + r0, rope_yarn, q, nullptr, n, st);
-      dsk::index_topk_p(q, p.pos + r0, n, ratio, ik, max_scan, batch, p.keys, ks, kIdxTopk, top_dst,
-                        p.topkey, L == 20 ? p.bkeys : nullptr, kPoolBlocks, p.pool, p.poolkey, st,
-                        idx_hist ? p.idx_gh : nullptr, idx_hist ? p.bkeys : nullptr);
+      uint64_t sb_tag = 0;
+      int sb_prev_valid = 0;
+      int sb_cur_rank = 0;
+      if (L != 20) {
+        const int kslot = kv_slot(kv_source(L));
+        auto& tr = p.idx_sb_track[kslot];
+        auto hist_sig_of = [&](int len) -> uint64_t {
+          uint64_t h = 0xcbf29ce484222325ull;
+          auto mix = [&](uint64_t v) { h = (h ^ v) * 0x100000001b3ull; };
+          mix((uint64_t)cur_slot);
+          mix((uint64_t)cur_unit);
+          mix((uint64_t)loop_pass);
+          mix((uint64_t)img_span.size());
+          for (const auto& spn : img_span) {
+            mix((uint64_t)spn.first);
+            mix((uint64_t)spn.second);
+          }
+          if (len > 0 && (int)hist.size() >= len) {
+            const int step = std::max(1, len / 16);
+            for (int i = 0; i < len; i += step) mix((uint64_t)(uint32_t)hist[i]);
+            mix((uint64_t)(uint32_t)hist[len - 1]);
+          }
+          return h;
+        };
+        const bool cont = (a > 0 && a == tr.end_pos && ik.k == tr.ik_k && ik.sc == tr.ik_sc &&
+                           tr.tag != 0 && hist_sig_of(a) == tr.hist_sig);
+        if (!cont) {
+          tr.ik_k = ik.k;
+          tr.ik_sc = ik.sc;
+          tr.tag = p.idx_sb_next_tag++;
+        }
+        sb_tag = tr.tag;
+        sb_prev_valid = cont ? (a / ratio) : 0;
+        sb_cur_rank = (a + r0 + n) / ratio;
+        tr.end_pos = a + M;
+        tr.hist_sig = hist_sig_of(a + M);
+      }
+      dsk::index_topk_p_cached(q, p.pos + r0, n, ratio, ik, max_scan, batch, p.keys, ks, kIdxTopk, top_dst,
+                               p.topkey, L == 20 ? p.bkeys : nullptr, kPoolBlocks, p.pool, p.poolkey, st,
+                               idx_hist ? p.idx_gh : nullptr, idx_hist ? p.bkeys : nullptr,
+                               sb_tag, sb_prev_valid, sb_cur_rank);
     }
   }
   if (!dp) comm::allgather(pf_ag_ch(ch), p.topk_mine, p.topk[slot], (size_t)Q * kIdxTopk * 4, st);
@@ -867,11 +914,51 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   const attn::Window win{p.lin_kv, p.lin_sc, -1, base};
   if (pr) prof_rec(p, Prefill::kPrAgAttn, st);
   if (p.dp_attn && L < 20) {
+    static const bool swa_bnd_en = !std::getenv("DSGB10_PF_SWA_BND") || std::atoi(std::getenv("DSGB10_PF_SWA_BND")) != 0;
+    static const bool loc_comp_en = !std::getenv("DSGB10_PF_LOC_COMP") || std::atoi(std::getenv("DSGB10_PF_LOC_COMP")) != 0;
+    const bool swa_bnd = swa_bnd_en && snaps.empty() && Q >= 256 && M >= 3 * Q + 256;
+    const int ratio = ncomp ? ratio_of(L) : 1;
+    const bool loc_comp = loc_comp_en && ncomp > 0 && ratio > 1 && (a % (4 * ratio) == 0) && (M % ratio == 0) &&
+                          (Q % ratio == 0) && M >= 3 * Q + 16 &&
+                          (a / ratio + 4 * (Q / ratio) <= kvs[kv_slot(L)].cap);
+
+    if (swa_bnd) {
+      CUDA_CHECK(cudaMemcpyAsync(p.kvx_bnd + (size_t)rank * 256 * kHead,
+                                 p.kvx + (size_t)(r0 + n - 256) * kHead, (size_t)256 * kHead * 2,
+                                 cudaMemcpyDeviceToDevice, st));
+    }
+    if (loc_comp) {
+      const KvSrc& k = kvs[kv_slot(L)];
+      const attn::CompressorWeights cw{ratio, nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
+      attn::compressor_emit(p.ckvf + (size_t)r0 * kHead, p.cscf + (size_t)r0 * kHead, p.pos + r0, n, cw,
+                            attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn, k.compressed(), k.keys(),
+                            nullptr, 0, st);
+      // Pack carry_kv + carry_sc (16*512*4 each = 64 KiB) for rank 3 -> all ranks in 1 AG segment
+      float* dst = p.carry_ag + (size_t)rank * 32 * kHead;
+      CUDA_CHECK(cudaMemcpyAsync(dst, k.carry_kv, (size_t)16 * kHead * 4, cudaMemcpyDeviceToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(dst + (size_t)16 * kHead, k.carry_sc, (size_t)16 * kHead * 4,
+                                 cudaMemcpyDeviceToDevice, st));
+    }
     cs_after(p, st, 0);
-    const comm::AgSeg ag[3] = {{p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2},
-                               {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4},
-                               {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4}};
-    comm::allgather_multi(pf_ag_ch(ch), ag, 1 + ncomp, p.cs, kRsBlocks);
+    comm::AgSeg ag[6];
+    int nag = 0;
+    if (swa_bnd)
+      ag[nag++] = {p.kvx_bnd + (size_t)rank * 256 * kHead, p.kvx_bnd, (size_t)256 * kHead * 2};
+    else
+      ag[nag++] = {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2};
+    if (loc_comp) {
+      const KvSrc& k = kvs[kv_slot(L)];
+      const int e0 = a / ratio, Qe = Q / ratio;
+      ag[nag++] = {k.ckv + (size_t)(e0 + r0 / ratio) * 256, k.ckv + (size_t)e0 * 256, (size_t)Qe * 256};
+      ag[nag++] = {k.csc + (size_t)(e0 + r0 / ratio) * 32, k.csc + (size_t)e0 * 32, (size_t)Qe * 32};
+      ag[nag++] = {k.ik + (size_t)(e0 + r0 / ratio) * 64, k.ik + (size_t)e0 * 64, (size_t)Qe * 64};
+      ag[nag++] = {k.iksc + (size_t)(e0 + r0 / ratio) * 4, k.iksc + (size_t)e0 * 4, (size_t)Qe * 4};
+      ag[nag++] = {p.carry_ag + (size_t)rank * 32 * kHead, p.carry_ag, (size_t)32 * kHead * 4};
+    } else if (ncomp > 0) {
+      ag[nag++] = {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4};
+      if (ncomp > 1) ag[nag++] = {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4};
+    }
+    comm::allgather_multi(pf_ag_ch(ch), ag, nag, p.cs, kRsBlocks);
     if (pr) prof_rec(p, Prefill::kPrQproj, st);
     if (n > 0) {
       if (g.wqb_4) {
@@ -891,8 +978,26 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     rs_join(p, st);
     if (pr) prof_rec(p, Prefill::kPrKv, st);
     ring_copy(L, base, a, base, true);
-    attn::kv_write(U(p.kvx), U(w.kv_norm), p.pos, tab, win, nullptr, M, st);
-    if (ncomp) {
+    if (swa_bnd) {
+      if (rank > 0)
+        attn::kv_write(U(p.kvx_bnd + ((size_t)(rank - 1) * 256 + 128) * kHead), U(w.kv_norm), p.pos + r0 - 128, tab,
+                       win, nullptr, 128, st);
+      attn::kv_write(U(p.kvx + (size_t)r0 * kHead), U(w.kv_norm), p.pos + r0, tab, win, nullptr, n, st);
+      if (rank < 3)
+        attn::kv_write(U(p.kvx_bnd + (size_t)3 * 256 * kHead), U(w.kv_norm), p.pos + M - 256, tab, win, nullptr, 256,
+                       st);
+    } else {
+      attn::kv_write(U(p.kvx), U(w.kv_norm), p.pos, tab, win, nullptr, M, st);
+    }
+    if (loc_comp) {
+      if (rank < 3) {
+        const KvSrc& k = kvs[kv_slot(L)];
+        const float* src = p.carry_ag + (size_t)3 * 32 * kHead;
+        CUDA_CHECK(cudaMemcpyAsync(k.carry_kv, src, (size_t)16 * kHead * 4, cudaMemcpyDeviceToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(k.carry_sc, src + (size_t)16 * kHead, (size_t)16 * kHead * 4,
+                                   cudaMemcpyDeviceToDevice, st));
+      }
+    } else if (ncomp) {
       const KvSrc& k = kvs[kv_slot(L)];
       const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
       attn::compressor_emit(p.ckvf, p.cscf, p.pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn,
@@ -906,9 +1011,11 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs[kv_slot(kv_source(L))].compressed();
     if (n > 0) {
       static const bool pf_attn64 = std::getenv("DSGB10_PF_ATTN64") && std::atoi(std::getenv("DSGB10_PF_ATTN64")) != 0;
-      if (pf_attn64 && !g.woa_4 && !p.woa_fp8) {
+      if (pf_attn64 && !g.woa_4) {
+        uint8_t* oq = p.woa_fp8 ? reinterpret_cast<uint8_t*>(p.o) : nullptr;
+        uint8_t* os = p.woa_fp8 ? (oq + (size_t)n * (kRanks * kQ)) : nullptr;
         dsk::sparse_attn_p64(U(p.q), (size_t)attn::kHeads * kHead, (size_t)kRanks * kQ, p.pos + r0, n, tab, win, ckv, tk,
-                             kmax, g.sink, U(p.o), st, std::max(win_lo, 0));
+                             kmax, g.sink, p.woa_fp8 ? nullptr : U(p.o), st, std::max(win_lo, 0), oq, os);
       } else if (p.dp_attn32) {
         const int out_fmt = g.woa_4 ? 2 : (p.woa_fp8 ? 1 : 0);
         dsk::sparse_attn_dp32_p(U(p.q), p.pos + r0, n, tab, win, ckv, tk, kmax, g.sink, U(p.o), st, std::max(win_lo, 0),
@@ -1201,6 +1308,12 @@ void Model::Impl::ffn_front_paired_p(int L, int M, bool defer_join) {
     if (w.gate_bias_non_bos && p.a_cur + r0 == 0)
       dsk::router_topk(p.gl, w.gate_bias, 1, kExperts, p.ridx + (size_t)r0 * kTopK, p.rwts + (size_t)r0 * kTopK,
                        kRouteScale, st);
+    const float* gb_vl = w.gate_bias_vl_non_bos ? w.gate_bias_vl_non_bos : w.gate_bias_vl;
+    if (!img_span.empty() && gb_vl)  // vision: image-span rows route with the VL bias (model.py Gate)
+      img_runs(p.a_cur + r0, n, [&](size_t, int i0, int i1) {
+        dsk::router_topk(p.gl + (size_t)i0 * kExperts, gb_vl, i1 - i0, kExperts,
+                         p.ridx + (size_t)(r0 + i0) * kTopK, p.rwts + (size_t)(r0 + i0) * kTopK, kRouteScale, st);
+      });
   }
   cs_after(p, st, 3);
   comm::allgather_multi(pf_ag_ch(ch), ag + 2, 2, p.cs, pf_rsb()[3]);
@@ -1733,7 +1846,7 @@ uint64_t Model::Impl::prefill_paired(int a, int M, const Sampling* sp, int handl
   const bool dmr0 = dsk::moe_down_p24a_dmr_can(ch, M0, Q0, &hq_perm0, pair_fp4, pair_bf16);
   const bool dmr1 = dsk::moe_down_p24a_dmr_can(ch, M1, Q1, &hq_perm1, pair_fp4, pair_bf16);
   const bool can_pair =
-      p.paired && p.dp_attn && p.dp_sh && p.moe_at == 0 && img_span.empty() && opt.wave_probe == 0 &&
+      p.paired && p.dp_attn && p.dp_sh && p.moe_at == 0 && opt.wave_probe == 0 &&
       !(loop_depth >= 2 && loop_st.loaded) && M0 >= 4096 && M1 >= 4096 && M0 <= p.cap && M1 <= p.cap &&
       (M0 % 64 == 0) && dmr0 && dmr1 && (hq_perm0 == hq_perm1) &&
       dsk::moe_prefill_paired_fits(p.cap, M0, M1, kExperts);
@@ -1821,11 +1934,21 @@ uint64_t Model::Impl::prefill_paired(int a, int M, const Sampling* sp, int handl
   for (int i = 0; i < M0; ++i) p.tok_h[i] = hist[a0 + i] < 0 ? 129264 : hist[a0 + i];
   CUDA_CHECK(cudaMemcpyAsync(p.tok, p.tok_h, (size_t)M0 * 4, cudaMemcpyHostToDevice, st));
   if (p.n > 0) ops::embed(embed, p.tok + p.r0, p.n, p.x, p.pm, st);
+  if (!img_span.empty() && p.n > 0)
+    img_runs(a0 + p.r0, p.n, [&](size_t k, int i0, int i1) {
+      const size_t row = img_row0[k] + (size_t)(a0 + p.r0 + i0 - img_span[k].first);
+      ops::inject_rows(reinterpret_cast<const bf16*>(img_rows) + row * kDim, i1 - i0, p.x + (size_t)i0 * kHcDim, st);
+    });
 
   use_half(1);
   for (int i = 0; i < M1; ++i) p.p2_tok_h[i] = hist[a1 + i] < 0 ? 129264 : hist[a1 + i];
   CUDA_CHECK(cudaMemcpyAsync(p.tok, p.p2_tok_h, (size_t)M1 * 4, cudaMemcpyHostToDevice, st));
   if (p.n > 0) ops::embed(embed, p.tok + p.r0, p.n, p.x, p.pm, st);
+  if (!img_span.empty() && p.n > 0)
+    img_runs(a1 + p.r0, p.n, [&](size_t k, int i0, int i1) {
+      const size_t row = img_row0[k] + (size_t)(a1 + p.r0 + i0 - img_span[k].first);
+      ops::inject_rows(reinterpret_cast<const bf16*>(img_rows) + row * kDim, i1 - i0, p.x + (size_t)i0 * kHcDim, st);
+    });
 
   if (a != p.ced_end) std::fill(p.ced_pos, p.ced_pos + kReplay, -1);
   p.ced_end = a + M;
@@ -2283,7 +2406,7 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
         const uint8_t* oq4 = reinterpret_cast<const uint8_t*>(p.o);
         const uint8_t* os4 = oq4 + (size_t)n * (kRanks * (kQ / 2));
         dsk::gemm_mxf4_woa_p(oq4, os4, n, g.woa_4, g.soa_4, kRanks * kOPart, kWoaK, kOGroupRows, p.oq, p.os, st);
-      } else if (p.woa_fp8) {
+      } else if (p.woa_fp8 && p.dp_attn32) {
         const uint8_t* oq = reinterpret_cast<const uint8_t*>(p.o);
         const uint8_t* os = oq + (size_t)n * (kRanks * kQ);
         dsk::gemm_woa_fp8_p(oq, os, n, g.woa, g.soa, kRanks * kOPart, kWoaK, kOGroupRows, p.oq, p.os, st,
@@ -2458,6 +2581,7 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
     die("model: prefill_batch M=%d M_rep=%d lin=%d (cap %d/%d)", M, M_rep, lin_off[N], p.cap, lin_cap);
   drain();
   dsk::prefill_tune_poll();
+  for (auto& tr : p.idx_sb_track) tr.end_pos = -1;
   const int set = next_engram_bank(p);
   prefill_engram_batch(N, slots, off.data(), lens, tokens, M, set, pos0);
   p.e_last = set;
@@ -2739,6 +2863,11 @@ void Model::prefill_lookup(int a, int M) {
   if (p.paired && M > p.cap && M <= 2 * p.cap) {
     const int M0 = paired_split_m0(M, p.cap), M1 = M - M0;
     d_->prefill_engram_pair(a, M0, bank, a + M0, M1, bank + 1);
+  } else if (p.paired && M == p.cap && (int)d_->hist.size() >= a + 2 * p.cap) {
+    // Vision/non-adapt callers (serve.cpp !adapt) pass c.next = prefill_rows (= p.cap) before a 2*cap paired chunk.
+    // Prefetch BOTH halves [a, a+cap) and [a+cap, a+2*cap) so Half 1 hits async NVMe Engram without stalling at L=1,
+    // while keeping set0 = (a, cap) an exact match even if the caller runs a single cap-row chunk.
+    d_->prefill_engram_pair(a, p.cap, bank, a + p.cap, p.cap, bank + 1);
   } else if (M >= 1 && M <= p.cap) {
     d_->prefill_engram(a, M, bank);
   }

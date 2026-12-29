@@ -31,10 +31,8 @@ __global__ void __launch_bounds__(128) k_router_topk(const float* __restrict__ l
                                                      const int32_t* __restrict__ pos) {
   const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
   pdl_wait();
-  if (warp >= M) {
-    pdl_launch_dependents();
-    return;
-  }
+  pdl_launch_dependents();
+  if (warp >= M) return;
   const float* b = (bias_bos && pos && pos[warp] == 0) ? bias_bos : bias;
   int id;
   float wv;
@@ -133,10 +131,8 @@ __global__ void __launch_bounds__(32 * WPC) k_router_topk_384(const float* __res
 #pragma unroll
   for (int j = 0; j < kPer; ++j) breg[j] = __ldg(bias + lane + 32 * j);
   pdl_wait();
-  if (warp >= M) {
-    pdl_launch_dependents();
-    return;
-  }
+  pdl_launch_dependents();
+  if (warp >= M) return;
   if (bias_bos && pos && pos[warp] == 0) {
 #pragma unroll
     for (int j = 0; j < kPer; ++j) breg[j] = __ldg(bias_bos + lane + 32 * j);
@@ -201,7 +197,6 @@ __global__ void __launch_bounds__(32 * WPC) k_router_topk_384(const float* __res
   const float p4 = __shfl_sync(0xffffffffu, my_sc, 4);
   const float p5 = __shfl_sync(0xffffffffu, my_sc, 5);
   const float sum = (((p0 + p4) + p2) + ((p1 + p5) + p3)) + 1e-20f;
-  pdl_launch_dependents();
   if (lane < kTopK) idx[warp * kTopK + lane] = (unsigned)my_id < 384u ? my_id : lane, wts[warp * kTopK + lane] = my_sc / sum * route_scale;
 }
 

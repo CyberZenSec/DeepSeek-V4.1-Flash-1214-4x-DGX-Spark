@@ -16,6 +16,8 @@
 #include <cstring>
 #include <ctime>
 
+#include "attn/launch.h"
+#include "comm/ring_dev.cuh"
 #include "model/batch_cost.h"
 #include "model/nvtx.h"
 #include "model/prefill.h"
@@ -86,7 +88,7 @@ __global__ void k_gather_pack(GatherArgs a, uint32_t* send) {
     }
   }
 }
-// every rank's block into place: dst + r * dst_ld + q * width <- rank q's row r
+// Fallback unpack (only when a.total > ch.cap)
 __global__ void k_gather_unpack(GatherArgs a, const uint32_t* recv) {
   for (int i = 0; i < a.n; ++i) {
     const dspark::GatherSeg& g = a.s[i];
@@ -97,6 +99,169 @@ __global__ void k_gather_unpack(GatherArgs a, const uint32_t* recv) {
           recv[(q * a.total + a.off[i] + r * g.width) / 4 + k];
     }
   }
+}
+
+// Fused single-kernel PDL all-gather (replaces k_gather_pack + comm::allgather + k_gather_unpack):
+// packs directly from g.src into comm::send_buf and unpacks directly from comm::src into g.dst.
+// Zero intermediate DRAM bounce, zero division when rows == 1 (e.g. cf_rec, hc_chunks, probe) or src_ld == width.
+template <bool kVec16>
+__global__ void __launch_bounds__(256) k_ring_allgather(comm::DevChannel ch, GatherArgs a) {
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  const uint64_t s = comm::next_seq(ch);
+  uint8_t* sb = comm::send_buf(ch, s);
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
+  for (int i = 0; i < a.n; ++i) {
+    const dspark::GatherSeg& g = a.s[i];
+    if constexpr (kVec16) {
+      const uint32_t units = (uint32_t)(g.width >> 4), total_u = (uint32_t)g.rows * units;
+      uint4* dst = reinterpret_cast<uint4*>(sb + a.off[i]);
+      if (g.rows == 1 || g.src_ld == g.width) {
+        const uint4* src = reinterpret_cast<const uint4*>(g.src);
+        for (uint32_t t = tid; t < total_u; t += stride) dst[t] = src[t];
+      } else {
+        const uint8_t* src_b = static_cast<const uint8_t*>(g.src);
+        for (uint32_t t = tid; t < total_u; t += stride) {
+          const uint32_t r = t / units, k = t - r * units;
+          dst[t] = reinterpret_cast<const uint4*>(src_b + (size_t)r * g.src_ld)[k];
+        }
+      }
+    } else {
+      const uint32_t words = (uint32_t)(g.width >> 2), total_w = (uint32_t)g.rows * words;
+      uint32_t* dst = reinterpret_cast<uint32_t*>(sb + a.off[i]);
+      if (g.rows == 1 || g.src_ld == g.width) {
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(g.src);
+        for (uint32_t t = tid; t < total_w; t += stride) dst[t] = src[t];
+      } else {
+        const uint8_t* src_b = static_cast<const uint8_t*>(g.src);
+        for (uint32_t t = tid; t < total_w; t += stride) {
+          const uint32_t r = t / words, k = t - r * words;
+          dst[t] = reinterpret_cast<const uint32_t*>(src_b + (size_t)r * g.src_ld)[k];
+        }
+      }
+    }
+  }
+  comm::post_grid(ch, s, a.total);
+  comm::wait_all(ch, s);
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  for (int i = 0; i < a.n; ++i) {
+    const dspark::GatherSeg& g = a.s[i];
+    if constexpr (kVec16) {
+      const uint32_t units = (uint32_t)(g.width >> 4), total_u = (uint32_t)g.rows * units;
+      if (g.rows == 1) {
+        // rows == 1: [1, 4, width] == [4, 1, width] — direct linear rank-order copy, zero striding
+        for (uint32_t t = tid; t < total_u; t += stride) {
+          uint4 v[kRanks];
+#pragma unroll
+          for (int q = 0; q < kRanks; ++q)
+            v[q] = comm::ld_cv16(comm::src(ch, s, q) + a.off[i] + ((size_t)t << 4));
+          uint8_t* dst_b = static_cast<uint8_t*>(g.dst) + ((size_t)t << 4);
+#pragma unroll
+          for (int q = 0; q < kRanks; ++q) *reinterpret_cast<uint4*>(dst_b + (size_t)q * g.width) = v[q];
+        }
+      } else {
+        for (uint32_t t = tid; t < total_u; t += stride) {
+          uint4 v[kRanks];
+#pragma unroll
+          for (int q = 0; q < kRanks; ++q)
+            v[q] = comm::ld_cv16(comm::src(ch, s, q) + a.off[i] + ((size_t)t << 4));
+          const uint32_t r = t / units, k = t - r * units;
+          uint8_t* dst_rk = static_cast<uint8_t*>(g.dst) + (size_t)r * g.dst_ld + ((size_t)k << 4);
+#pragma unroll
+          for (int q = 0; q < kRanks; ++q) *reinterpret_cast<uint4*>(dst_rk + (size_t)q * g.width) = v[q];
+        }
+      }
+    } else {
+      const uint32_t words = (uint32_t)(g.width >> 2), total_w = (uint32_t)g.rows * words;
+      for (uint32_t t = tid; t < total_w; t += stride) {
+        uint32_t v[kRanks];
+#pragma unroll
+        for (int q = 0; q < kRanks; ++q)
+          v[q] = __ldcv(reinterpret_cast<const uint32_t*>(comm::src(ch, s, q) + a.off[i]) + t);
+        const uint32_t r = g.rows == 1 ? 0u : (t / words), k = g.rows == 1 ? t : (t - r * words);
+        uint8_t* dst_rk = static_cast<uint8_t*>(g.dst) + (size_t)r * g.dst_ld + ((size_t)k << 2);
+#pragma unroll
+        for (int q = 0; q < kRanks; ++q) *reinterpret_cast<uint32_t*>(dst_rk + (size_t)q * g.width) = v[q];
+      }
+    }
+  }
+  comm::finish_grid(ch, s);
+}
+
+__device__ __forceinline__ bool better_c2(float va, int ia, float vb, int ib) {
+  return va > vb || (va == vb && ia < ib);
+}
+
+__device__ __forceinline__ dspark::Cand2 reduce_cand2_ranks(const comm::DevChannel& ch, uint64_t s, int r) {
+  dspark::Cand2 best{-__int_as_float(0x7f800000), -__int_as_float(0x7f800000), 0x7fffffff, 0x7fffffff};
+#pragma unroll
+  for (int k = 0; k < kRanks; ++k) {
+    const uint4 w = comm::ld_cv16(comm::src(ch, s, k) + (size_t)r * 16);
+    const dspark::Cand2 a{__uint_as_float(w.x), __uint_as_float(w.y), (int)w.z, (int)w.w};
+    if (better_c2(a.v1, a.id1, best.v1, best.id1)) {
+      const float pv1 = best.v1;
+      const int pi1 = best.id1;
+      best = a;
+      if (pi1 != best.id1 && better_c2(pv1, pi1, best.v2, best.id2)) {
+        best.v2 = pv1;
+        best.id2 = pi1;
+      }
+    } else {
+      if (a.id1 != best.id1 && better_c2(a.v1, a.id1, best.v2, best.id2)) {
+        best.v2 = a.v1;
+        best.id2 = a.id1;
+      }
+      if (a.id2 != best.id1 && better_c2(a.v2, a.id2, best.v2, best.id2)) {
+        best.v2 = a.v2;
+        best.id2 = a.id2;
+      }
+    }
+  }
+  return best;
+}
+
+// PDL-enabled argmax2 collective (16 B/row; bit-exact to comm::argmax2_rows).
+__global__ void __launch_bounds__(256) k_ring_argmax2(comm::DevChannel ch, const dspark::Cand2* src,
+                                                      dspark::Cand2* dst, int rows) {
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  const uint64_t s = comm::next_seq(ch);
+  uint4* sb = reinterpret_cast<uint4*>(comm::send_buf(ch, s));
+  const uint4* in4 = reinterpret_cast<const uint4*>(src);
+  for (int r = threadIdx.x; r < rows; r += blockDim.x) sb[r] = in4[r];
+  comm::post_grid(ch, s, (uint32_t)rows * 16u);
+  comm::wait_all(ch, s);
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  for (int r = threadIdx.x; r < rows; r += blockDim.x) dst[r] = reduce_cand2_ranks(ch, s, r);
+  comm::finish_grid(ch, s);
+}
+
+// Fused PDL argmax2 + 16-byte/row cf_rec all-gather (32 B/row; <= 64 B CX-7 inline for solo rows=1).
+// Eliminates the separate cf_rec all_gather collective per draft step with 0-ULP bit-exact parity.
+__global__ void __launch_bounds__(256) k_ring_argmax2_cf(comm::DevChannel ch, const dspark::Cand2* src,
+                                                         dspark::Cand2* dst, int rows, const float* cf_src,
+                                                         size_t cf_src_stride_bytes, float* cf_dst,
+                                                         size_t cf_dst_row_stride_bytes, size_t cf_rank_stride_bytes) {
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  const uint64_t s = comm::next_seq(ch);
+  uint4* sb = reinterpret_cast<uint4*>(comm::send_buf(ch, s));
+  const uint4* in4 = reinterpret_cast<const uint4*>(src);
+  for (int r = threadIdx.x; r < rows; r += blockDim.x) {
+    sb[r] = in4[r];
+    sb[rows + r] =
+        *reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(cf_src) + (size_t)r * cf_src_stride_bytes);
+  }
+  comm::post_grid(ch, s, (uint32_t)rows * 32u);
+  comm::wait_all(ch, s);
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  for (int r = threadIdx.x; r < rows; r += blockDim.x) {
+    dst[r] = reduce_cand2_ranks(ch, s, r);
+    uint4 cfv[kRanks];
+#pragma unroll
+    for (int k = 0; k < kRanks; ++k) cfv[k] = comm::ld_cv16(comm::src(ch, s, k) + (size_t)(rows + r) * 16);
+    uint8_t* dst_r = reinterpret_cast<uint8_t*>(cf_dst) + (size_t)r * cf_dst_row_stride_bytes;
+#pragma unroll
+    for (int k = 0; k < kRanks; ++k) *reinterpret_cast<uint4*>(dst_r + (size_t)k * cf_rank_stride_bytes) = cfv[k];
+  }
+  comm::finish_grid(ch, s);
 }
 
 __device__ __forceinline__ void st_release_sys_u32(uint32_t* p, uint32_t v) {
@@ -1016,18 +1181,32 @@ class RingComm final : public dspark::Comm {
     if (n < 1 || n > kSegs) die("spec: all_gather of %d segments", n);
     GatherArgs a{};
     uint32_t off = 0;
-    int words = 0;
+    int words = 0, units16 = 0;
+    bool aligned16 = true;
     for (int i = 0; i < n; ++i) {
       const dspark::GatherSeg& g = segs[i];
       if (g.width % 4 || g.src_ld % 4 || g.dst_ld % 4) die("spec: all_gather of width %zu", g.width);
       a.s[i] = g;
       a.off[i] = off;
+      if ((g.width | g.src_ld | g.dst_ld | (size_t)off | reinterpret_cast<uintptr_t>(g.src) |
+           reinterpret_cast<uintptr_t>(g.dst)) &
+          15u)
+        aligned16 = false;
       off += (uint32_t)(g.width * g.rows);
       words = std::max(words, (int)(g.rows * g.width / 4));
+      units16 = std::max(units16, (int)(g.rows * (g.width / 16)));
     }
     a.total = (off + 15) / 16 * 16;
     a.n = n;
     if (a.total > kBlock) die("spec: all_gather of %u bytes", a.total);
+    if (a.total <= ch_.cap) {
+      // Single-kernel PDL fused pack + ring all-exchange + unpack (0 DRAM staging bounce).
+      const int work = aligned16 ? units16 : words;
+      const int blocks = std::max(1, std::min(16, (work + 255) / 256));
+      if (aligned16) attn::launch(k_ring_allgather<true>, dim3(blocks), dim3(256), 0, s, true, ch_, a);
+      else attn::launch(k_ring_allgather<false>, dim3(blocks), dim3(256), 0, s, true, ch_, a);
+      return;
+    }
     const int blocks = std::max(1, std::min(16, (words + 255) / 256));
     k_gather_pack<<<blocks, 256, 0, s>>>(a, send_);
     comm::allgather(ch_, send_, recv_, a.total, s);
@@ -1104,11 +1283,29 @@ class RingComm final : public dspark::Comm {
   }
   void argmax2(const dspark::Cand2* src, dspark::Cand2* dst, cudaStream_t s) override {
     static_assert(sizeof(dspark::Cand2) == sizeof(comm::ArgMax2), "Cand2");
-    comm::argmax2_rows(ch_, reinterpret_cast<const comm::ArgMax2*>(src), reinterpret_cast<comm::ArgMax2*>(dst), 1, s);
+    if (sizeof(dspark::Cand2) <= ch_.cap)
+      attn::launch(k_ring_argmax2, dim3(1), dim3(32), 0, s, true, ch_, src, dst, 1);
+    else
+      comm::argmax2_rows(ch_, reinterpret_cast<const comm::ArgMax2*>(src), reinterpret_cast<comm::ArgMax2*>(dst), 1, s);
   }
   void argmax2_rows(const dspark::Cand2* src, dspark::Cand2* dst, int rows, cudaStream_t s) override {
     if (rows < 1) die("spec: argmax2_rows of %d candidates", rows);
-    comm::argmax2_rows(ch_, reinterpret_cast<const comm::ArgMax2*>(src), reinterpret_cast<comm::ArgMax2*>(dst), rows, s);
+    if ((size_t)rows * sizeof(dspark::Cand2) <= ch_.cap)
+      attn::launch(k_ring_argmax2, dim3(1), dim3(rows <= 32 ? 32 : 256), 0, s, true, ch_, src, dst, rows);
+    else
+      comm::argmax2_rows(ch_, reinterpret_cast<const comm::ArgMax2*>(src), reinterpret_cast<comm::ArgMax2*>(dst), rows, s);
+  }
+  bool argmax2_cf_rows(const dspark::Cand2* src, dspark::Cand2* dst, int rows, const float* cf_src,
+                       size_t cf_src_stride_bytes, float* cf_dst, size_t cf_dst_row_stride_bytes,
+                       size_t cf_rank_stride_bytes, cudaStream_t s) override {
+    if (rows < 1 || (size_t)rows * 32u > ch_.cap) return false;
+    if ((cf_src_stride_bytes | cf_dst_row_stride_bytes | cf_rank_stride_bytes | reinterpret_cast<uintptr_t>(cf_src) |
+         reinterpret_cast<uintptr_t>(cf_dst)) &
+        15u)
+      return false;
+    attn::launch(k_ring_argmax2_cf, dim3(1), dim3(rows <= 32 ? 32 : 256), 0, s, true, ch_, src, dst, rows, cf_src,
+                 cf_src_stride_bytes, cf_dst, cf_dst_row_stride_bytes, cf_rank_stride_bytes);
+    return true;
   }
   // the draft pass's prefetch on the model's L2-prefetch stream (set_pf; without it, nothing)
   void set_pf(cudaStream_t side) {
@@ -1507,11 +1704,22 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   CUDA_CHECK(cudaGraphAddNode(&sw, g, head.data(), nullptr, head.size(), &cp));
   mh_on = true;
   skip_ix_on = true;
+  static const bool cert_direct_env = !getenv("DSGB10_CERT_DIRECT") || atoi(getenv("DSGB10_CERT_DIRECT")) != 0;
+  const bool cert_direct = cert_direct_env && cert_bodies > 0 && cert.use_g16 && !cert.check;
   for (int i = 0; i < kBodies + cert_bodies; ++i) {  // stack4: bodies kBodies.. are the certified ones of R = i - kBodies + 1
     const int R = i % kBodies + 1;
     cert_cap = i >= kBodies;
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, cp.conditional.phGraph_out[i], nullptr, nullptr, 0, mode));
     forward_rows(R, ctx, 0, nullptr, 0);
+    if (cert_direct) {
+      if (cert_cap) {
+        const int R_pad = (R + 1) & ~1;
+        ops::sample_cert_direct(ch, cert.cand, cert.gcand, R, R_pad, out_h, in_d, st, ctl_h, fb, sp.ss, dsml_state);
+      } else {
+        ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows,
+                    dsml_state);
+      }
+    }
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     cert_cap = false;
   }
@@ -1527,7 +1735,8 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   // the verdicts (the sampler's grid of kLowRows blocks: the bodies hold at most that many rows), the draft
   // module, the next step's rows, the publication
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &sw, nullptr, 1, mode));
-  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows, dsml_state);
+  if (!cert_direct)
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows, dsml_state);
   if (sp.mhd) k_mh_dump<<<kMaxSessRows, 256, 0, st>>>(sp.mh, in_d, sp.mhd);  // stack4: data collection
   // the step's session's windows (every entry of its slot table holds its slot)
   const int* slot = nunits > 1 ? in_d->slot : nullptr;

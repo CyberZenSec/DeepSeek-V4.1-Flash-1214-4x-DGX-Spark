@@ -780,6 +780,212 @@ void stamp_nohead(const StepIn* in, SampleOut* outs, cudaStream_t s) {
   CUDA_CHECK(cudaGetLastError());
 }
 
+// Direct certified sampling kernel (lmhead_g16_finish_direct -> SampleOut):
+// Single 1-CTA PDL collective (16 B ctl header + 8 * R_even B local_win = 32..80 B inline for R=1..8).
+// Reduces local_win across the 4 ranks in fixed rank order, writes global_win (if non-null),
+// SampleOut (token, value, logprob=0, flags=0, n_top=0, ctl/ctl_hi), fb, SpecState (if ss != nullptr),
+// and dsml_state (if non-null), bit-exact to k_sample on token & value.
+static __global__ void __launch_bounds__(256) k_sample_cert_direct(comm::DevChannel ch, const comm::ArgMax* local_win,
+                                                            comm::ArgMax* global_win, int R, int R_pad, int R_even,
+                                                            SampleOut* outs, const StepIn* in, const uint64_t* ctl,
+                                                            int32_t* fb, SpecState* ss, int32_t* dsml_state) {
+  __shared__ int32_t s_tok[kMaxRows];
+  __shared__ uint64_t s_ctl, s_ctl_hi;
+  wait_prev();
+  const int t = threadIdx.x;
+  const int R_eff = in ? min(max(in->rows, 1), min(R, kMaxRows)) : min(max(R, 1), kMaxRows);
+  const uint64_t s = comm::next_seq(ch);
+  uint8_t* sb = comm::send_buf(ch, s);
+  if (t == 0) {
+    const uint64_t c0 = (ctl && ch.rank == 0) ? *reinterpret_cast<const volatile uint64_t*>(ctl) : 0ull;
+    const uint64_t c1 = (ctl && ch.rank == 0) ? *reinterpret_cast<const volatile uint64_t*>(ctl + 1) : 0ull;
+    *reinterpret_cast<uint4*>(sb) = make_uint4((uint32_t)c0, (uint32_t)(c0 >> 32), (uint32_t)c1, (uint32_t)(c1 >> 32));
+  }
+  comm::ArgMax* sb_am = reinterpret_cast<comm::ArgMax*>(sb + kHdr);
+  for (int r = t; r < R_even; r += blockDim.x) {
+    sb_am[r] = (r < R_pad) ? local_win[r] : comm::ArgMax{-INFINITY, INT_MAX};
+  }
+  comm::post_grid(ch, s, (uint32_t)(kHdr + (size_t)R_even * sizeof(comm::ArgMax)));
+  comm::wait_all(ch, s);
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  if (t == 0) {
+    const uint4 hv = comm::ld_cv16(comm::src(ch, s, 0));
+    s_ctl = (uint64_t)hv.x | ((uint64_t)hv.y << 32);
+    s_ctl_hi = (uint64_t)hv.z | ((uint64_t)hv.w << 32);
+  }
+  SampleOut& o = outs[in ? (in->step % kOutSlots) : 0];
+  for (int r = t; r < R_pad; r += blockDim.x) {
+    comm::ArgMax best{-__int_as_float(0x7f800000), 0x7fffffff};
+#pragma unroll
+    for (int k = 0; k < kRanks; ++k) {
+      const uint2 w = __ldcv(reinterpret_cast<const uint2*>(comm::src(ch, s, k) + kHdr) + r);
+      const comm::ArgMax a{__uint_as_float(w.x), (int)w.y};
+      if (a.v > best.v || (a.v == best.v && a.i < best.i)) best = a;
+    }
+    if (global_win) global_win[r] = best;
+    if (r < R_eff) {
+      o.row[r] = SampleRow{best.i, 0.f, best.v, 0u};
+      if (fb) fb[r] = best.i;
+      s_tok[r] = best.i;
+    }
+  }
+  comm::finish_grid(ch, s);  // includes __syncthreads() before thread 0 finishes
+  if (t != 0) return;
+  o.ctl = s_ctl;
+  o.ctl_hi = s_ctl_hi;
+  o.n_top = 0;
+  const int spec = (ss && in) ? in->spec : kSpecOff;
+  if (spec == kSpecOff) {
+    if (dsml_state && in) {
+      for (int r = 0; r < R_eff; ++r) {
+        const int u = min(max(in->slot[r], 0), kMaxUnits - 1);
+        const int p0 = in->pos[r];
+        const int t_out = s_tok[r];
+        const bool was = (dsml_state[u] >= 0 && dsml_state[u] == p0 && dsml_state[kMaxUnits + u] == in->tokens[r]);
+        const bool saw = (in->tokens[r] == 128825 || t_out == 128825);
+        if ((was || saw) && t_out != 1) {
+          dsml_state[u] = p0 + 1;
+          dsml_state[kMaxUnits + u] = t_out;
+        } else if (was || t_out == 1) {
+          dsml_state[u] = -1;
+        }
+        bool th = (dsml_state[2 * kMaxUnits + u] >= 0 && dsml_state[2 * kMaxUnits + u] == p0 &&
+                   dsml_state[3 * kMaxUnits + u] == in->tokens[r]);
+        if (in->tokens[r] == 128821) th = true;
+        else if (in->tokens[r] == 128822 || in->tokens[r] == 1) th = false;
+        if (t_out == 128821) th = true;
+        else if (t_out == 128822 || t_out == 1) th = false;
+        if (th) {
+          dsml_state[2 * kMaxUnits + u] = p0 + 1;
+          dsml_state[3 * kMaxUnits + u] = t_out;
+        } else {
+          dsml_state[2 * kMaxUnits + u] = -1;
+        }
+      }
+    }
+    o.rows = R_eff;
+    __threadfence_system();
+    st_release_sys_u32(&o.seq, in ? (in->step + 1) : 1u);
+    return;
+  }
+  if (in->sbatch) {
+    SpecVerdict* v = g_samp_verdicts;
+    spec_batch_verdicts(*in, s_tok, spec == kSpecVerify, v);
+    for (int k = 0; k < kMaxSess; ++k) {
+      o.sess_row0[k] = v[k].row0, o.sess_step_rows[k] = v[k].step_rows, o.sess_rows[k] = v[k].rows;
+      o.sess_pos0[k] = v[k].pos0;
+      o.next_srows[k] = 0, o.next_spos0[k] = 0;
+      if (!v[k].step_rows) continue;
+      ss[k].count = v[k].rows;
+      ss[k].pos0 = v[k].pos0;
+      ss[k].bonus = in->force >= 0 ? in->force : v[k].bonus;
+      if (dsml_state) {
+        const int u = min(max(in->sess_slot[k], 0), kMaxUnits - 1);
+        const int p0 = v[k].pos0;
+        const int r0 = v[k].row0;
+        const int nk = v[k].rows - 1;
+        const bool was = (dsml_state[u] >= 0 && dsml_state[u] == p0 && dsml_state[kMaxUnits + u] == in->tokens[r0]);
+        bool saw_dsml = false, saw_eos = false;
+        for (int j = 0; j <= nk; ++j) {
+          if (in->tokens[r0 + j] == 128825 || s_tok[r0 + j] == 128825) saw_dsml = true;
+          if (s_tok[r0 + j] == 1) saw_eos = true;
+        }
+        if ((was || saw_dsml) && !saw_eos) {
+          dsml_state[u] = p0 + nk + 1;
+          dsml_state[kMaxUnits + u] = s_tok[r0 + nk];
+        } else if (was || saw_eos) {
+          dsml_state[u] = -1;
+        }
+        bool th = (dsml_state[2 * kMaxUnits + u] >= 0 && dsml_state[2 * kMaxUnits + u] == p0 &&
+                   dsml_state[3 * kMaxUnits + u] == in->tokens[r0]);
+        for (int j = 0; j <= nk; ++j) {
+          const int tin = in->tokens[r0 + j], tout = s_tok[r0 + j];
+          if (tin == 128821) th = true;
+          else if (tin == 128822 || tin == 1) th = false;
+          if (tout == 128821) th = true;
+          else if (tout == 128822 || tout == 1) th = false;
+        }
+        if (th) {
+          dsml_state[2 * kMaxUnits + u] = p0 + nk + 1;
+          dsml_state[3 * kMaxUnits + u] = s_tok[r0 + nk];
+        } else {
+          dsml_state[2 * kMaxUnits + u] = -1;
+        }
+      }
+    }
+    o.rows = R_eff;
+    o.pos0 = in->pos[0];
+    o.step_rows = R_eff;
+    __threadfence_system();
+    return;
+  }
+  int n = R_eff - 1;
+  if (spec == kSpecVerify) {
+    n = 0;
+    while (n < R_eff - 1 && s_tok[n] == in->tokens[n + 1]) ++n;
+  }
+  if (dsml_state) {
+    const int u = min(max(in->slot[0], 0), kMaxUnits - 1);
+    const int p0 = in->pos[0];
+    const bool was = (dsml_state[u] >= 0 && dsml_state[u] == p0 && dsml_state[kMaxUnits + u] == in->tokens[0]);
+    bool saw_dsml = false, saw_eos = false;
+    for (int j = 0; j <= n; ++j) {
+      if (in->tokens[j] == 128825 || s_tok[j] == 128825) saw_dsml = true;
+      if (s_tok[j] == 1) saw_eos = true;
+    }
+    if ((was || saw_dsml) && !saw_eos) {
+      dsml_state[u] = p0 + n + 1;
+      dsml_state[kMaxUnits + u] = s_tok[n];
+    } else if (was || saw_eos) {
+      dsml_state[u] = -1;
+    }
+    bool th = (dsml_state[2 * kMaxUnits + u] >= 0 && dsml_state[2 * kMaxUnits + u] == p0 &&
+               dsml_state[3 * kMaxUnits + u] == in->tokens[0]);
+    for (int j = 0; j <= n; ++j) {
+      const int tin = in->tokens[j], tout = s_tok[j];
+      if (tin == 128821) th = true;
+      else if (tin == 128822 || tin == 1) th = false;
+      if (tout == 128821) th = true;
+      else if (tout == 128822 || tout == 1) th = false;
+    }
+    if (th) {
+      dsml_state[2 * kMaxUnits + u] = p0 + n + 1;
+      dsml_state[3 * kMaxUnits + u] = s_tok[n];
+    } else {
+      dsml_state[2 * kMaxUnits + u] = -1;
+    }
+  }
+  o.rows = n + 1;
+  o.pos0 = in->pos[0];
+  o.step_rows = R_eff;
+  ss->count = n + 1;
+  ss->pos0 = in->pos[0];
+  ss->bonus = in->force >= 0 ? in->force : s_tok[n];
+  __threadfence_system();
+}
+
+void sample_cert_direct(const comm::DevChannel& ch, const comm::ArgMax* local_win, comm::ArgMax* global_win,
+                        int R, int R_pad, SampleOut* outs, const StepIn* in_d, cudaStream_t s,
+                        const uint64_t* ctl, int32_t* fb, SpecState* ss, int32_t* dsml_state) {
+  if (R < 1 || R > kMaxRows || R_pad < R || R_pad > kMaxRows || !local_win || !outs)
+    die("sample_cert_direct: invalid R=%d R_pad=%d", R, R_pad);
+  const int R_even = (R_pad + 1) & ~1;
+  const uint32_t bytes = (uint32_t)(kHdr + (size_t)R_even * sizeof(comm::ArgMax));
+  if (bytes > ch.cap) die("sample_cert_direct: %u bytes exceed channel cap %u", bytes, ch.cap);
+  static const bool dsml_exact = [] {
+    const char* e = getenv("DSGB10_DSML_EXACT");
+    return !e || atoi(e) != 0;
+  }();
+  static const int think_exact_mask = [] {
+    const char* e = getenv("DSGB10_THINK_EXACT");
+    return e ? atoi(e) : 1;
+  }();
+  int32_t* dstate = (dsml_exact || think_exact_mask != 0) ? dsml_state : nullptr;
+  const int threads = R_even <= 32 ? 32 : 256;
+  attn::launch(k_sample_cert_direct, dim3(1), dim3(threads), 0, s, true, ch, local_win, global_win, R, R_pad, R_even,
+               outs, in_d, ctl, fb, ss, dstate);
+}
+
 void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint64_t* ctl,
             SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss, int max_rows,
             int32_t* dsml_state) {

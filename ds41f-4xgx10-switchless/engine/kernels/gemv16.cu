@@ -1191,7 +1191,8 @@ size_t bf16x_tiles(int N, int K) {
 
 }  // namespace
 
-uint8_t* bf16x_encode(const uint8_t* W, int N, int K, size_t* bytes, int* raw, cudaStream_t st) {
+uint8_t* bf16x_encode(const uint8_t* W, int N, int K, size_t* bytes, int* raw, cudaStream_t st,
+                      cudaError_t (*alloc_fn)(void**, size_t)) {
   const size_t T = bf16x_tiles(N, K);
   const unsigned blocks = (unsigned)((T * 32 + 255) / 256);
   uint32_t* hdr = nullptr;
@@ -1208,7 +1209,13 @@ uint8_t* bf16x_encode(const uint8_t* W, int N, int K, size_t* bytes, int* raw, c
   *bytes = bf16x_raw_off(T) + (size_t)r * 512;
   *raw = (int)r;
   uint8_t* X = nullptr;
-  CUDA_CHECK(cudaMalloc(&X, *bytes));
+  if (alloc_fn) {
+    void* xp = nullptr;
+    CUDA_CHECK(alloc_fn(&xp, *bytes));
+    X = static_cast<uint8_t*>(xp);
+  } else {
+    CUDA_CHECK(cudaMalloc(&X, *bytes));
+  }
   CUDA_CHECK(cudaMemsetAsync(X, 0, *bytes, st));  // the padding after the headers
   k_bf16x_pack<<<blocks, 256, 0, st>>>(W, T, hdr, X);
   CUDA_CHECK(cudaGetLastError());
@@ -1273,9 +1280,9 @@ void gemv_bf16x(const __nv_bfloat16* x, int M, const uint8_t* X, int N, int K, f
 }
 
 void gemv_bf16x_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N, int K,
-                     float* yf, __nv_bfloat16* yb, GemvCfg cfg, cudaStream_t st) {
+                     float* yf, __nv_bfloat16* yb, GemvCfg cfg, cudaStream_t st, uint8_t* q_out, uint8_t* qs_out) {
   if (M < 1 || M > kMaxRows || cfg.wn * cfg.wk > 16 || K % 256) die("gemv_bf16x_norm: unsupported call M=%d K=%d", M, K);
-  const NormIn nin{x, norm_w, eps, nullptr, nullptr, nullptr};
+  const NormIn nin{x, norm_w, eps, nullptr, q_out, qs_out};
   if (M > kLowRows) {
     switch (cfg.mt) {
       case 1: launch16<kBF16X, 1, false, true, kMaxRows>(nullptr, M, X, nullptr, N, K, N, yf, yb, nullptr, nullptr, cfg, st, nin); break;
@@ -1284,8 +1291,15 @@ void gemv_bf16x_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float 
     }
     return;
   }
+  static const bool router_pre2 = [] {
+    const char* v = std::getenv("DSGB10_ROUTER_PRE2");
+    return !v || std::atoi(v) != 0;
+  }();
   switch (cfg.mt) {
-    case 1: launch16<kBF16X, 1, false, true>(nullptr, M, X, nullptr, N, K, N, yf, yb, nullptr, nullptr, cfg, st, nin); break;
+    case 1:
+      if (router_pre2) launch16<kBF16X, 1, false, true, kLowRows, true>(nullptr, M, X, nullptr, N, K, N, yf, yb, nullptr, nullptr, cfg, st, nin);
+      else launch16<kBF16X, 1, false, true>(nullptr, M, X, nullptr, N, K, N, yf, yb, nullptr, nullptr, cfg, st, nin);
+      break;
     case 2: launch16<kBF16X, 2, false, true>(nullptr, M, X, nullptr, N, K, N, yf, yb, nullptr, nullptr, cfg, st, nin); break;
     default: die("gemv_bf16x_norm: mt=%d", cfg.mt);
   }

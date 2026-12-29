@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "weights/io.h"
+#include "weights/page_sort.h"
 
 namespace dsw {
 
@@ -116,11 +117,36 @@ LoadStats WeightFile::load(const LoadOptions& opt) {
   for (auto& x : ext)
     for (uint64_t o = 0; o < x.len; o += chunk)
       jobs.push_back({x.file + o, x.arena + o, std::min(chunk, x.len - o), x.group});
-  CUDA_CHECK(cudaMalloc(&arena_, used[0]));
-  arena_bytes_ = used[0];
-  for (int g = 1; g < kGroups; ++g) {
-    if (used[g]) CUDA_CHECK(cudaMalloc(&group_[g], used[g]));
-    group_bytes_[g] = used[g];
+  const bool do_sort = opt.sort_pages && page_kinds_enabled() && (used[0] + used[5]) >= (4ull << 30);
+  if (do_sort && opt.keep_sorted) {
+    if (!sorted_begin(6ull << 30, 8000.0)) die("%s: GB10 page-kind sort failed (GPU unresponsive)", path_.c_str());
+    CUDA_CHECK(sorted_malloc(&arena_, used[0], 1));
+    arena_bytes_ = used[0];
+    if (used[5]) CUDA_CHECK(sorted_malloc(&group_[5], used[5], 2));
+    group_bytes_[5] = used[5];
+    for (int g = 1; g < 5; ++g) {
+      if (used[g]) CUDA_CHECK(cudaMalloc(&group_[g], used[g]));
+      group_bytes_[g] = used[g];
+    }
+  } else if (do_sort) {
+    SortedArenaAlloc sm;
+    if (!sm.take(4ull << 30, 8000.0)) die("%s: GB10 page-kind sort failed (GPU unresponsive)", path_.c_str());
+    CUDA_CHECK(sm.malloc_kind(&arena_, used[0], 1));
+    arena_bytes_ = used[0];
+    if (used[5]) CUDA_CHECK(sm.malloc_kind(&group_[5], used[5], 2));
+    group_bytes_[5] = used[5];
+    if (!sm.end()) die("%s: GB10 page-kind sort release failed", path_.c_str());
+    for (int g = 1; g < 5; ++g) {
+      if (used[g]) CUDA_CHECK(cudaMalloc(&group_[g], used[g]));
+      group_bytes_[g] = used[g];
+    }
+  } else {
+    CUDA_CHECK(cudaMalloc(&arena_, used[0]));
+    arena_bytes_ = used[0];
+    for (int g = 1; g < kGroups; ++g) {
+      if (used[g]) CUDA_CHECK(cudaMalloc(&group_[g], used[g]));
+      group_bytes_[g] = used[g];
+    }
   }
   const auto base = [&](int g) { return static_cast<uint8_t*>(g ? group_[g] : arena_); };
 
@@ -162,6 +188,16 @@ LoadStats WeightFile::load(const LoadOptions& opt) {
   s.seconds = now_s() - t0;
   s.gbps = read_bytes / s.seconds / 1e9;
   for (size_t i : chosen) tensors_[i].data = base(tensors_[i].group) + tensors_[i].offset;
+
+  if (do_sort) {
+    bool broken = false;
+    s.mem_gbps[0] = measure_memory_gbps(arena_, arena_bytes_, &broken);
+    if (broken) die("%s: GPU unresponsive during memory_speed check (half 0)", path_.c_str());
+    if (group_[5] && group_bytes_[5]) {
+      s.mem_gbps[1] = measure_memory_gbps(group_[5], group_bytes_[5], &broken);
+      if (broken) die("%s: GPU unresponsive during memory_speed check (half 1)", path_.c_str());
+    }
+  }
 
   if (opt.verify_crc) {
     double t1 = now_s();

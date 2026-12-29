@@ -752,12 +752,17 @@ bool persist_fp8(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, 
 
 // Wave 4C Evolved Pareto Winner (WQA_NORM_FP8 G04, 0-bit diff, REG:80 STACK:0):
 // Persistent 1-CTA/SM normed FP8 GEMV (KU=2 double-buf, L2::evict_first, 8-step L2 prefetch, packed uint16 scales)
-// eliminates Wave-2 tail rmsnorm recomputation for 1..2 tiled segments (e.g. wqa+wkv 448x5120: -3.9us@R8, -9.3us@R16).
+// eliminates Wave-2 tail rmsnorm recomputation for 1..2 tiled segments (e.g. wqa+wkv 448x5120, wq_b+ix 8192+4096x1280).
+inline bool norm_p_wqb_enabled() {
+  const char* v = std::getenv("DSGB10_GEMV_NORM_P_WQB");
+  return !v || std::atoi(v) != 0;
+}
+
 template <int RB>
 __global__ void __launch_bounds__(512, 1) k_gemv_fp8_norm_p(
     int M, const uint8_t* __restrict__ W0p, const uint8_t* __restrict__ S0p, __nv_bfloat16* __restrict__ y0p, int N0p,
     const uint8_t* __restrict__ W1p, const uint8_t* __restrict__ S1p, __nv_bfloat16* __restrict__ y1p, int N1p,
-    int K, int wk, NormIn nin) {
+    int K, int wk, NormIn nin, const uint8_t* skip_seg1) {
   constexpr bool kHi = RB > kLowRows;
   constexpr int KU = 2, rows_cta = 8;
   extern __shared__ float red[];
@@ -776,6 +781,7 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_norm_p(
   const uint8_t* srowm = odd ? ss + (size_t)(arow_live2 ? g + 8 : 0) * KB : srowa;
   const bool slive = odd ? arow_live2 : arow_live;
   const uint64_t pol = l2_policy_ef();
+  const int n0_tiles = N0p / rows_cta;
   const int ntiles = (N0p + N1p) / rows_cta;
 
   auto tile_ptrs = [&](int tl, const uint8_t*& wr, const uint8_t*& sr, __nv_bfloat16*& y, int& N, int& n_cta) {
@@ -797,7 +803,10 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_norm_p(
       if (p + u < p1) b[u] = ldg_stream128_ef(wr + (p + u) * 512, pol);
   };
 
-  if ((int)blockIdx.x < ntiles) {
+  // Preload only guaranteed-active tiles before pdl_wait (skip_seg1 may be written by a prior kernel in the step).
+  const int pre_limit = skip_seg1 ? n0_tiles : ntiles;
+  const bool preloaded = (int)blockIdx.x < pre_limit;
+  if (preloaded) {
     const uint8_t *w0, *s0;
     __nv_bfloat16* y0;
     int N0, nc0;
@@ -811,6 +820,7 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_norm_p(
   }
   pdl_launch_dependents();
   pdl_wait();
+  const int eff_ntiles = (skip_seg1 && *skip_seg1) ? n0_tiles : ntiles;
   rmsnorm_rows_fp8<RB>(nin.x, nin.w, M, K, nin.eps, red, nin.y, sq, ldq, ss, nin.q, nin.qs);
   __syncthreads();
 
@@ -835,12 +845,21 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_norm_p(
     mma_e4m3_e4m3_b<1>(c, a1.x, kHi ? d1.x : 0u, a1.y, kHi ? d1.y : 0u, lo ? r0 : w.z, lo ? r1 : w.w, sfa16, sfb16);
   };
 
-  for (int tl = (int)blockIdx.x; tl < ntiles; tl += (int)gridDim.x) {
+  for (int tl = (int)blockIdx.x; tl < eff_ntiles; tl += (int)gridDim.x) {
     const uint8_t *wr, *sr;
     __nv_bfloat16* y;
     int N, n_cta;
     tile_ptrs(tl, wr, sr, y, N, n_cta);
-    if (tl != (int)blockIdx.x) load_b(wr, ba, p0);
+    if (tl != (int)blockIdx.x || !preloaded) load_b(wr, ba, p0);
+    if ((lane & 7) == 0 && tl + (int)gridDim.x < eff_ntiles) {
+      const uint8_t *wn, *sn;
+      __nv_bfloat16* yn;
+      int Nn, ncn;
+      tile_ptrs(tl + (int)gridDim.x, wn, sn, yn, Nn, ncn);
+      const int pe = min(p1, p0 + KU + 2);
+      for (int p = p0; p < pe; ++p)
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(wn + p * 512));
+    }
     float c[4] = {0.f, 0.f, 0.f, 0.f};
     for (int p = p0; p < p1; p += 2 * KU) {
       if (p + KU < p1) load_b(wr, bb, p + KU);
@@ -873,16 +892,17 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_norm_p(
 }
 
 template <int RB>
-bool launch_fp8_norm_p(int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg, const NormIn& nin, cudaStream_t st) {
+bool launch_fp8_norm_p(int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg, const NormIn& nin, cudaStream_t st,
+                       const uint8_t* skip_seg1 = nullptr) {
   const int n0 = seg[0].N, n1 = nseg > 1 ? seg[1].N : 0;
-  if ((n0 % 8) || (n1 % 8)) return false;
+  if (n0 <= 0 || (n0 % 8) || (n1 % 8)) return false;
   const int ntiles = (n0 + n1) / 8;
   const int sm = sm_count();
   if (ntiles <= sm) return false;
   const size_t smem = (size_t)std::max(cfg.wk * RB * 8, 256 + RB) * sizeof(float) + (size_t)M * (K + 32 + K / 32);
   if (smem > 96 * 1024) return false;
   static bool attr = false;
-  if (!attr) {
+  if (smem > 48 * 1024 && !attr) {
     CUDA_CHECK(cudaFuncSetAttribute(k_gemv_fp8_norm_p<RB>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
     CUDA_CHECK(cudaFuncSetAttribute(k_gemv_fp8_norm_p<RB>, cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared));
@@ -891,8 +911,9 @@ bool launch_fp8_norm_p(int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg, c
   const uint8_t* W1 = nseg > 1 ? seg[1].W : seg[0].W;
   const uint8_t* S1 = nseg > 1 ? seg[1].S : seg[0].S;
   __nv_bfloat16* y1 = nseg > 1 ? seg[1].y : seg[0].y;
+  const uint8_t* sk = (nseg > 1) ? skip_seg1 : nullptr;
   launch_pdl(k_gemv_fp8_norm_p<RB>, dim3(sm), dim3(32 * cfg.wk), smem, st, cfg.pdl, M, seg[0].W, seg[0].S, seg[0].y, n0,
-             W1, S1, y1, n1, K, cfg.wk, nin);
+             W1, S1, y1, n1, K, cfg.wk, nin, sk);
   return true;
 }
 
@@ -911,10 +932,18 @@ void dispatch_fp8(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg
   }
   if (M > kLowRows) {  // 9..16 rows: one tile per warp (the same bits as any mt; mt 2 and 4 would spill)
     if constexpr (NORM)
-      if (!skip_seg1 && cfg.tiled && cfg.wn == 1 && nseg <= 2 && launch_fp8_norm_p<kMaxRows>(M, seg, nseg, K, cfg, nin, st)) return;
+      if ((!skip_seg1 || norm_p_wqb_enabled()) && cfg.tiled && cfg.wn == 1 && nseg <= 2 &&
+          launch_fp8_norm_p<kMaxRows>(M, seg, nseg, K, cfg, nin, st, skip_seg1))
+        return;
     if (cfg.tiled) launch_fp8<1, true, NORM, kMaxRows>(xq, xs, M, segs, K, cfg, nin, st, skip_seg1);
     else launch_fp8<1, false, NORM, kMaxRows>(xq, xs, M, segs, K, cfg, nin, st, skip_seg1);
     return;
+  }
+  if constexpr (NORM) {
+    static const bool norm_p_low = !std::getenv("DSGB10_GEMV_NORM_P_LOW") || std::atoi(std::getenv("DSGB10_GEMV_NORM_P_LOW")) != 0;
+    if (norm_p_low && M >= 2 && (!skip_seg1 || norm_p_wqb_enabled()) && cfg.tiled && cfg.wn == 1 && nseg <= 2 &&
+        launch_fp8_norm_p<kLowRows>(M, seg, nseg, K, cfg, nin, st, skip_seg1))
+      return;
   }
   if (NORM && cfg.ring < 0 && cfg.tiled && M <= persist_rows()) cfg.ring = 0, cfg.mt = cfg.wn = 1;
   if (cfg.ring >= 0 && cfg.tiled && cfg.mt == 1 && cfg.wn == 1 && aligned) {

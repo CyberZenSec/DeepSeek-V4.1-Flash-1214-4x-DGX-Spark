@@ -13,8 +13,8 @@ target_link_libraries(dsw_convert PRIVATE dsw_host dsk_kernels CUDA::cudart_stat
 add_executable(dsw_verify verify.cpp)
 target_link_libraries(dsw_verify PRIVATE dsw_host)
 
-add_library(dsw_loader STATIC loader.cpp)
-target_link_libraries(dsw_loader PUBLIC dsw_host CUDA::cudart_static)
+add_library(dsw_loader STATIC loader.cpp page_sort.cu)
+target_link_libraries(dsw_loader PUBLIC dsw_host CUDA::cudart_static CUDA::cuda_driver)
 
 add_executable(dsw_load load_main.cpp)
 target_link_libraries(dsw_load PRIVATE dsw_loader)

@@ -971,8 +971,12 @@ void allreduce_hc_rs(const comm::DevChannel& ch, const void* part, bool f32, int
   auto* sb = reinterpret_cast<uint16_t*>(sub);
   if (f32) {
     if (R <= 8) {
-      attn::launch(k_allreduce_hc_rs<true, 288, false, false>, dim3(kArGrid), dim3(288), 0, s, true, ch, p, R, rs, pre,
-                   post, comb, st, yr, sb);
+      if (early_res)
+        attn::launch(k_allreduce_hc_rs<true, 288, false, true>, dim3(kArGrid), dim3(288), 0, s, true, ch, p, R, rs, pre,
+                     post, comb, st, yr, sb);
+      else
+        attn::launch(k_allreduce_hc_rs<true, 288, false, false>, dim3(kArGrid), dim3(288), 0, s, true, ch, p, R, rs, pre,
+                     post, comb, st, yr, sb);
     } else if (R <= kDecodeRows) {
       // Only instantiate <544, false> (STACK:0); <544, true> spilled STACK:8 on sm_121a.
       (void)early_res;

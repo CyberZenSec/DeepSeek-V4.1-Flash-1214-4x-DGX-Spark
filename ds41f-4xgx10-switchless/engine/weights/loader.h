@@ -26,13 +26,15 @@ struct DeviceTensor {
   void* data = nullptr;  // device pointer, nullptr until loaded (or not selected)
 };
 
-constexpr int kGroups = 5;  // LoadOptions::group
+constexpr int kGroups = 6;  // LoadOptions::group: 0 & 5 stay (layers 0..19, 20..39+mtp); 1..4 droppable
 
 struct LoadOptions {
   int threads = 4;               // concurrent O_DIRECT reads
   uint64_t chunk = 64ull << 20;  // bytes per read
   uint64_t limit = 0;            // stop once the arena would exceed this many bytes (tests); 0 = no limit
   bool verify_crc = false;       // afterwards copy every loaded tensor back and check its CRC
+  bool sort_pages = false;       // GB10 2 MiB page-kind sorting for persistent arenas (DSGB10_PAGE_KINDS=1)
+  bool keep_sorted = false;      // keep boot sorted allocator active after load() until dsw::sorted_finish()
   // load only the tensors this accepts (in file order, packed into a smaller arena); empty = all
   std::function<bool(const DeviceTensor&)> select;
   // a tensor's group, 0 .. kGroups - 1; empty = all 0. Each other group has an arena of its own, for tensors that go
@@ -44,6 +46,7 @@ struct LoadStats {
   uint64_t bytes = 0;
   double seconds = 0, gbps = 0;      // streaming file -> device
   double verify_seconds = 0;         // when verify_crc
+  double mem_gbps[2] = {0, 0};       // measured device read GB/s of group 0 and group 5 when sort_pages
 };
 
 class WeightFile {

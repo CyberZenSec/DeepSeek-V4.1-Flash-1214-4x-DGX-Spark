@@ -213,6 +213,14 @@ struct SpecState {
 void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint64_t* ctl,
             SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss = nullptr,
             int max_rows = kDecodeRows, int32_t* dsml_state = nullptr);
+// Direct certified sampling for lmhead_g16_finish_direct (greedy or untruncated Gumbel-argmax, n_top == 0,
+// !relax_ok): reduces local_win[0..R_pad-1] (+ rank 0's 16-byte ctl) across all 4 ranks in one 1-CTA PDL
+// collective (16 + 8*R_pad bytes), writes global_win[0..R_pad-1] (if non-null), SampleOut, fb, SpecState
+// (if ss != nullptr), and dsml_state (if non-null), bit-exact to ops::sample on token & value.
+void sample_cert_direct(const comm::DevChannel& ch, const comm::ArgMax* local_win, comm::ArgMax* global_win,
+                        int R, int R_pad, SampleOut* outs, const StepIn* in_d, cudaStream_t s,
+                        const uint64_t* ctl = nullptr, int32_t* fb = nullptr, SpecState* ss = nullptr,
+                        int32_t* dsml_state = nullptr);
 void stamp_nohead(const StepIn* in, SampleOut* outs, cudaStream_t s);
 
 // x [R][4][5120] = embed[tokens[r]] in every copy; pre_mix [R][4] = (1, 0, 0, 0).

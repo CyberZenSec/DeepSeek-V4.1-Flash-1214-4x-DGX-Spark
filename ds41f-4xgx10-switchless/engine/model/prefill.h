@@ -82,6 +82,8 @@ struct Prefill {
   // this rank's rows (row 0 = the chunk's row r0)
   bool paired = false, in_paired = false;
   bf16 *x, *mid, *y, *yraw, *sub;
+  bf16* kvx_bnd = nullptr;    // SWA boundary-only AG buffer: [4][256][kHead] (1 MiB)
+  float* carry_ag = nullptr;  // local compressor_emit carry AG buffer: [4][32][kHead] (256 KiB)
   bf16 *p2_x = nullptr, *p2_mid = nullptr, *p2_y = nullptr, *p2_sh_sub = nullptr;
   int* p2_topk = nullptr;
   int32_t* p2_tok_h = nullptr;
@@ -132,6 +134,16 @@ struct Prefill {
   int e_pos0[kEngramSets] = {-1, -1, -1, -1}, e_n[kEngramSets] = {};
   int e_last = 1;  // the set of the chunk enqueued last: next lookup goes to the other set/bank
   std::vector<uint32_t> ids[kEngramSets];
+  // Wave C: per-KV-slot monotonic tracking for immutable prior-chunk superblock bounds cache (prefill_index.cu).
+  struct IdxSbTrack {
+    const uint8_t* ik_k = nullptr;
+    const uint8_t* ik_sc = nullptr;
+    int end_pos = -1;
+    uint64_t hist_sig = 0;
+    uint64_t tag = 0;
+  };
+  IdxSbTrack idx_sb_track[kKvSlots]{};
+  uint64_t idx_sb_next_tag = 1;
   PLayer pl[kLayers];
 };
 

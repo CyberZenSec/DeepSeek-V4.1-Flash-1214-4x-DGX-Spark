@@ -133,6 +133,7 @@
 #include "server/golden.h"
 #include "server/memwatch.h"
 #include "server/serve.h"
+#include "weights/page_sort.h"
 #include "weights/loader.h"
 
 namespace {
@@ -683,8 +684,14 @@ int main(int argc, char** argv) {
     return true;
   };
   lo.group = [](const dsw::DeviceTensor& t) { return model::Model::weight_group(t.name); };
+  lo.sort_pages = true;
+  lo.keep_sorted = true;
   const dsw::LoadStats ls = wf.load(lo);
-  std::printf("rank %d: %.2f GiB of weights in %.1f s (%.2f GB/s)\n", a.rank, ls.bytes / 1073741824.0, ls.seconds, ls.gbps);
+  std::printf("rank %d: %.2f GiB of weights in %.1f s (%.2f GB/s)", a.rank, ls.bytes / 1073741824.0, ls.seconds,
+              ls.gbps);
+  if (ls.mem_gbps[0] > 0 || ls.mem_gbps[1] > 0)
+    std::printf(" [page_kinds read: half0=%.1f half1=%.1f GB/s]", ls.mem_gbps[0], ls.mem_gbps[1]);
+  std::printf("\n");
   m.bind(wf, ring);
   if (ring2) m.bind_ring2(*ring2);
   // --draft-weights: another drafter's mtp.* (same shapes and formats) from its own rank file; embed and head
@@ -728,12 +735,18 @@ int main(int argc, char** argv) {
   // modes that prefill through it with --big); every rank's free device memory afterwards goes to
   // rank 0's log
   if (a.mode == "serve" || (a.big && a.mode != "prefill" && a.mode != "bench")) {
-    const uint64_t mine = m.prefill_init(ring);
+    (void)m.prefill_init(ring);
+    if (!dsw::sorted_finish()) die("rank %d: GB10 page-kind sort release failed", a.rank);
+    size_t free_b = 0, total_b = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    const uint64_t mine = free_b;
     uint64_t all[4];
     ring.allgather_host(&mine, all, sizeof mine);
     if (a.rank == 0)
       std::printf("free device memory after the prefill buffers, ranks 0-3: %.2f %.2f %.2f %.2f GiB\n",
                   all[0] / 1073741824.0, all[1] / 1073741824.0, all[2] / 1073741824.0, all[3] / 1073741824.0);
+  } else {
+    if (!dsw::sorted_finish()) die("rank %d: GB10 page-kind sort release failed", a.rank);
   }
   // 6. serve: nothing takes device memory after startup (DESIGN.md's hardening list: CUDA takes only free
   // pages, and the page cache grows into them). The spec step's graphs of every context bucket first, then

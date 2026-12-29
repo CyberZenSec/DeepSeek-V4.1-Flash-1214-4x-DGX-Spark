@@ -2103,9 +2103,10 @@ class Server {
     // PR #21: allow adaptive chunking when all image spans are already covered by the restored KV prefix (!clear_imgs).
     const bool adapt = gaps_on && il.rows > 0 && il.rows < o_.prefill_rows && !clear_imgs;
     const int max_chunk =
-        (!clear_imgs && ced && !(h.flags & fe::kFlagLoop)) ? m_.prefill_paired_rows() : o_.prefill_rows;
+        (ced && !(h.flags & fe::kFlagLoop)) ? m_.prefill_paired_rows() : o_.prefill_rows;
     // Cold paired prefill ramp-up (DSGB10_PF_RAMP0=4096): start with a smaller Chunk 0 so Layer 1
     // NVMe Engram stall is 4x shorter and overlaps with async prefill_lookup for the 16K Pair 1.
+    // Only split when rem > max_chunk (i.e. at least one full paired chunk follows Chunk 0).
     static const int ramp0 = [] {
       const char* e = std::getenv("DSGB10_PF_RAMP0");
       return e ? std::atoi(e) : 0;
@@ -2114,7 +2115,7 @@ class Server {
       const int rem = n - tail - at;
       if (rem <= 0) return n - at;
       if (!adapt || !can_gap()) {
-        if (at == q && ramp0 >= 1024 && max_chunk > o_.prefill_rows && rem > o_.prefill_rows)
+        if (at == q && ramp0 >= 1024 && max_chunk > o_.prefill_rows && rem > max_chunk)
           return std::min(ramp0, rem);
         return std::min(max_chunk, rem);
       }
@@ -2191,7 +2192,7 @@ class Server {
         c.op = kCmdPrefill;
         c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0) | ((h.flags & fe::kFlagLoop) ? kCmdLoop : 0) | ((h.flags & fe::kFlagAblit) ? kCmdAblit : 0);
         const int rest = n - pos - R;
-        if (!adapt) c.next = rest > o_.small_rows || ((ced || !step_ok) && rest > 0) ? std::min(o_.prefill_rows, rest) : 0;
+        if (!adapt) c.next = rest > o_.small_rows || ((ced || !step_ok) && rest > 0) ? std::min(max_chunk, rest) : 0;
         else if (rest > 0) c.next = step_path(pos + R, chunk_rows(pos + R)) ? 0 : chunk_rows(pos + R);  // the next chunk's
         for (int i = 0; i < c.n_snaps; ++i)
           if (ced && c.snaps[i] < n) S->enc_snaps.push_back(c.snaps[i]);  // the replay covers only one at n
