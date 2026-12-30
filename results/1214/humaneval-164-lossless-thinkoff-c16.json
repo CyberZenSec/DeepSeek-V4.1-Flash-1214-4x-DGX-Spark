@@ -38,7 +38,7 @@
     {
       "task_id": "HumanEval/145",
       "passed": false,
-      "error": "t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-7EwqJ0/tmp2zjlu0gx.py\", line 33, in check\n    assert candidate([1, 11, -1, -11, -12]) == [-1, -11, 1, -12, 11]\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError\n",
+      "error": "  File \"/tmp/eval.py\", line 33, in check\n    assert candidate([1, 11, -1, -11, -12]) == [-1, -11, 1, -12, 11]\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError\n",
       "finish_reason": "stop",
       "completion_tokens": 162
     }
