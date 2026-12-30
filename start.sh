@@ -321,7 +321,6 @@ case "$PROFILE" in
       LOS_CF_MLP="$DATA_DIR/cfmlp_1214_w1g.bin"
     fi
     test -f "$LOS_CF_MLP" || { echo "ERROR: Missing $LOS_CF_MLP"; exit 1; }
-    [ -z "$ENV_NON_BOS_GUARD" ] && NON_BOS_GUARD=0
     ARGS+=(
       "--setenv" "DSGB10_CF_MLP=$LOS_CF_MLP"
       "--setenv" "DSGB10_WIDE=128"

@@ -3491,15 +3491,21 @@ __global__ void __launch_bounds__(64) k_cert_g16_rows(const ops::StepIn* in_d, i
   dsk::LmHeadG16Row r{0ull, 1.0f, forced ? dsk::kG16FlagFallbackAll : 0u, -1, 0};
   if (in_d) {
     const ops::StepSamp& sp = in_d->samp[min(max(in_d->sess[rb], 0), ops::kMaxSess - 1)];
+    const float T = sp.temperature;
+    const bool greedy = !(T > 0.f);
     const bool no_cjk = sp.top_k > 0 && (sp.top_k & ops::kSampNoCjk) != 0;
+    const int top_k = sp.top_k > 0 ? (sp.top_k & (ops::kSampNoCjk - 1)) : 0;
+    const bool trunc = !greedy && (top_k > 0 || sp.top_p < 1.f);
     if (no_cjk) r.flags |= dsk::kG16FlagNoCjk;
-    if (sp.n_top > 0) r.flags |= dsk::kG16FlagFallbackAll;
-    if (sampled && sp.temperature > 0.f) {
+    if (trunc || sp.n_top > 0 || (!greedy && !sampled)) {
+      r.flags |= dsk::kG16FlagFallbackAll;
+    } else if (!greedy) {
       r.flags |= dsk::kG16FlagGumbel;
-      r.invT = 1.f / sp.temperature;
+      r.invT = 1.f / T;
       r.gumbel_base = ops::mix64(sp.seed) ^ ((uint64_t)(uint32_t)in_d->pos[rb] * 0x9E3779B97F4A7C15ull);
     }
-    if (relax_ok && !(r.flags & dsk::kG16FlagGumbel) && in_d->spec == ops::kSpecVerify && !in_d->sbatch && b + 1 < R) {
+    if (relax_ok && !(r.flags & dsk::kG16FlagGumbel) && !(r.flags & dsk::kG16FlagFallbackAll) &&
+        in_d->spec == ops::kSpecVerify && !in_d->sbatch && b + 1 < R) {
       const int d = in_d->tokens[rb + 1];
       if (d >= vocab0 && d < vocab0 + kVocabPart) r.force_vocab_id = d - vocab0;
     }
