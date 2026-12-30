@@ -119,6 +119,7 @@ For strict deterministic reproducibility where every concurrent batch (`c=1..32+
 | **HumanEval-164 (Think ON, `c=16`, `T=0.0`, `effort=high`)** | **`161 / 164` (`98.17%`) @ `292.8 tok/s`** | Highest HumanEval pass@1 (`0` cuts; `NON_BOS_GUARD=0`; matches `balanced` `292.7 tok/s`) · [`humaneval-164-lossless-thinkon-c16.json`](results/1214/humaneval-164-lossless-thinkon-c16.json) |
 | **HumanEval-164 (Think OFF, `c=16`, `T=0.0`, `512` max)** | **`159 / 164` (`96.95%`) @ `321.4 tok/s`** | `95.3%` of `balanced`'s `160/164` run (`337.2 tok/s`; `NON_BOS_GUARD=0`, 1 length cut at `512`) · [`humaneval-164-lossless-thinkoff-c16.json`](results/1214/humaneval-164-lossless-thinkoff-c16.json) |
 | **MATH-500 Level 5 (`134`, `c=16`, `T=0.0`, `effort=high`)** | **`127 / 134` (`94.78%`) strict** · **`131 / 134` (`97.76%`) exact** @ **`331.3 tok/s`** | `0` cuts; `92%` of `balanced` (`360.0 tok/s`); `NON_BOS_GUARD=0` (1 empty-content stop on `precalculus/902`) · [`math500-l5-lossless-c16.json`](results/1214/math500-l5-lossless-c16.json) |
+| **Terminal-Bench 4.1 (`10`-task CPU slice, `0.25×` TO, `2` vCPU)** | **`1 / 10` full** · **`65.7%` macro** · **`264/300` (`88.0%`) micro** | `0` API errors, `98.91%` KV hit (`150.2M` in); 3 near-misses (`vf2` `59/60` failed only `test_speed` on 2-vCPU, `kv` `5/6`, `biped` `2/3` `0.25×` TO) — confirms 10-task throttled `T=1.0` TB4.1 swings `1–5/10` · [`tb4-claude-lossless-f76db7a.json`](results/1214/tb4-claude-lossless-f76db7a.json) |
 
 ---
 
