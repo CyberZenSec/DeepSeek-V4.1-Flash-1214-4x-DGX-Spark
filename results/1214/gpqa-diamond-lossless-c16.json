@@ -1,0 +1,205 @@
+{
+  "benchmark": "GPQA-Diamond (198 PhD MCQs, lossless f76db7a, effort=high, T=0, c=16, streaming)",
+  "profile": "lossless (DSGB10_BATCH_EXACT=1, NON_BOS_GUARD=0)",
+  "passed": 174,
+  "total": 198,
+  "pct": 87.88,
+  "tokens": 859689,
+  "length_cuts": 0,
+  "elapsed_s": 2805.93,
+  "agg_tps": 306.4,
+  "misses": [
+    {
+      "idx": 10,
+      "gold": "B",
+      "pred": "D",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 16414
+    },
+    {
+      "idx": 18,
+      "gold": "D",
+      "pred": "B",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 7178
+    },
+    {
+      "idx": 27,
+      "gold": "A",
+      "pred": "B",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 4597
+    },
+    {
+      "idx": 28,
+      "gold": "C",
+      "pred": null,
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 1526
+    },
+    {
+      "idx": 30,
+      "gold": "B",
+      "pred": "A",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 16555
+    },
+    {
+      "idx": 43,
+      "gold": "B",
+      "pred": "A",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 309
+    },
+    {
+      "idx": 70,
+      "gold": "B",
+      "pred": "C",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 240
+    },
+    {
+      "idx": 83,
+      "gold": "B",
+      "pred": "C",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 883
+    },
+    {
+      "idx": 86,
+      "gold": "D",
+      "pred": "C",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 12395
+    },
+    {
+      "idx": 87,
+      "gold": "C",
+      "pred": "A",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 13407
+    },
+    {
+      "idx": 88,
+      "gold": "C",
+      "pred": "B",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 16414
+    },
+    {
+      "idx": 102,
+      "gold": "B",
+      "pred": "D",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 16414
+    },
+    {
+      "idx": 103,
+      "gold": "D",
+      "pred": "B",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 16414
+    },
+    {
+      "idx": 106,
+      "gold": "C",
+      "pred": "A",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 16414
+    },
+    {
+      "idx": 108,
+      "gold": "B",
+      "pred": "A",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 16414
+    },
+    {
+      "idx": 110,
+      "gold": "D",
+      "pred": "A",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 16414
+    },
+    {
+      "idx": 116,
+      "gold": "A",
+      "pred": "B",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 16414
+    },
+    {
+      "idx": 135,
+      "gold": "C",
+      "pred": "D",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 16501
+    },
+    {
+      "idx": 141,
+      "gold": "C",
+      "pred": null,
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 4085
+    },
+    {
+      "idx": 148,
+      "gold": "B",
+      "pred": null,
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 1562
+    },
+    {
+      "idx": 149,
+      "gold": "A",
+      "pred": "B",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 4230
+    },
+    {
+      "idx": 158,
+      "gold": "A",
+      "pred": "B",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 1699
+    },
+    {
+      "idx": 178,
+      "gold": "B",
+      "pred": null,
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 1548
+    },
+    {
+      "idx": 196,
+      "gold": "D",
+      "pred": "A",
+      "passed": false,
+      "finish_reason": "stop",
+      "completion_tokens": 9140
+    }
+  ]
+}
