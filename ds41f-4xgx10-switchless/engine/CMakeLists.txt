@@ -17,6 +17,7 @@ endif()
 # Block-scaled MMA needs the arch-specific target: compute_121a/sm_121a (see docs/findings.md#tensor-cores).
 set(CMAKE_CUDA_ARCHITECTURES OFF)
 project(dsgb10 LANGUAGES CXX CUDA)
+enable_testing()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

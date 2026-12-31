@@ -471,14 +471,15 @@ impl SessionTable {
                 // The last cut point within the shared text that is a token boundary of the session
                 // and an edge of a special token in the new text.
                 let mut cut = (0, 0); // (byte position, ids before it)
-                for &(a, e) in spans {
-                    if a > shared {
-                        break;
-                    }
-                    for p in [a, e] {
-                        if p <= shared && p > cut.0 {
+                // Spans are ordered and non-overlapping. Search backwards so a
+                // warm turn usually needs just one token-boundary lookup under lock.
+                let eligible = spans.partition_point(|&(a, _)| a <= shared);
+                'search: for &(a, e) in spans[..eligible].iter().rev() {
+                    for p in [e, a] {
+                        if p <= shared && p > 0 {
                             if let Ok(k) = s.ends.binary_search(&p) {
                                 cut = (p, k + 1);
+                                break 'search;
                             }
                         }
                     }
@@ -973,11 +974,40 @@ mod tests {
         let c = "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜></think>";
         let (pc, _) = t.plan(c, &tok, 1);
         assert_eq!(pc.base_session_id, 0);
-        let n = common_prefix(c.as_bytes(), a.as_bytes());
-        assert!(n > 0 && n < MIN_SHARED);
+        // The next role markers share some bytes, but cannot share a partial special token.
+        let n = "<｜begin▁of▁sentence｜>".len();
+        assert_eq!(pc.shared, n);
         let d = pc.describe(c.len());
         assert!(d.starts_with(&format!("session {}, new: the best match, session ", pc.session_id)), "{d}");
         assert!(d.ends_with(&format!(", shares {n} bytes (under 64)")), "{d}");
+    }
+
+    #[test]
+    fn warm_cut_uses_the_last_shared_token_boundary() {
+        let mut table = SessionTable::new(4, 1024);
+        let (sid, _) = table.reserve_fresh();
+        let text = "x".repeat(128);
+        let spans = [(0, 4), (72, 76), (80, 84), (116, 120)];
+        table.commit_prepared(sid, PreparedSession {
+            text: text.clone(),
+            ids: (1..=32).collect(),
+            ends: (1..=32).map(|i| i * 4).collect(),
+            special_spans: spans.to_vec(),
+            prompt_len: text.len(),
+            prompt_ids_len: 32,
+        });
+        for (shared, cut) in [(68, 4), (72, 72), (74, 72), (76, 76), (79, 76), (85, 84), (128, 120)] {
+            let next = format!("{}{}", &text[..shared], "y".repeat(text.len() - shared));
+            let r = table.reserve_plan(&next, &spans);
+            assert_eq!(r.cut, cut);
+            assert_eq!(r.plan.ids, (1..=cut as u32 / 4).collect::<Vec<_>>());
+            assert_eq!(r.shifted_spans, spans.iter().filter(|&&(a, _)| a >= cut)
+                .map(|&(a, e)| (a - cut, e - cut)).collect::<Vec<_>>());
+            table.unplan(r.plan.session_id);
+        }
+        // A new marker can start inside a cached plain token. Fall back to the previous marker.
+        let r = table.reserve_plan(&text, &[(0, 4), (72, 76), (79, 84)]);
+        assert_eq!(r.cut, 76);
     }
 
     #[test]

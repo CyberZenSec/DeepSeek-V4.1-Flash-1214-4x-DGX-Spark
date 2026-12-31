@@ -42,6 +42,7 @@ namespace srv {
 
 struct CopyKnobs {
   int on = 0, rows = 16, shared = 16, match = 8, n0 = 15, reset = 0, mode = 0, enter = 16, exit = 24, log = 0, backoff = 1;
+  bool prediction_pairs = false;
   int mintok = 0;
   int sw = 0, delta = 0, self = 0, sam = 0;  // copy drafts (+ Wave 2 self-gen + Wave 1E/2/4C O(1) 3-anchor SAM)
   static int env(const char* k, int d) {
@@ -56,6 +57,7 @@ struct CopyKnobs {
       // DSGB10_COPY_SHARED=0: no copy window in a step that holds two or more requests (a copy adds rows to the
       // shared step, and DSGB10_OEA's re-routing then couples the other requests' experts to them: their texts change)
       c.shared = env("DSGB10_COPY_SHARED", c.rows);
+      c.prediction_pairs = env("DSGB10_COPY_PREDICTION_PAIRS", 0) != 0;
       if (c.shared != 0) c.shared = std::max(2, c.shared);
       c.match = std::max(1, env("DSGB10_COPY_MATCH", 8));
       c.n0 = std::max(1, env("DSGB10_COPY_N0", 15));
@@ -195,10 +197,11 @@ class CopySam {
 
   void extend(const int32_t* c, int n) {
     if (n <= n_) return;
-    if (n - n_ > 64) {
-      const size_t want_st = (size_t)n * 2 + 16;
-      if (st_.capacity() < want_st) st_.reserve(want_st);
-    }
+    // Each new token adds at most one state and one clone. Reuse the spare
+    // states from the last reserve instead of moving the prompt on every turn.
+    const size_t added = n - n_;
+    if (added > 64 && st_.capacity() - st_.size() < 2 * added)
+      st_.reserve((size_t)n * 2 + 16);
     for (int pos = n_; pos < n; ++pos) {
       const int32_t tok = c[pos];
       if (tok < 0) {

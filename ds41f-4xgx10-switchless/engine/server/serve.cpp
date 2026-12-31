@@ -495,6 +495,15 @@ struct BatchPrefillOpts {
   int wait_probe_ms = 0, wait_gap_ms = 0, wait_max_ms = 0;
   bool warm = true, packed = true, packed_only = false, accept = true;
   int max_len = 1024, min_tok = 384;
+
+  // Opt in to crossing the first periodic snapshot only for packed prompts.
+  // Solo prompts retain the normal snapshot interval. Packed prompts save
+  // their end window, but a fork before it may have to re-prefill the prefix.
+  bool cold_fits(int n, int snap_every, int capacity) const {
+    if (n > max_tok) return false;
+    return n < snap_every || (packed && max_len > snap_every && n <= max_len &&
+                              n <= capacity && n <= 2LL * snap_every);
+  }
 };
 
 const BatchPrefillOpts& batch_prefill_opts() {
@@ -504,7 +513,7 @@ const BatchPrefillOpts& batch_prefill_opts() {
       std::sscanf(e, "%d,%d", &x.max_tok, &x.min_n);
       if (x.min_n < 2) x.min_n = 2;
       if (x.max_tok > 0)
-        std::printf("serve: DSGB10_BATCH_PREFILL=%d,%d (batch >=%d short prompts <=%d tok via kCmdBatchTf)\n",
+        std::printf("serve: DSGB10_BATCH_PREFILL=%d,%d (batch >=%d prompts <=%d new tokens)\n",
                     x.max_tok, x.min_n, x.min_n, x.max_tok);
     }
     if (const char* e = getenv("DSGB10_BATCH_PREFILL_WAIT_MS"); e && *e) {
@@ -674,7 +683,7 @@ class Server {
     // Skip coalescing sleep immediately for requests try_batch_start unconditionally rejects.
     const int rf_n = (int)rf.prompt.size();
     if (rf_n < 1 || rf_n >= o_.max_ctx || !rf.spans.empty() || (rf.h.flags & fe::kFlagLoop) || Io::cancelled(rf)) return;
-    bool coal_ok = rf_n <= bp.max_tok && rf_n < o_.snap_every;
+    bool coal_ok = bp.cold_fits(rf_n, o_.snap_every, m_.prefill_cap());
     const Session* s0 = find(rf.h.session_id);
     if (!s0 && rf.h.base_session_id) s0 = find(rf.h.base_session_id);
     if (s0) {
@@ -1429,7 +1438,7 @@ class Server {
             pl = choose(*ex, src_live, p, n);
             const int new_len = n - pl.q;
             const bool ced_ok = o_.ced && bp_packed && new_len >= kReplay && new_len <= bp_max_len;
-            const bool cold_ok = (pl.how == kCold) && n <= max_tok && n < o_.snap_every;
+            const bool cold_ok = pl.how == kCold && bpo.cold_fits(n, o_.snap_every, m_.prefill_cap());
             if (cold_ok) {
               pl = Plan{0, kCold, -1};
               src_id = h.session_id;
@@ -1467,9 +1476,7 @@ class Server {
               }
             }
           }
-          if (ok && !warm_fork) {
-            if (n > max_tok || n >= o_.snap_every) ok = false;
-          }
+          if (ok && !warm_fork && !bpo.cold_fits(n, o_.snap_every, m_.prefill_cap())) ok = false;
           if (ok) {
             s = pick_free(need, cu, csp, cv);
             if (s < 0) ok = false;
@@ -1825,14 +1832,14 @@ class Server {
       }
       // Save prompt-end window snapshot (matching go()) so multi-turn follow-ups that drop reasoning
       // hit kSnap at `n` instead of restarting cold after a batched prefill.
-      if (((bp_accept && m_.spec_batch_entries() >= 2) || !m_.spec()) && n >= 128 &&
-          n % o_.snap_every != 0 && n != sk->pe_snap) {
+      if (((bp_accept && m_.spec_batch_entries() >= 2) || !m_.spec()) && n >= 128 && n != sk->pe_snap) {
         Cmd sc{};
         sc.op = kCmdState;
         sc.slot = e[k].slot;
         if (sk->pe_snap >= 0) sc.ops[sc.n_ops++] = {kStDropSnap, sk->h, sk->pe_snap, 0};
         sc.ops[sc.n_ops++] = {kStSnap, sk->h, n, 0};
-        sk->pe_snap = n;
+        // A regular boundary is retained by keep_snap, not replaced next turn.
+        sk->pe_snap = n % o_.snap_every ? n : -1;
         issue(sc);
       }
       if (stop_id(f, tok0[k])) {

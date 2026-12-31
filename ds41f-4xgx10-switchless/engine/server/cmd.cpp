@@ -865,7 +865,11 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   // copy drafts (server/copy.h): each entry's copy state (src[k], off: none), its rows in the newest step laid out
   // (run_rows: the one running), the steps launched (the windows' turn when more entries copy than a step has windows)
   const CopyKnobs& kn = CopyKnobs::get();
-  const bool copy = kn.on && m.spec_copy();
+  // For lossless predicted edits, leave ordinary and mixed batches alone. All
+  // ranks have the same per-slot predictions before the first verify step.
+  const bool pairs_only = n > 1 && kn.prediction_pairs;
+  const bool copy = kn.on && m.spec_copy() &&
+                    (!pairs_only || (n == 2 && !g_pred[e[0].slot].empty() && !g_pred[e[1].slot].empty()));
   std::vector<CopySrc> own;
   std::vector<CopySrc*> src(n, nullptr);
   std::vector<int> run_rows(n, 1);
@@ -1057,7 +1061,9 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     // copy drafts: a window for each entry whose reply repeats a source (at most kCopyWin a step, in turns). Its
     // first token is the entry's last real one (nx's, at nx.pos0); then what the source predicts after it: the rows
     // of the step running (run_rows: all may be accepted) and this step's drafts.
-    if (copy && !given && (S == 1 || kn.shared > 0)) {  // DSGB10_COPY_SHARED=0 keeps shared steps as they are
+    // Once a pair drops to one live entry, avoid switching to the larger
+    // solo window inside a multi-entry graph. A fresh solo run uses it as usual.
+    if (copy && !given && (pairs_only ? S == 2 && kn.shared > 0 : S == 1 || kn.shared > 0)) {
       int cand[model::ops::kMaxSess], nc = 0;
       for (int j = 0; j < n; ++j) {
         const int k = (j + n_launch) % n;

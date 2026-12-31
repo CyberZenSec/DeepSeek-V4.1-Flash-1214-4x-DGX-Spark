@@ -21,6 +21,10 @@ Built first and foremost on **Patrick Moorhead's [`Picom-code/pico-dgx-ds4`](htt
 
 ---
 
+## Concurrent prompts and predicted edits
+
+On the four-Spark ring, **balanced** cut mean time to first token from 1,106 to 794 ms across 32 cold requests at eight clients. **Lossless** increased combined output throughput by 22–25% for two simultaneous Python file edits using the OpenAI `prediction` field. These gains apply to the measured workloads. See [configuration, trade-offs and reproduction steps](docs/RECIPE-1214.md#concurrent-prompts-and-edits-2026-12-31) and [measurements](results/1214/prefill-and-edit-bursts.json).
+
 ## Measured Results (`PROFILE=balanced`)
 
 All numbers below were measured directly on our live 4× DGX Spark ring running `DeepSeek-V4.1-Flash-1214` with the default **`PROFILE=balanced`** configuration (`DEC_FP4=0`, `WIDE_FP4=0`, `OEA=4,12,9`, `THINK_OEA=4,12`, `FQ_RENORM=0`, `CERT=2`, exact-FP8 `--spec-row-ms`, `--top-p 0.95`, `SLOTS=64`, `KV_UNITS=144`, `SESSION_GIB=14`, `MAX_CTX=1048576`).

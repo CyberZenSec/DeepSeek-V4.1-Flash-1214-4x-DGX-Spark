@@ -1,0 +1,44 @@
+// Host only: g++ -std=c++17 -O3 tests/copy_sam_test.cpp -o /tmp/copy_test && /tmp/copy_test
+#undef NDEBUG
+#include "../copy.h"
+
+#include <cassert>
+#include <cstdio>
+#include <random>
+
+// Extending a cached prompt must give the same matches and draft windows as a fresh build.
+int main() {
+  setenv("DSGB10_COPY_SAM", "1", 1);
+  setenv("DSGB10_COPY_SELF", "1", 1);
+  std::mt19937 rng(1214);
+  std::vector<int32_t> prompt(32768);
+  for (int i = 0; i < (int)prompt.size(); ++i)
+    prompt[i] = i % 503 == 0 ? -1 : (i > 256 && i % 41 < 19 ? prompt[i - 251] : int(rng() % 512));
+
+  srv::CopyCorpus cached;
+  for (int n : {4096, 4160, 4225, 4737, 5249, 16384, 32768, 8192, 8704}) {
+    cached.set(prompt.data(), n);
+    srv::CopyCorpus fresh;
+    fresh.set(prompt.data(), n);
+    assert(cached.sam.size() == n);
+    for (int i = 0; i < 128; ++i) {
+      const int start = rng() % (n - 128);
+      const int near = rng() % n;
+      int l1, l2;
+      const int p = cached.sam.find(prompt.data() + start, 64, n, &l1, near);
+      const int q = fresh.sam.find(prompt.data() + start, 64, n, &l2, near);
+      assert(p == q && l1 == l2);
+      srv::CopySrc a, b;
+      a.init(&cached, prompt.data(), n, prompt[start], {});
+      b.init(&fresh, prompt.data(), n, prompt[start], {});
+      for (int j = 1; j < 64; ++j) {
+        a.feed(prompt[start + j]);
+        b.feed(prompt[start + j]);
+        int32_t x[64], y[64];
+        const int count = a.window(x, 64);
+        assert(count == b.window(y, 64) && std::equal(x, x + count, y));
+      }
+    }
+  }
+  std::puts("copy_sam_test PASS");
+}

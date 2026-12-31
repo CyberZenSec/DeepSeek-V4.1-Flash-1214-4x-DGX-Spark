@@ -20,12 +20,56 @@ PICO_FRONT_EXTRA="--thinking --effort 25 --max-image-rows 80000 --max-image-rows
 MS_SET="HOST_WFE=7"
 ```
 
-> **Why `PROFILE=balanced` is the default:** Combines exact FP8 low-concurrency decode (`DEC_FP4=0`, `DEC_GATE=0`) and exact FP8 wide (`WIDE_FP4=0`) with gentle **`OEA=4,12,9`** (keeps top-4 experts exact, `THINK_OEA=4,12`, `FQ_RENORM=0`), CUDA 13.5 **`21.0K` raw (`21.8K` adj) tok/s** cold prefill, fused `TOP8=1` + 1-pass `accept_wide` + batch direct `lmhead_g16 (R<=64)` + `AR_FUSE_RS=187`/`MINR=4` + `MOE_REDASYNC=4` + `GATE_SEP=1` + `DRAFT_FP4=79` + packed `BATCH_PREFILL=1024,2` (`MINTOK=8`), exact-FP8 `--spec-row-ms` + `cfmlp_1214_w1g.bin` confidence gate, `--top-p 0.95` default sampling, and **PR #37 Engram `iowq_affinity`** (which cut `c=8..32` TTFT by **3.6–4.4×**). Delivers **`60/60` (`100.0%`) AIME 25+26**, **`182/198` (`91.92%`) GPQA-Diamond**, **`160/164` (`97.56%`) HumanEval-164 at `c=16`** (**`403.0 tok/s`** refreshed), **`130/134` (`97.01%` strict / `133/134` `99.25%` exact) MATH-500 Level 5 at `c=16` (`360.0 tok/s`, `0/134` length cuts)**, and **`90.39%` IFEval (`541`)** while scaling to **`1,361.0 tok/s` at `c=64`**. Set `PROFILE=lossless` for strict `0-ULP` batch-invariant (`c=1 == c=32`) reproducibility (`OEA=off`), or `PROFILE=max-speed` for maximum raw synthetic throughput.
+> **Why `PROFILE=balanced` is the default:** Combines exact FP8 low-concurrency decode (`DEC_FP4=0`, `DEC_GATE=0`) and exact FP8 wide (`WIDE_FP4=0`) with gentle **`OEA=4,12,9`** (keeps top-4 experts exact, `THINK_OEA=4,12`, `FQ_RENORM=0`), CUDA 13.5 **`21.0K` raw (`21.8K` adj) tok/s** cold prefill, fused `TOP8=1` + 1-pass `accept_wide` + batch direct `lmhead_g16 (R<=64)` + `AR_FUSE_RS=187`/`MINR=4` + `MOE_REDASYNC=4` + `GATE_SEP=1` + `DRAFT_FP4=79` + packed `BATCH_PREFILL=2048,2` (`MAXLEN=2048`, `MINTOK=8`), exact-FP8 `--spec-row-ms` + `cfmlp_1214_w1g.bin` confidence gate, `--top-p 0.95` default sampling, and **PR #37 Engram `iowq_affinity`** (which cut `c=8..32` TTFT by **3.6–4.4×**). Delivers **`60/60` (`100.0%`) AIME 25+26**, **`182/198` (`91.92%`) GPQA-Diamond**, **`160/164` (`97.56%`) HumanEval-164 at `c=16`** (**`403.0 tok/s`** refreshed), **`130/134` (`97.01%` strict / `133/134` `99.25%` exact) MATH-500 Level 5 at `c=16` (`360.0 tok/s`, `0/134` length cuts)**, and **`90.39%` IFEval (`541`)** while scaling to **`1,361.0 tok/s` at `c=64`**. Set `PROFILE=lossless` for strict `0-ULP` batch-invariant (`c=1 == c=32`) reproducibility (`OEA=off`), or `PROFILE=max-speed` for maximum raw synthetic throughput.
 
 ### Model, Quantization & Memory Footprint
 - **Checkpoint:** `deepseek-ai/DeepSeek-V4.1-Flash-1214` (40 layers, 384 routed MoE experts + 1 shared, top-6 active, 64 attention heads, 4 KV-source layers `[2, 8, 14, 20]` with 2× compression + 128-tok SWA + TopK-512 sparse indexer, 2 Engram layers `[1, 14]`, 3-layer DSpark MTP block drafter, 32-layer Vision encoder).
 - **Quants & Weights (`PROFILE=balanced`):** Native **FP4 MoE** (`32×32` `ue8m0` scales) + **FP8** (`ue8m0`) attention/dense + **BF16** norms/router/LM-head — **`72.38 GiB/rank` (`289.5 GiB` cluster)**, running exact FP8 decode (`DEC_FP4=0`, `DEC_GATE=0`) and exact FP8 wide (`WIDE_FP4=0`), `DRAFT_FP4=79` (100% lossless verify), `CERT=2` bit-exact LM-head, exact-FP8 `--spec-row-ms` (`19.94..44.84`), `--top-p 0.95`, and gentle `OEA=4,12,9` (`FQ_RENORM=0`, `THINK_EXACT=3`, `THINK_OEA=4,12`, inactive at `c≤8`). **Zero solo MoE pruning** and **exact draft verification** at all temperatures.
 - **Context, Dynamic Buddy KV Pool (PR #15), Memory Reclamation (PR #70) & `spark-attic v0.1.9`:** `1,048,576` (**1M**) max context/session (YaRN 16×); **`144` × 64K dynamic buddy KV units = `9.44M` active GPU tokens** (up to **9 concurrent 1M-context sessions**) shared across `64` logical slots + **`14.00 GiB/rank` (`56.0 GiB` cluster, `13.12 GiB/rank` kept between requests, including `+2,044 MiB/rank` / `+8.0 GiB` cluster `spark-attic v0.1.9` CUDA VMM)** + **`32 GiB/rank` (`128 GiB` cluster) persistent NVMe spill**. Enabled by `ScaleCode::raw` + 5-group weight arenas freeing **`+4.5+ GiB/rank`** (`4.03 GiB` MoE scales/router/mHC + `0.44 GiB` gathered attention + `75 MiB` head + lazy VMM Engram + shared `rope_plain`), verified live with **`11.6–13.5 GiB/rank` idle `MemAvailable`** (`14.6–17.1 GiB/rank` at `KV_UNITS=112` / `SESSION_GIB=12`) and `125` kept sessions (`2.09M` positions / `4.72 GiB`) restored in `25.2 ms`.
+
+## Concurrent prompts and edits (2026-12-31)
+
+Balanced can process up to 2,048 new text tokens per request in a packed batch. Rebuild the engine and frontend before using the updated launcher. Solo requests keep the normal snapshot interval. Packed medium prompts save their end state and skip the interior snapshot, so a later edit inside the prompt may require replaying more tokens. Image and loop requests retain their existing paths.
+
+On four Sparks, eight simultaneous cold requests with 1,148 or 1,578 input tokens and a 32-token reply cap gave the following means over four bursts (32 requests, same prompts and seeds).
+
+| Balanced, eight clients | Previous | Initial trial | Installed |
+| --- | ---: | ---: | ---: |
+| Time to first token | 1,106 ms | 625 ms | 794 ms |
+| Slowest first token in each burst | 2,166 ms | 802 ms | 1,009 ms |
+| Time until all streams finished | 2,589 ms | 1,325 ms | 1,523 ms |
+
+The installed version cut first-token latency by 28% on the matched prompts. On another 48 fresh prompts it averaged 630 ms. Warm follow-ups adding 1,100 words averaged 574 ms, down from 1,053 ms in a separate baseline run with different seeds. Follow-ups reused the cache on both sides of the 2,048-token limit. These timings describe short simultaneous requests.
+
+Balanced reroutes experts based on batch composition. In the initial trial 16 of 32 greedy prefixes matched the previous schedule byte for byte. In the installed run 14 of 32 matched. All 32 independent ticket lookups passed on each updated build. The historical decode rates below were measured separately.
+
+Lossless keeps its packed-only 512-token limit. Trying the larger balanced limit on lossless changed four of 40 outputs and 36 of 40 top-three log-probability traces against serial references.
+
+Lossless now allows two simultaneous requests that both supply a nonempty OpenAI `prediction` to share up to 16 verification rows (`DSGB10_COPY_SHARED=16`, `DSGB10_COPY_PREDICTION_PAIRS=1`). Each token still passes through the model. This requires the updated engine, which implements the restriction to pairs. The wider 64-row experiment changed token probabilities, so it was discarded. Ordinary and mixed batches, larger groups and solo requests keep their previous copy policy.
+
+The edit benchmark changes one timeout value near the top of each distinct Python routing table. It sends the old source as the prediction. Rates include prefill and use the sum of completion tokens divided by the sum of burst wall times, three bursts per case.
+
+| Lossless predicted edits | Previous | Updated | Mean time for both files |
+| --- | ---: | ---: | ---: |
+| Two clients, 32 routes per file | 232.8 tok/s | 284.3 tok/s | 3.221 → 2.638 s |
+| Two clients, 64 routes per file | 235.7 tok/s | 294.2 tok/s | 6.170 → 4.942 s |
+
+All 12 paired files matched the intended edit and the baseline response bytes. The four-client control was essentially unchanged at 312.8 vs 312.0 tok/s. The 12 longer scored edits (24, 48 or 96 routes) matched the stock batch's top-three scores and text for all 240 generated tokens per request. The mixed control paired one predicted edit with one regular generation. Across all scored tests, 76 of 76 responses matched the reference text and top-three log probabilities for 6,176 tokens. For ordinary eight-client bursts, all 72 unscored outputs matched. The tests cover these prompts and schedules only.
+
+Both profiles also reuse spare capacity when extending the copy index and search backwards for the latest reusable tokenizer boundary while holding the session lock. The end-to-end measurements include these changes.
+
+See [burst measurements](../results/1214/prefill-and-edit-bursts.json) and [the benchmark](../tools/bench/prefill_burst.py). To repeat the comparison, use an idle endpoint on rank 0, start each version with a fresh engine cache, and use the same seeds for matched cold prompts. Use a fresh seed range for each multi-turn run. Discard runs marked `clean=false`.
+
+```bash
+B=tools/bench/prefill_burst.py
+python3 "$B" --clients 8 --sizes 1120,1550 --tokens 32 --rounds 2 --seed 4001
+python3 "$B" --clients 8 --sizes 1120,1550 --tokens 32 --rounds 3 --seed 9401 --warm 1100
+python3 "$B" --clients 8 --sizes 650,1060,1450,1950 --tokens 20 --rounds 1 --seed 7171 --recall
+python3 "$B" --edit --clients 2 --sizes 32 --tokens 512 --seed 6920
+python3 "$B" --edit --clients 2 --sizes 64 --tokens 850 --seed 7801
+python3 "$B" --edit --clients 2 --sizes 24,48,96 --tokens 240 --rounds 2 --seed 7701 --logprobs
+python3 "$B" --mixed --clients 2 --sizes 32 --tokens 96 --seed 8101 --logprobs
+```
 
 ## Live Concurrency Decode Scaling (`c=1` → `c=64`)
 

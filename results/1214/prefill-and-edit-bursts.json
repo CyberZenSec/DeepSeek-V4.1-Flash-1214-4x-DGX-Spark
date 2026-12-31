@@ -1,0 +1,316 @@
+{
+  "date": "2026-12-31",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "hardware": "4 DGX Spark, TP4, switchless",
+  "baseline": "768681b",
+  "source": "tools/bench/prefill_burst.py",
+  "method": "Greedy, thinking disabled, streaming. Milliseconds from submission. last_first_ms is the slowest first token in each burst, last_ms the slowest completion. Aggregate output tokens per second = sum of usage completion tokens / sum of last_ms in seconds. Same seeds on fresh engines for paired cold requests. Multi-turn tests used different seeds between builds. Each run required clean endpoint counters and expected cache use.",
+  "balanced": {
+    "matched_cold_c8": {
+      "before": {
+        "summary": {
+          "cold": {"bursts": 4, "mean_first_ms": 1105.72, "last_first_ms": 2165.57, "last_ms": 2588.97}
+        },
+        "runs": [
+          {"seed": 4001, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1081.0, "last_ms": 2555.07, "last_first_ms": 2114.67, "prompt_tokens": [1148], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 4001, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1150.47, "last_ms": 2579.22, "last_first_ms": 2249.68, "prompt_tokens": [1578], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 4002, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1051.23, "last_ms": 2499.66, "last_first_ms": 2049.98, "prompt_tokens": [1148], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 4002, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1140.2, "last_ms": 2721.92, "last_first_ms": 2247.93, "prompt_tokens": [1578], "cached_tokens": [0], "output_tokens": 256}
+        ]
+      },
+      "after": {
+        "summary": {
+          "cold": {"bursts": 4, "mean_first_ms": 624.56, "last_first_ms": 802.25, "last_ms": 1324.82}
+        },
+        "runs": [
+          {"seed": 4001, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 577.75, "last_ms": 1195.98, "last_first_ms": 714.82, "prompt_tokens": [1148], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 4001, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 669.36, "last_ms": 1433.49, "last_first_ms": 893.49, "prompt_tokens": [1578], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 4002, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 575.46, "last_ms": 1183.14, "last_first_ms": 712.26, "prompt_tokens": [1148], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 4002, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 675.67, "last_ms": 1486.66, "last_first_ms": 888.42, "prompt_tokens": [1578], "cached_tokens": [0], "output_tokens": 256}
+        ]
+      },
+      "parity": {"requests": 32, "same_output": 16}
+    },
+    "installed_c8": {
+      "summary": {
+        "cold": {"bursts": 4, "mean_first_ms": 794.18, "last_first_ms": 1008.5, "last_ms": 1522.83}
+      },
+      "runs": [
+        {"seed": 4001, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 824.46, "last_ms": 1498.7, "last_first_ms": 984.83, "prompt_tokens": [1148], "cached_tokens": [0]},
+        {"seed": 4001, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 850.05, "last_ms": 1646.16, "last_first_ms": 1138.43, "prompt_tokens": [1578], "cached_tokens": [0]},
+        {"seed": 4002, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 702.17, "last_ms": 1322.53, "last_first_ms": 852.39, "prompt_tokens": [1148], "cached_tokens": [0]},
+        {"seed": 4002, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 800.03, "last_ms": 1623.91, "last_first_ms": 1058.33, "prompt_tokens": [1578], "cached_tokens": [0]}
+      ]
+    },
+    "installed_parity": {"requests": 32, "same_output": 14},
+    "installed_fresh_c8": {
+      "summary": {
+        "cold": {"bursts": 6, "mean_first_ms": 629.61, "last_first_ms": 810.07, "last_ms": 1374.18},
+        "warm": {"bursts": 6, "mean_first_ms": 574.19, "last_first_ms": 713.58, "last_ms": 1218.62}
+      },
+      "runs": [
+        {"seed": 9401, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 598.35, "last_ms": 1257.88, "last_first_ms": 744.59, "prompt_tokens": [1148], "cached_tokens": [0]},
+        {"seed": 9401, "words": 1120, "clients": 8, "turn": 1, "clean": true, "mean_first_ms": 583.33, "last_ms": 1104.04, "last_first_ms": 719.07, "prompt_tokens": [2308], "cached_tokens": [1180]},
+        {"seed": 9401, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 706.26, "last_ms": 1540.44, "last_first_ms": 925.95, "prompt_tokens": [1578], "cached_tokens": [0]},
+        {"seed": 9401, "words": 1550, "clients": 8, "turn": 1, "clean": true, "mean_first_ms": 569.33, "last_ms": 1323.24, "last_first_ms": 716.52, "prompt_tokens": [2738], "cached_tokens": [1610]},
+        {"seed": 9402, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 597.39, "last_ms": 1312.25, "last_first_ms": 734.53, "prompt_tokens": [1148], "cached_tokens": [0]},
+        {"seed": 9402, "words": 1120, "clients": 8, "turn": 1, "clean": true, "mean_first_ms": 606.15, "last_ms": 1183.05, "last_first_ms": 742.44, "prompt_tokens": [2308], "cached_tokens": [1180]},
+        {"seed": 9402, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 657.73, "last_ms": 1538.55, "last_first_ms": 886.88, "prompt_tokens": [1578], "cached_tokens": [0]},
+        {"seed": 9402, "words": 1550, "clients": 8, "turn": 1, "clean": true, "mean_first_ms": 553.93, "last_ms": 1385.78, "last_first_ms": 689.35, "prompt_tokens": [2738], "cached_tokens": [1610]},
+        {"seed": 9403, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 569.44, "last_ms": 1195.17, "last_first_ms": 704.27, "prompt_tokens": [1148], "cached_tokens": [0]},
+        {"seed": 9403, "words": 1120, "clients": 8, "turn": 1, "clean": true, "mean_first_ms": 576.03, "last_ms": 1205.35, "last_first_ms": 723.3, "prompt_tokens": [2308], "cached_tokens": [1180]},
+        {"seed": 9403, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 648.5, "last_ms": 1400.77, "last_first_ms": 864.19, "prompt_tokens": [1578], "cached_tokens": [0]},
+        {"seed": 9403, "words": 1550, "clients": 8, "turn": 1, "clean": true, "mean_first_ms": 556.4, "last_ms": 1110.29, "last_first_ms": 690.81, "prompt_tokens": [2738], "cached_tokens": [1610]}
+      ]
+    },
+    "boundary_c4": {
+      "summary": {
+        "cold": {"bursts": 4, "mean_first_ms": 563.39, "last_first_ms": 675.65, "last_ms": 1010.61},
+        "warm": {"bursts": 4, "mean_first_ms": 180.13, "last_first_ms": 180.28, "last_ms": 520.56}
+      },
+      "runs": [
+        {"seed": 9101, "words": 997, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 388.25, "last_ms": 749.15, "last_first_ms": 388.38, "prompt_tokens": [1024], "cached_tokens": [0]},
+        {"seed": 9101, "words": 997, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 172.42, "last_ms": 428.13, "last_first_ms": 172.47, "prompt_tokens": [1155], "cached_tokens": [1048]},
+        {"seed": 9101, "words": 2019, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 630.87, "last_ms": 957.87, "last_first_ms": 630.99, "prompt_tokens": [2047], "cached_tokens": [0]},
+        {"seed": 9101, "words": 2019, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 201.94, "last_ms": 632.83, "last_first_ms": 202.14, "prompt_tokens": [2178], "cached_tokens": [2071]},
+        {"seed": 9101, "words": 2020, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 617.02, "last_ms": 1005.32, "last_first_ms": 617.13, "prompt_tokens": [2048], "cached_tokens": [0]},
+        {"seed": 9101, "words": 2020, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 174.35, "last_ms": 605.12, "last_first_ms": 174.5, "prompt_tokens": [2179], "cached_tokens": [2072]},
+        {"seed": 9101, "words": 2021, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 617.42, "last_ms": 1330.1, "last_first_ms": 1066.12, "prompt_tokens": [2049], "cached_tokens": [0]},
+        {"seed": 9101, "words": 2021, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 171.82, "last_ms": 416.14, "last_first_ms": 172.02, "prompt_tokens": [2180], "cached_tokens": [2073]}
+      ]
+    },
+    "fresh_seeds_c8": {
+      "before": {
+        "summary": {
+          "cold": {"bursts": 4, "mean_first_ms": 1105.72, "last_first_ms": 2165.57, "last_ms": 2588.97},
+          "warm": {"bursts": 4, "mean_first_ms": 1052.55, "last_first_ms": 2077.48, "last_ms": 2432.11}
+        },
+        "runs": [
+          {"seed": 4001, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1081.0, "last_ms": 2555.07, "last_first_ms": 2114.67, "prompt_tokens": [1148], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 4001, "words": 1120, "clients": 8, "turn": 1, "clean": true, "mean_first_ms": 1081.7, "last_ms": 2493.75, "last_first_ms": 2155.77, "prompt_tokens": [2308], "cached_tokens": [1180], "output_tokens": 256},
+          {"seed": 4001, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1150.47, "last_ms": 2579.22, "last_first_ms": 2249.68, "prompt_tokens": [1578], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 4001, "words": 1550, "clients": 8, "turn": 1, "clean": true, "mean_first_ms": 1044.58, "last_ms": 2384.22, "last_first_ms": 2046.25, "prompt_tokens": [2738], "cached_tokens": [1610], "output_tokens": 256},
+          {"seed": 4002, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1051.23, "last_ms": 2499.66, "last_first_ms": 2049.98, "prompt_tokens": [1148], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 4002, "words": 1120, "clients": 8, "turn": 1, "clean": true, "mean_first_ms": 1064.66, "last_ms": 2487.6, "last_first_ms": 2094.44, "prompt_tokens": [2308], "cached_tokens": [1180], "output_tokens": 256},
+          {"seed": 4002, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1140.2, "last_ms": 2721.92, "last_first_ms": 2247.93, "prompt_tokens": [1578], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 4002, "words": 1550, "clients": 8, "turn": 1, "clean": true, "mean_first_ms": 1019.25, "last_ms": 2362.87, "last_first_ms": 2013.46, "prompt_tokens": [2738], "cached_tokens": [1610], "output_tokens": 256}
+        ]
+      },
+      "after": {
+        "summary": {
+          "cold": {"bursts": 6, "mean_first_ms": 749.89, "last_first_ms": 952.55, "last_ms": 1526.36},
+          "warm": {"bursts": 6, "mean_first_ms": 619.2, "last_first_ms": 762.88, "last_ms": 1216.22}
+        },
+        "runs": [
+          {"seed": 4101, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 807.43, "last_ms": 1492.41, "last_first_ms": 963.08, "prompt_tokens": [1148], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 4101, "words": 1120, "clients": 8, "turn": 1, "clean": true, "mean_first_ms": 729.8, "last_ms": 1273.28, "last_first_ms": 891.03, "prompt_tokens": [2308], "cached_tokens": [1180], "output_tokens": 256},
+          {"seed": 4101, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 844.39, "last_ms": 1708.98, "last_first_ms": 1110.53, "prompt_tokens": [1578], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 4101, "words": 1550, "clients": 8, "turn": 1, "clean": true, "mean_first_ms": 568.56, "last_ms": 1179.41, "last_first_ms": 712.49, "prompt_tokens": [2738], "cached_tokens": [1610], "output_tokens": 256},
+          {"seed": 4102, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 699.52, "last_ms": 1517.63, "last_first_ms": 853.52, "prompt_tokens": [1148], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 4102, "words": 1120, "clients": 8, "turn": 1, "clean": true, "mean_first_ms": 660.16, "last_ms": 1363.74, "last_first_ms": 807.16, "prompt_tokens": [2308], "cached_tokens": [1180], "output_tokens": 256},
+          {"seed": 4102, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 757.57, "last_ms": 1585.35, "last_first_ms": 1004.24, "prompt_tokens": [1578], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 4102, "words": 1550, "clients": 8, "turn": 1, "clean": true, "mean_first_ms": 578.74, "last_ms": 1110.17, "last_first_ms": 712.1, "prompt_tokens": [2738], "cached_tokens": [1610], "output_tokens": 256},
+          {"seed": 4103, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 657.91, "last_ms": 1347.03, "last_first_ms": 808.19, "prompt_tokens": [1148], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 4103, "words": 1120, "clients": 8, "turn": 1, "clean": true, "mean_first_ms": 627.52, "last_ms": 1269.45, "last_first_ms": 767.54, "prompt_tokens": [2308], "cached_tokens": [1180], "output_tokens": 256},
+          {"seed": 4103, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 732.51, "last_ms": 1506.76, "last_first_ms": 975.76, "prompt_tokens": [1578], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 4103, "words": 1550, "clients": 8, "turn": 1, "clean": true, "mean_first_ms": 550.4, "last_ms": 1101.28, "last_first_ms": 686.94, "prompt_tokens": [2738], "cached_tokens": [1610], "output_tokens": 256}
+        ]
+      }
+    },
+    "fresh_seeds_c4": {
+      "before": {
+        "summary": {
+          "cold": {"bursts": 9, "mean_first_ms": 503.05, "last_first_ms": 798.17, "last_ms": 1441.27},
+          "warm": {"bursts": 9, "mean_first_ms": 518.33, "last_first_ms": 916.71, "last_ms": 1495.93}
+        },
+        "runs": [
+          {"seed": 1214, "words": 680, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 347.37, "last_ms": 966.19, "last_first_ms": 347.86, "prompt_tokens": [707], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1214, "words": 680, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 578.85, "last_ms": 1548.21, "last_first_ms": 998.21, "prompt_tokens": [2033], "cached_tokens": [755], "output_tokens": 192},
+          {"seed": 1214, "words": 1400, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 587.74, "last_ms": 1711.83, "last_first_ms": 1018.61, "prompt_tokens": [1428], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1214, "words": 1400, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 493.05, "last_ms": 1457.43, "last_first_ms": 883.61, "prompt_tokens": [2754], "cached_tokens": [1476], "output_tokens": 192},
+          {"seed": 1214, "words": 1900, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 655.36, "last_ms": 1793.57, "last_first_ms": 1138.15, "prompt_tokens": [1928], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1214, "words": 1900, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 486.35, "last_ms": 1452.6, "last_first_ms": 874.46, "prompt_tokens": [3254], "cached_tokens": [1976], "output_tokens": 192},
+          {"seed": 1215, "words": 680, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 320.22, "last_ms": 1018.36, "last_first_ms": 320.29, "prompt_tokens": [707], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1215, "words": 680, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 550.89, "last_ms": 1573.07, "last_first_ms": 968.35, "prompt_tokens": [2033], "cached_tokens": [755], "output_tokens": 192},
+          {"seed": 1215, "words": 1400, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 553.81, "last_ms": 1584.21, "last_first_ms": 981.45, "prompt_tokens": [1428], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1215, "words": 1400, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 511.28, "last_ms": 1524.28, "last_first_ms": 901.91, "prompt_tokens": [2754], "cached_tokens": [1476], "output_tokens": 192},
+          {"seed": 1215, "words": 1900, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 619.19, "last_ms": 1777.01, "last_first_ms": 1080.05, "prompt_tokens": [1928], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1215, "words": 1900, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 506.18, "last_ms": 1446.96, "last_first_ms": 897.34, "prompt_tokens": [3254], "cached_tokens": [1976], "output_tokens": 192},
+          {"seed": 1216, "words": 680, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 312.95, "last_ms": 925.28, "last_first_ms": 313.14, "prompt_tokens": [707], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1216, "words": 680, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 547.25, "last_ms": 1492.96, "last_first_ms": 955.56, "prompt_tokens": [2033], "cached_tokens": [755], "output_tokens": 192},
+          {"seed": 1216, "words": 1400, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 539.25, "last_ms": 1530.48, "last_first_ms": 948.1, "prompt_tokens": [1428], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1216, "words": 1400, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 493.37, "last_ms": 1437.61, "last_first_ms": 888.16, "prompt_tokens": [2754], "cached_tokens": [1476], "output_tokens": 192},
+          {"seed": 1216, "words": 1900, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 591.57, "last_ms": 1664.54, "last_first_ms": 1035.89, "prompt_tokens": [1928], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1216, "words": 1900, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 497.72, "last_ms": 1530.29, "last_first_ms": 882.81, "prompt_tokens": [3254], "cached_tokens": [1976], "output_tokens": 192}
+        ]
+      },
+      "after": {
+        "summary": {
+          "cold": {"bursts": 9, "mean_first_ms": 420.82, "last_first_ms": 421.05, "last_ms": 1127.33},
+          "warm": {"bursts": 9, "mean_first_ms": 391.5, "last_first_ms": 391.77, "last_ms": 1048.8}
+        },
+        "runs": [
+          {"seed": 1314, "words": 680, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 288.29, "last_ms": 1025.76, "last_first_ms": 288.44, "prompt_tokens": [707], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1314, "words": 680, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 406.97, "last_ms": 1239.95, "last_first_ms": 407.25, "prompt_tokens": [2033], "cached_tokens": [755], "output_tokens": 192},
+          {"seed": 1314, "words": 1400, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 445.5, "last_ms": 1135.07, "last_first_ms": 445.65, "prompt_tokens": [1428], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1314, "words": 1400, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 384.33, "last_ms": 1030.99, "last_first_ms": 384.71, "prompt_tokens": [2754], "cached_tokens": [1476], "output_tokens": 192},
+          {"seed": 1314, "words": 1900, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 539.11, "last_ms": 1275.09, "last_first_ms": 539.49, "prompt_tokens": [1928], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1314, "words": 1900, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 375.54, "last_ms": 996.83, "last_first_ms": 375.8, "prompt_tokens": [3254], "cached_tokens": [1976], "output_tokens": 192},
+          {"seed": 1315, "words": 680, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 282.4, "last_ms": 1025.56, "last_first_ms": 282.64, "prompt_tokens": [707], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1315, "words": 680, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 416.06, "last_ms": 1045.3, "last_first_ms": 416.3, "prompt_tokens": [2033], "cached_tokens": [755], "output_tokens": 192},
+          {"seed": 1315, "words": 1400, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 426.94, "last_ms": 1169.3, "last_first_ms": 426.99, "prompt_tokens": [1428], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1315, "words": 1400, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 370.75, "last_ms": 976.72, "last_first_ms": 370.91, "prompt_tokens": [2754], "cached_tokens": [1476], "output_tokens": 192},
+          {"seed": 1315, "words": 1900, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 550.38, "last_ms": 1305.79, "last_first_ms": 550.63, "prompt_tokens": [1928], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1315, "words": 1900, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 395.82, "last_ms": 1166.27, "last_first_ms": 396.06, "prompt_tokens": [3254], "cached_tokens": [1976], "output_tokens": 192},
+          {"seed": 1316, "words": 680, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 280.49, "last_ms": 919.6, "last_first_ms": 280.92, "prompt_tokens": [707], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1316, "words": 680, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 401.06, "last_ms": 920.86, "last_first_ms": 401.41, "prompt_tokens": [2033], "cached_tokens": [755], "output_tokens": 192},
+          {"seed": 1316, "words": 1400, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 447.65, "last_ms": 1134.22, "last_first_ms": 447.86, "prompt_tokens": [1428], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1316, "words": 1400, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 382.07, "last_ms": 1037.62, "last_first_ms": 382.47, "prompt_tokens": [2754], "cached_tokens": [1476], "output_tokens": 192},
+          {"seed": 1316, "words": 1900, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 526.63, "last_ms": 1155.59, "last_first_ms": 526.81, "prompt_tokens": [1928], "cached_tokens": [0], "output_tokens": 192},
+          {"seed": 1316, "words": 1900, "clients": 4, "turn": 1, "clean": true, "mean_first_ms": 390.92, "last_ms": 1024.67, "last_first_ms": 391.02, "prompt_tokens": [3254], "cached_tokens": [1976], "output_tokens": 192}
+        ]
+      }
+    },
+    "ticket_retrieval": [32, 32]
+  },
+  "lossless": {
+    "predicted_edits": {
+      "two_32_rows": {
+        "parity": {"requests": 6, "same_output": 6},
+        "before": {
+          "summary": {"mean_wall_ms": 3221.36, "aggregate_tps": 232.82},
+          "runs": [
+            {"seed": 6920, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 230.5, "last_ms": 3084.51, "prompt_tokens": [408], "cached_tokens": [0], "output_tokens": 750, "rows": 32, "exact_edits": 2},
+            {"seed": 6921, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 240.79, "last_ms": 3172.15, "prompt_tokens": [408], "cached_tokens": [0], "output_tokens": 750, "rows": 32, "exact_edits": 2},
+            {"seed": 6922, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 242.97, "last_ms": 3407.42, "prompt_tokens": [408], "cached_tokens": [0], "output_tokens": 750, "rows": 32, "exact_edits": 2}
+          ]
+        },
+        "after": {
+          "summary": {"mean_wall_ms": 2638.33, "aggregate_tps": 284.27},
+          "runs": [
+            {"seed": 6920, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 243.66, "last_ms": 2658.39, "prompt_tokens": [408], "cached_tokens": [0], "output_tokens": 750, "rows": 32, "exact_edits": 2},
+            {"seed": 6921, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 225.08, "last_ms": 2596.57, "prompt_tokens": [408], "cached_tokens": [0], "output_tokens": 750, "rows": 32, "exact_edits": 2},
+            {"seed": 6922, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 228.95, "last_ms": 2660.03, "prompt_tokens": [408], "cached_tokens": [0], "output_tokens": 750, "rows": 32, "exact_edits": 2}
+          ]
+        }
+      },
+      "four_32_rows": {
+        "parity": {"requests": 12, "same_output": 12},
+        "before": {
+          "summary": {"mean_wall_ms": 4795.34, "aggregate_tps": 312.8},
+          "runs": [
+            {"seed": 6940, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 333.56, "last_ms": 4746.28, "prompt_tokens": [408], "cached_tokens": [0], "output_tokens": 1500, "rows": 32, "exact_edits": 4},
+            {"seed": 6941, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 355.0, "last_ms": 4839.13, "prompt_tokens": [408], "cached_tokens": [0], "output_tokens": 1500, "rows": 32, "exact_edits": 4},
+            {"seed": 6942, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 326.09, "last_ms": 4800.62, "prompt_tokens": [408], "cached_tokens": [0], "output_tokens": 1500, "rows": 32, "exact_edits": 4}
+          ]
+        },
+        "after": {
+          "summary": {"mean_wall_ms": 4807.0, "aggregate_tps": 312.04},
+          "runs": [
+            {"seed": 6940, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 330.67, "last_ms": 4770.0, "prompt_tokens": [408], "cached_tokens": [0], "output_tokens": 1500, "rows": 32, "exact_edits": 4},
+            {"seed": 6941, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 339.66, "last_ms": 4807.54, "prompt_tokens": [408], "cached_tokens": [0], "output_tokens": 1500, "rows": 32, "exact_edits": 4},
+            {"seed": 6942, "clients": 4, "turn": 0, "clean": true, "mean_first_ms": 322.68, "last_ms": 4843.46, "prompt_tokens": [408], "cached_tokens": [0], "output_tokens": 1500, "rows": 32, "exact_edits": 4}
+          ]
+        }
+      },
+      "two_64_rows": {
+        "parity": {"requests": 6, "same_output": 6},
+        "before": {
+          "summary": {"mean_wall_ms": 6169.52, "aggregate_tps": 235.67},
+          "runs": [
+            {"seed": 7801, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 302.95, "last_ms": 6083.86, "prompt_tokens": [760], "cached_tokens": [0], "output_tokens": 1454, "rows": 64, "exact_edits": 2},
+            {"seed": 7802, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 321.94, "last_ms": 6183.35, "prompt_tokens": [760], "cached_tokens": [0], "output_tokens": 1454, "rows": 64, "exact_edits": 2},
+            {"seed": 7803, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 321.48, "last_ms": 6241.36, "prompt_tokens": [760], "cached_tokens": [0], "output_tokens": 1454, "rows": 64, "exact_edits": 2}
+          ]
+        },
+        "after": {
+          "summary": {"mean_wall_ms": 4942.4, "aggregate_tps": 294.19},
+          "runs": [
+            {"seed": 7801, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 307.39, "last_ms": 4877.48, "prompt_tokens": [760], "cached_tokens": [0], "output_tokens": 1454, "rows": 64, "exact_edits": 2},
+            {"seed": 7802, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 320.4, "last_ms": 4909.46, "prompt_tokens": [760], "cached_tokens": [0], "output_tokens": 1454, "rows": 64, "exact_edits": 2},
+            {"seed": 7803, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 321.24, "last_ms": 5040.25, "prompt_tokens": [760], "cached_tokens": [0], "output_tokens": 1454, "rows": 64, "exact_edits": 2}
+          ]
+        }
+      },
+      "two_scored_prefixes": {
+        "parity": {"requests": 12, "same_output": 12, "same_scores": 12},
+        "before": {
+          "summary": {"mean_wall_ms": 2342.36, "aggregate_tps": 204.92},
+          "runs": [
+            {"seed": 7701, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 209.79, "last_ms": 2160.84, "prompt_tokens": [320], "cached_tokens": [0], "output_tokens": 480, "rows": 24},
+            {"seed": 7701, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 281.19, "last_ms": 2191.93, "prompt_tokens": [584], "cached_tokens": [0], "output_tokens": 480, "rows": 48},
+            {"seed": 7701, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 377.0, "last_ms": 2577.5, "prompt_tokens": [1112], "cached_tokens": [0], "output_tokens": 480, "rows": 96},
+            {"seed": 7702, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 217.4, "last_ms": 2055.91, "prompt_tokens": [320], "cached_tokens": [0], "output_tokens": 480, "rows": 24},
+            {"seed": 7702, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 297.7, "last_ms": 2492.27, "prompt_tokens": [584], "cached_tokens": [0], "output_tokens": 480, "rows": 48},
+            {"seed": 7702, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 361.05, "last_ms": 2575.7, "prompt_tokens": [1112], "cached_tokens": [0], "output_tokens": 480, "rows": 96}
+          ]
+        },
+        "after": {
+          "summary": {"mean_wall_ms": 1878.88, "aggregate_tps": 255.47},
+          "runs": [
+            {"seed": 7701, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 203.24, "last_ms": 1658.51, "prompt_tokens": [320], "cached_tokens": [0], "output_tokens": 480, "rows": 24},
+            {"seed": 7701, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 294.05, "last_ms": 1966.09, "prompt_tokens": [584], "cached_tokens": [0], "output_tokens": 480, "rows": 48},
+            {"seed": 7701, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 357.41, "last_ms": 2090.77, "prompt_tokens": [1112], "cached_tokens": [0], "output_tokens": 480, "rows": 96},
+            {"seed": 7702, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 202.44, "last_ms": 1709.5, "prompt_tokens": [320], "cached_tokens": [0], "output_tokens": 480, "rows": 24},
+            {"seed": 7702, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 295.67, "last_ms": 1889.05, "prompt_tokens": [584], "cached_tokens": [0], "output_tokens": 480, "rows": 48},
+            {"seed": 7702, "clients": 2, "turn": 0, "clean": true, "mean_first_ms": 368.35, "last_ms": 1959.35, "prompt_tokens": [1112], "cached_tokens": [0], "output_tokens": 480, "rows": 96}
+          ]
+        }
+      }
+    },
+    "normal_cold_c8": {
+      "before": {
+        "summary": {
+          "cold": {"bursts": 9, "mean_first_ms": 1216.4, "last_first_ms": 2377.2, "last_ms": 2850.01}
+        },
+        "runs": [
+          {"seed": 6201, "words": 680, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1083.64, "last_ms": 2575.75, "last_first_ms": 2127.97, "prompt_tokens": [707], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 6201, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1217.71, "last_ms": 2830.56, "last_first_ms": 2378.51, "prompt_tokens": [1148], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 6201, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1413.23, "last_ms": 3178.55, "last_first_ms": 2721.65, "prompt_tokens": [1578], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 6202, "words": 680, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1052.4, "last_ms": 2613.08, "last_first_ms": 2108.54, "prompt_tokens": [707], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 6202, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1208.36, "last_ms": 2858.23, "last_first_ms": 2381.29, "prompt_tokens": [1148], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 6202, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1396.2, "last_ms": 3195.1, "last_first_ms": 2668.28, "prompt_tokens": [1578], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 6203, "words": 680, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1026.81, "last_ms": 2484.09, "last_first_ms": 2055.96, "prompt_tokens": [707], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 6203, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1183.06, "last_ms": 2783.68, "last_first_ms": 2305.45, "prompt_tokens": [1148], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 6203, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1366.15, "last_ms": 3131.08, "last_first_ms": 2647.11, "prompt_tokens": [1578], "cached_tokens": [0], "output_tokens": 256}
+        ]
+      },
+      "after": {
+        "summary": {
+          "cold": {"bursts": 9, "mean_first_ms": 1206.94, "last_first_ms": 2358.47, "last_ms": 2818.16}
+        },
+        "runs": [
+          {"seed": 6201, "words": 680, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1055.58, "last_ms": 2514.77, "last_first_ms": 2090.2, "prompt_tokens": [707], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 6201, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1214.54, "last_ms": 2878.25, "last_first_ms": 2387.87, "prompt_tokens": [1148], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 6201, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1370.38, "last_ms": 3102.32, "last_first_ms": 2650.61, "prompt_tokens": [1578], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 6202, "words": 680, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1033.32, "last_ms": 2559.81, "last_first_ms": 2025.98, "prompt_tokens": [707], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 6202, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1201.95, "last_ms": 2750.08, "last_first_ms": 2353.55, "prompt_tokens": [1148], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 6202, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1380.34, "last_ms": 3047.54, "last_first_ms": 2647.14, "prompt_tokens": [1578], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 6203, "words": 680, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1044.94, "last_ms": 2497.98, "last_first_ms": 2058.95, "prompt_tokens": [707], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 6203, "words": 1120, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1194.23, "last_ms": 2838.07, "last_first_ms": 2342.06, "prompt_tokens": [1148], "cached_tokens": [0], "output_tokens": 256},
+          {"seed": 6203, "words": 1550, "clients": 8, "turn": 0, "clean": true, "mean_first_ms": 1367.22, "last_ms": 3174.64, "last_first_ms": 2669.87, "prompt_tokens": [1578], "cached_tokens": [0], "output_tokens": 256}
+        ]
+      },
+      "parity": {"requests": 72, "same_output": 72}
+    },
+    "logprobs": {
+      "lp": {"requests": 20, "same_output": 20, "same_scores": 20, "scored_tokens": 320},
+      "edge": {"requests": 20, "same_output": 20, "same_scores": 20, "scored_tokens": 160},
+      "editlp": {"requests": 8, "same_output": 8, "same_scores": 8, "scored_tokens": 1024},
+      "longlp": {"requests": 12, "same_output": 12, "same_scores": 12, "scored_tokens": 2880},
+      "mix": {"requests": 6, "same_output": 6, "same_scores": 6, "scored_tokens": 576},
+      "p": {"requests": 4, "same_output": 4, "same_scores": 4, "scored_tokens": 384},
+      "q": {"requests": 2, "same_output": 2, "same_scores": 2, "scored_tokens": 320},
+      "r": {"requests": 4, "same_output": 4, "same_scores": 4, "scored_tokens": 512}
+    },
+    "checks": "Top 3 and emitted log probabilities. lp and edge use serial references. editlp and p are four-client predictions, longlp and q are two-client predictions, mix pairs a prediction with a regular prompt, r uses four normal clients. Compared JSON SHA256 hashes including tokens and bytes.",
+    "ticket_retrieval": [32, 32]
+  },
+  "rejected": {
+    "expanded_lossless_prefill": [
+      {"requests": 20, "same_output": 18, "same_scores": 0},
+      {"requests": 20, "same_output": 18, "same_scores": 4}
+    ],
+    "shared_64_rows": {"requests": 8, "same_output": 8, "same_scores": 0}
+  }
+}
