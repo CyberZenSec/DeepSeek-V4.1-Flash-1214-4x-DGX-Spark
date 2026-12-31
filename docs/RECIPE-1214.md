@@ -20,7 +20,7 @@ PICO_FRONT_EXTRA="--thinking --effort 25 --max-image-rows 80000 --max-image-rows
 MS_SET="HOST_WFE=7"
 ```
 
-> **Why `PROFILE=balanced` is the default:** Combines exact FP8 low-concurrency decode (`DEC_FP4=0`, `DEC_GATE=0`) and exact FP8 wide (`WIDE_FP4=0`) with gentle **`OEA=4,12,9`** (keeps top-4 experts exact, `THINK_OEA=4,12`, `FQ_RENORM=0`), Wave 12's **`19.95K tok/s`** cold prefill, exact-FP8 `--spec-row-ms` + `cfmlp_wave12.bin` confidence gate, `--top-p 0.95` default sampling, and **PR #37 Engram `iowq_affinity`** (which cut `c=8..32` TTFT by **3.6–4.4×**). Delivers **`60/60` (`100.0%`) AIME 25+26**, **`182/198` (`91.92%`) GPQA-Diamond**, **`160/164` (`97.56%`) HumanEval-164 at `c=16`** (`337.2 tok/s`), **`130/134` (`97.01%` strict / `133/134` `99.25%` exact) MATH-500 Level 5 at `c=16` (`360.0 tok/s`, `0/134` length cuts)**, and **`90.39%` IFEval (`541`)** while scaling to **`1,332.5 tok/s` at `c=64`**. Set `PROFILE=lossless` for strict `0-ULP` batch-invariant (`c=1 == c=32`) reproducibility (`OEA=off`), or `PROFILE=max-speed` for maximum raw synthetic throughput.
+> **Why `PROFILE=balanced` is the default:** Combines exact FP8 low-concurrency decode (`DEC_FP4=0`, `DEC_GATE=0`) and exact FP8 wide (`WIDE_FP4=0`) with gentle **`OEA=4,12,9`** (keeps top-4 experts exact, `THINK_OEA=4,12`, `FQ_RENORM=0`), CUDA 13.5 **`21.0K` raw (`21.8K` adj) tok/s** cold prefill, fused `TOP8=1` + 1-pass `accept_wide` + batch direct `lmhead_g16 (R<=64)` + `AR_FUSE_RS=187`/`MINR=4` + `MOE_REDASYNC=4` + `GATE_SEP=1` + `DRAFT_FP4=79` + packed `BATCH_PREFILL=1024,2` (`MINTOK=8`), exact-FP8 `--spec-row-ms` + `cfmlp_1214_w1g.bin` confidence gate, `--top-p 0.95` default sampling, and **PR #37 Engram `iowq_affinity`** (which cut `c=8..32` TTFT by **3.6–4.4×**). Delivers **`60/60` (`100.0%`) AIME 25+26**, **`182/198` (`91.92%`) GPQA-Diamond**, **`160/164` (`97.56%`) HumanEval-164 at `c=16`** (**`403.0 tok/s`** refreshed), **`130/134` (`97.01%` strict / `133/134` `99.25%` exact) MATH-500 Level 5 at `c=16` (`360.0 tok/s`, `0/134` length cuts)**, and **`90.39%` IFEval (`541`)** while scaling to **`1,361.0 tok/s` at `c=64`**. Set `PROFILE=lossless` for strict `0-ULP` batch-invariant (`c=1 == c=32`) reproducibility (`OEA=off`), or `PROFILE=max-speed` for maximum raw synthetic throughput.
 
 ### Model, Quantization & Memory Footprint
 - **Checkpoint:** `deepseek-ai/DeepSeek-V4.1-Flash-1214` (40 layers, 384 routed MoE experts + 1 shared, top-6 active, 64 attention heads, 4 KV-source layers `[2, 8, 14, 20]` with 2× compression + 128-tok SWA + TopK-512 sparse indexer, 2 Engram layers `[1, 14]`, 3-layer DSpark MTP block drafter, 32-layer Vision encoder).
@@ -31,34 +31,34 @@ MS_SET="HOST_WFE=7"
 
 ![Decode Scaling c=1 to c=64](assets/02-decode-c1-to-c32.png)
 
-Measured live on the default **`PROFILE=balanced`** stack (`DEC_FP4=0` exact FP8 decode, `WIDE_FP4=0` exact FP8 wide, `OEA=4,12,9`, `FQ_RENORM=0`, PR #37 Engram `iowq_affinity`, `thinking=ON`, `T=0.6`, `effort=low`):
+Measured live on the refreshed CUDA 13.5 **`PROFILE=balanced`** stack (`DEC_FP4=0`, `WIDE_FP4=0`, `OEA=4,12,9`, `FQ_RENORM=0`, `TOP8=1`, `CERT_G16_MAXR=64`, `AR_FUSE_RS=187`/`MINR=4`, `MOE_REDASYNC=4`, `GATE_SEP=1`, `DRAFT_FP4=79`, `BATCH_PREFILL=1024,2` `MINTOK=8`, `--ring-cap 16777216`, PR #37 Engram `iowq_affinity`):
 
-| Concurrency | Aggregate (`PROFILE=balanced`) | Per User | Median TTFT | vs `PROFILE=lossless` |
+| Concurrency | Aggregate (`PROFILE=balanced`) | Per User | Mean / Med TTFT | Notes |
 |---:|---:|---:|---:|---:|
-| **`c=1`** | `104.0–119.0 tok/s` | `108.5–124.7 /u` *(Claude Code: `110–169`, `265` on `COPY=1`)* | `0.153–0.159 s` | `+19%` |
-| **`c=2`** | **`148–155 tok/s`** | `79–81 /u` | `0.34 s` | — |
-| **`c=4`** | `214.6–217.1 tok/s` | `58.9–60.3 /u` | `0.390–0.460 s` | `+22%` |
-| **`c=8`** | `311.8–342.3 tok/s` | `48.7–49.6 /u` | `0.248–0.298 s` | `+37%` (`3.6×` lower TTFT) |
-| **`c=16`** | `486.7–555.0 tok/s` | `35.5–39.5 /u` | `0.392–0.400 s` | `+66%` (`3.9×` lower TTFT) |
-| **`c=32`** | **`663.3–691.2 tok/s`** | **`26.6–27.5 /u`** | **`0.628–0.666 s`** | **`+47%` (`4.4×` lower TTFT)** |
-| **`c=64`** | **`856–870 tok/s`** *(Think OFF `copies 64`: **`1,310–1,332.5 tok/s`**)* | **`15.7–20.8 /u`** | **`0.98 s`** *(OFF: **`24.6–25.0 s` / `32.8K` tok**)* | **`64/64 ok` (`+23.3–25.4%` vs `fba3dc1`)** |
+| **`c=1`** | `94–119 tok/s` *(pk **`114.9`** `T=1.0` prose)* | `94–125 /u` *(Claude Code: `110–169`, `265` on `COPY=1`)* | `0.146–0.159 s` | `T=1.0` prose & `T=0.6` coding |
+| **`c=2`** | **`140–155 tok/s`** *(`144.5` pk `T=1.0` prose)* | `72–81 /u` | **`0.158 s`** | Packed `1024,2` (`-28%` TTFT) |
+| **`c=4`** | **`204–217 tok/s`** *(`206.2` pk `T=1.0` prose)* | `53–60 /u` | **`0.192 s`** | **`2.23×` lower TTFT** vs unpacked |
+| **`c=8`** | **`296–342 tok/s`** | `38–50 /u` | **`0.222 s`** | `T=1.0` prose (`296.4`) → `T=0.6` coding (`342`) |
+| **`c=16`** | **`426–555 tok/s`** *(`432.1` pk `T=1.0` prose)* | `28–40 /u` | **`0.319 s`** | **`403.0 tok/s`** on `HumanEval-164 OFF` (`36.2s`) |
+| **`c=32`** | **`601–691 tok/s`** | `20–28 /u` | **`0.468 s`** | `600.8` `T=1.0` prose → `691` `T=0.6` coding |
+| **`c=64`** | **`855.5–870 tok/s`** *(Think OFF `copies 64`: **`1,361.0 tok/s`**)* | **`14.1–21.3 /u`** | **`0.660 s`** *(OFF: **`24.1 s` / `32.8K` tok**)* | **`64/64 ok` (`+28.0%` vs `fba3dc1`, `-33%` TTFT)** |
 
-Single-user & idle `bench.py` (live default `./start.sh`, `0-ULP` lossless) modes: **`164.3 tok/s`** `c=1` code median (`169.5–172.7` peak, `+6.5%`), **`88.7–91.7 tok/s`** `c=1` chat median (`99.9–107.1` peak, `+5.7–9.3%`, `R=1` step `16.33–17.00 ms`), **`530.3–543.3 tok/s`** `distinct 16` (`+6.2–8.8%` vs `fba3dc1`, `+13.1%` vs `37b342b`), **`962.5–976.1 tok/s`** `copies 32` (`+9.6–11.1%`), **`1,310.1–1,332.5 tok/s`** `copies 64` (`+23.3–25.4%`), **`491.2 tok/s`** solo 64-row CopySam (`M=64`, `41.75` accepted/step on `k_moe_down_rg_compact64`), **`169.7+ tok/s`** Fast Non-Thinking Chat (`thinking=false`).
+Single-user & idle `bench.py` (refreshed CUDA 13.5 `PROFILE=balanced`, `0-ULP` decode/draft upgrades): **`163.2–164.3 tok/s`** `c=1` code median (new peak **`174.3`**), **`90.1 tok/s`** `c=1` chat median (peak **`107.1`**), **`537.5–543.3 tok/s`** `distinct 16`, **`960.6–976.1 tok/s`** `copies 32`, **`1,361.0 tok/s`** `copies 64` (new record, `24.1 s` wall), **`491.2 tok/s`** solo 64-row CopySam (`M=64`, `41.75` accepted/step on `k_moe_down_rg_compact64`).
 
 ## Long-Context Prefill (`16K` → `735K`), Cold/Warm Vision & Dynamic Buddy KV Pool
 
 ![Long-Context Prefill 16K to 735K & KV Cache](assets/03-prefill-256k-kv-cache.png)
 
-Measured live on default `./start.sh` (0% cache hit on cold runs; pure `0-ULP` lossless Wave C/D/E kernels):
+Measured live on refreshed CUDA 13.5 `PROFILE=balanced` (0% cache hit on cold runs):
 
 | Target Context / Workload | Cold / Warm Mode | Latency / TTFT | Verified Speed |
 |---:|---|---:|---:|
-| **`~16K` text** | Cold (`0%` cache) | **`~1.05 s`** | **`15,250 tok/s`** L0–19 (`+0.7%`) |
-| **`~64K` text** | Cold (`0%` cache) | **`~3.28 s`** | **`19,620 tok/s`** L0–19 (`+3.6%`) |
+| **`~16K` (`17,267` tok)** | Cold (`0%` cache) | **`0.972–1.002 s`** | **`17,231–17,759` raw / `19,714–20,192` adj tok/s** |
+| **`~64K` (`71,456` tok)** | Cold (`0%` cache) | **`3.400–3.426 s`** | **`20,857–21,013` raw / `21,595–21,824` adj tok/s** |
 | **`~64K + 2 images` (multimodal)** | Cold (`0%` cache, native paired prefill) | **`~3.5 s`** | **`19,374 tok/s`** L0–19 / **`18,955`** eng (`+14.3%` / `+11.8%`) |
-| **`~128K` text** | Cold (`0%` cache) | **`~6.52 s`** | **`19,950 tok/s`** L0–19 / **`19,323–19,430`** TTFT (`+4.5%` / `+11.3%` vs `37b342b`) |
-| **`~128K` Warm (`99.84%` hit)** | Warm (`126,436` cached) | **`0.178 s`** (`0.164s` eng) | **`41× faster` (`711K eff`)** |
-| **`~256K` (`253,175` tok)** | Cold (`37b342b` baseline) | **`14.51 s`** (`14.50s` eng) | **`17,466+ tok/s`** |
+| **`~128K` (`143,885` tok)** | Cold (`0%` cache) | **`6.853–6.913 s`** | **`20,815–20,997` raw / `21,202–21,362` adj tok/s** (`21,365` L0–19) |
+| **`~128K` Warm (`99.91%` hit)** | Warm (`143,758` cached) | **`0.164 s`** (`0.147s` eng) | **`42.1× faster` (`877K eff`)** |
+| **`~256K` (`288,764` tok)** | Cold (`0%` cache) | **`14.021–14.045 s`** | **`20,560–20,595` raw / `20,733–20,782` adj tok/s** (`20,807` L0–19) |
 | **`~390K` Cold / Warm (`99.9997%`)** | Cold / Warm | **`23.170 s` / `0.055 s`** | **`16,829` / `7.06M eff` (`421×`)** |
 | **`~735K` + `32` Images** | Cold (`0%` cache, live) | **`47.32 s`** (`47.24s` eng) | **`15,561+ tok/s`** |
 | **Cold Vision `1× / 10× / 30× 1024×768`** | Cold (compiled `_FastViTBody`, `0` recompiles) | **`129.3 ms` / `130.4 ms/img` / `132.8 ms/img`** | **`58.8×` first / `+80.7–88.9%` cold** |
@@ -73,7 +73,7 @@ Summary of our verified quality & calibration passes on **`37b342b` + `93eddc6`*
   - **AIME 2025 + AIME 2026 (`60`):** **`60/60` (`100.00%`)** — `30/30` + `30/30` (`204.7 tok/s`, `0` misses, `0` cuts)
   - **GPQA-Diamond (`198` PhD MCQs):** **`182/198` (`91.92%`)** (`330.5 tok/s`, `0/198` length cuts)
   - **MATH-500 Level 5 (`134`):** **`130/134` (`97.01%`) strict `math-verify`** · **`133/134` (`99.25%`) exact** (**`360.0 tok/s`**, `0/134` cuts, `NON_BOS_GUARD=1`)
-  - **HumanEval-164 (`164`):** **`160/164` (`97.56%`)** Think ON (`292.7 tok/s`) & Think OFF (`337.2 tok/s`, `NON_BOS_GUARD=1`, first `128/128` = `100%`)
+  - **HumanEval-164 (`164`):** **`160/164` (`97.56%`)** Think ON (`292.7 tok/s`) & Think OFF (**`403.0 tok/s`** refreshed CUDA 13.5 tuned build, `36.15 s` wall, up from `337.2 tok/s`)
   - **IFEval (`541`, official Google Research verifier):** **`90.39%` p-loose / `89.09%` p-strict / `91.01%` i-loose** (`305.6 tok/s`, `0/541` cuts; first `64` prompts: `96.88%` p-strict / `98.02%` i-strict)
   - **`DSGB10_CERT_CHECK=1` (`WIDE_CERT=1`):** **`0 / 7,536` mismatches** vs exact `gemm_bf16x_head` (`max |coarse-exact|/bound = 0.0595`), **`wave12_gate.py` 6/6 PASS** (`0` CJK leaks, `0` DSML leaks).
 - **Exact-FP8 `--spec-row-ms` (`#1b`) + `--top-p 0.95` (`#2`):** Recalibrating `--spec-row-ms` (from `250K+` live `DEC_FP4=0` GPU steps) and switching `dsfront` default `--top-p` from `1.0 → 0.95` lifted live Claude Code agentic decode (`rank.0.log`, `prompt ≥ 10K`) by **`+8.2%`** (`57.0 → 61.7 tok/s`) and `c=1..16` Think ON throughput by `+6%`.

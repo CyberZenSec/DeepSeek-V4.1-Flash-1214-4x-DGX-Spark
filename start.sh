@@ -250,6 +250,7 @@ case "$PROFILE" in
     test -f "$BAL_CF_MLP" || { echo "ERROR: Missing $BAL_CF_MLP"; exit 1; }
     ARGS+=(
       "--setenv" "DSGB10_CF_MLP=$BAL_CF_MLP"
+      "--setenv" "DSGB10_GATE_SEP=1"
       "--setenv" "DSGB10_DEC_FP4=0"
       "--setenv" "DSGB10_DEC_GATE=0"
       "--setenv" "DSGB10_WIDE_FP4=0"
@@ -290,6 +291,7 @@ case "$PROFILE" in
       "--setenv" "DSGB10_PF_FUSE_STRIPS=2"
       "--setenv" "DSGB10_PF_NO_DOUT=1"
       "--setenv" "DSGB10_PF_DOWN16_GCB=5"
+      "--ring-cap" "16777216"
       "--setenv" "DSGB10_PF_RSB=16,8,8"
       "--setenv" "DSGB10_DRAFT1=4"
       "--setenv" "DSGB10_DRAFT_MAXB=7"
@@ -297,7 +299,9 @@ case "$PROFILE" in
       "--setenv" "DSGB10_DRAFT_FP4=79"
       "--setenv" "DSGB10_DRAFT_AR_BULK=32,48"
       "--setenv" "DSGB10_DRAFT_DYN=2"
-      "--setenv" "DSGB10_BATCH_PREFILL_WAIT_MS=2,2,8"
+      "--setenv" "DSGB10_BATCH_PREFILL=1024,2"
+      "--setenv" "DSGB10_BATCH_PREFILL_MINTOK=8"
+      "--setenv" "DSGB10_BATCH_PREFILL_WAIT_MS=4,3,12"
       "--setenv" "DSGB10_CF_TAIL=1,0"
       "--spec-gate" "net"
       "--spec-row-ms" "16.5,19.5,22.4,24.8,27.2,29.5,32.0,35.2"

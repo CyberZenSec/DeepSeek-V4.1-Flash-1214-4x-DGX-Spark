@@ -1,0 +1,20 @@
+{
+  "profile": "balanced (CUDA 13.5, TOP8=1, CERT_G16_MAXR=64, AR_FUSE_RS=187, MOE_REDASYNC=4, GATE_SEP=1, DRAFT_FP4=79, BATCH_PREFILL=1024,2)",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "concurrency": 16,
+  "temperature": 0.0,
+  "thinking": false,
+  "max_tokens": 512,
+  "passed": 160,
+  "total": 164,
+  "pass_at_1_pct": 97.56,
+  "total_completion_tokens": 14568,
+  "total_wall_s": 36.15,
+  "aggregate_tok_s": 403.0,
+  "misses": [
+    "HumanEval/103",
+    "HumanEval/106",
+    "HumanEval/132",
+    "HumanEval/145"
+  ]
+}
