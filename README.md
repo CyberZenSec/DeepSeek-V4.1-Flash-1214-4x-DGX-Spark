@@ -13,29 +13,48 @@
 
 Production recipe for running **[`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)** locally on **4× NVIDIA DGX Spark** (GB10 `sm_121a`, 512 GiB unified memory, TP=4 over a switchless 2×200G ConnectX-7 hairpin ring).
 
-Built first and foremost on **Patrick Moorhead's [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) (Pico v2)** (forked from Andy Shu's [`blaesus/dsgx10`](https://github.com/blaesus/dsgx10)), integrating exact-FP8 decode (`DEC_FP4=0`, `WIDE_FP4=0`), Bonelli Systems Wave 12 & Waves 1E–4 lossless comm/prefill/kernel/CopySam/Engram/frontend upgrades (`0d00e7b` + pre-relicense MIT `bc8e1af` DSML/prefill hardening), `MiaAI-Lab` `v1.4`–`v1.9` & PRs `#70`–`#79` lossless TP=4 kernels, memory reclamation (`+4.5+ GiB/rank`), sparse multi-turn Vision, and frontend vision/video upgrades, `knapcio/ds41-fast` (MIT) pure-lossless GB10 breakthroughs (boot-wide 2 MiB physical page-kind sorting at `250+ GB/s` across all 4 ranks, certified 4-bit two-plane `lmhead_g16` + direct winner path, in-place `DSGB10_DRAFT_VOCAB=1` pruning with 0 MB extra weight RAM, 48-CTA 4-stage `k_moe_up_96x192_pipe`, per-expert `red.async` W1/W3→W2 overlap, `RouterSort4`), plus pure-lossless `0-ULP` decode/prefill/multimodal/Vision upgrades (compiled `_FastViTBody` + persistent Inductor cache cutting cold Vision `+81–88%` to `129–133 ms/img` with 0 recompiles, native multimodal paired prefill + async Engram Half 1 prefetch, DSpark PDL `all_gather`/`argmax2` fusion, lossless `kBF16X` 12-bit router gate, 48-CTA persistent `wq_b+ix`, 2-strip FFN AR overlap for `moe_rows128`, SWA boundary-only + local FP4 compressor AG), `ScratchArena` (`PF_SCRATCH=1`), simultaneous dual-model serving (`1214` + Blackfrost `a4.0`), `200`-image Vision support, and a standalone Anthropic `/v1/messages` bridge (`93eddc6`) for Claude Code.
+Start with **`PROFILE=balanced`** for everyday coding and concurrent requests. Choose **`PROFILE=lossless`** when you need reproducible token scores across batch sizes. Both profiles support long conversations, file rewrites, multimodal input and a standalone Anthropic `/v1/messages` bridge for Claude Code.
 
-> **Deep dive:** [`docs/RECIPE-1214.md`](docs/RECIPE-1214.md) · **Latest verified summary (`37b342b`):** [`results/1214/eval-and-perf-37b342b.json`](results/1214/eval-and-perf-37b342b.json) · **Raw artifacts:** [`results/1214/`](results/1214/)
+[Quick start](#hardware--quick-start) · [Serving profiles](#serving-profiles) · [Full recipe](docs/RECIPE-1214.md) · [Benchmark results](results/1214/)
+
+The engine builds on Patrick Moorhead’s [Pico v2](https://github.com/Picom-code/pico-dgx-ds4), forked from Andy Shu’s [dsgx10](https://github.com/blaesus/dsgx10). See [acknowledgments](#acknowledgments--who-built-what) for the kernel, networking and frontend contributions.
 
 ![DeepSeek-V4.1-Flash-1214 Architecture & Specs](docs/assets/01-overview-specs.png)
 
 ---
 
+## Long-document follow-ups
+
+For prompts of at least 64 KiB, the frontend checks the most recent idle conversation first when looking for a shared prefix. Once the prompt reaches 16,384 tokens, each rank can use its CPU to index repeated text while the GPU processes the prompt. The engine checks every token ID before using the index.
+
+The table shows **median time to finish a two-token answer** over eight follow-ups per document on four Sparks. Each profile is compared with its own previous build (`2f37904`).
+
+| Cached document | Balanced | Lossless |
+| --- | ---: | ---: |
+| Code, 294,945 tokens | 235.2 → 224.9 ms (−4.4%) | 238.0 → 230.8 ms (−3.1%) |
+| Prose, 344,100 tokens | 217.9 → 194.2 ms (−10.9%) | 218.6 → 196.3 ms (−10.2%) |
+
+Most of the savings came **after the first token**. Cold starts varied, and the 57K-token lossless test took 1 ms longer. Across the full comparison, each profile matched its baseline on all 40 responses and all top-three log probabilities for 648 generated tokens.
+
+Both profiles enable `DSGB10_COPY_OVERLAP=16384` by default. The background build can use one extra index in host memory per rank. See the [setup and reproduction steps](docs/RECIPE-1214.md#long-prompts-and-copy-index-preparation-2026-12-31) and [timing summary](results/1214/long-prompt-overlap.json).
+
 ## Concurrent prompts and predicted edits
 
-For two simultaneous Python file rewrites **without a client prediction**, combined throughput rose **73–96% on balanced** and **26–27% on lossless**. The files matched the previous build. Balanced changed the top-three token probabilities on scored rewrites. Lossless preserved every measured score. Ordinary two-client throughput stayed within 1% across the pooled runs. See [paired rewrite tests and warm document latency](docs/RECIPE-1214.md#paired-rewrites-and-long-document-follow-ups-2026-12-31) and [measurements](results/1214/paired-rewrites.json).
+These earlier tests measured separate changes to batching and speculative decoding.
 
-On the four-Spark ring, **balanced** cut mean time to first token from 1,106 to 794 ms across 32 cold requests at eight clients. **Lossless** increased combined output throughput by 22–25% for two simultaneous Python file edits using the OpenAI `prediction` field. These gains apply to the measured workloads. See [configuration, trade-offs and reproduction steps](docs/RECIPE-1214.md#concurrent-prompts-and-edits-2026-12-31) and [measurements](results/1214/prefill-and-edit-bursts.json).
+- For **two simultaneous Python rewrites without `prediction`**, combined throughput rose **73–96% on balanced** and **26–27% on lossless**. Both profiles returned the requested Python files. Balanced changed the top-three log probabilities on all 12 scored rewrite prefixes. Lossless preserved every measured score. Ordinary two-client throughput stayed within 1% in the pooled runs. [Paired rewrite results](results/1214/paired-rewrites.json) · [Test setup](docs/RECIPE-1214.md#paired-rewrites-and-long-document-follow-ups-2026-12-31)
+- Enabling **paired OpenAI `prediction` requests** increased lossless rewrite throughput by 22–25%. In a separate test of 32 cold requests at eight clients, balanced reduced mean time to first token from 1,106 to 794 ms. [Burst results](results/1214/prefill-and-edit-bursts.json) · [Test setup](docs/RECIPE-1214.md#concurrent-prompts-and-edits-2026-12-31)
+- For **long-context speculative decoding**, the recipe keeps the existing `--spec-row-ms` table. A refit based on 8,668 verification steps predicted GPU time more accurately but did not improve solo decode throughput. [Controlled comparison](docs/RECIPE-1214.md#balanced-speculative-verification-cost-test-2026-12-31)
 
 ## Measured Results (`PROFILE=balanced`)
 
-All numbers below were measured directly on our live 4× DGX Spark ring running `DeepSeek-V4.1-Flash-1214` with the default **`PROFILE=balanced`** configuration (`DEC_FP4=0`, `WIDE_FP4=0`, `OEA=4,12,9`, `THINK_OEA=4,12`, `FQ_RENORM=0`, `CERT=2`, exact-FP8 `--spec-row-ms`, `--top-p 0.95`, `SLOTS=64`, `KV_UNITS=144`, `SESSION_GIB=14`, `MAX_CTX=1048576`).
+The following benchmarks come from earlier four-Spark runs. The linked artifacts record the build and workload for each result. See the [evaluation summary for `37b342b`](results/1214/eval-and-perf-37b342b.json) and the [current production settings](docs/RECIPE-1214.md#selected-production-configuration).
 
 ### 1. Quality — AIME 25+26, GPQA-Diamond, MATH-500 L5, HumanEval-164 & IFEval
 
 ![Verified Quality Benchmarks](docs/assets/04-quality-effort-ab.png)
 
-All 5 standardized suites below were measured live on exact-FP8 `PROFILE=balanced` (`DEC_FP4=0`, `WIDE_FP4=0`, `NON_BOS_GUARD=1`, `WIDE_CERT=1`, `0` cluster restarts across 14+ continuous hours; all subsequent engine/kernel changes — `ScaleCode::raw`, `RouterSort4`, `compact64`, boot-wide page-sort, `lmhead_g16` + `cert_direct`, `DRAFT_VOCAB=1`, `kBF16X` gate, persistent `wq_b+ix`, `red.async` MoE, 2-strip `moe_rows128`, `k_moe_up_96x192_pipe`, multimodal paired prefill — are verified **0-ULP / 0-bit exact**):
+The five suites ran on `PROFILE=balanced` with FP8 decode and wide steps, `NON_BOS_GUARD=1` and `WIDE_CERT=1`. The long-document update was checked separately against the previous build using the matched responses and token scores above.
 
 | Benchmark | Setup | Score | Throughput & Notes |
 | :--- | :--- | :---: | :--- |
@@ -51,7 +70,7 @@ All 5 standardized suites below were measured live on exact-FP8 `PROFILE=balance
 
 ![Decode Scaling c=1 to c=64](docs/assets/02-decode-c1-to-c32.png)
 
-Measured across 64 dynamic buddy slots (`SLOTS=64`, `KV_UNITS=144`, CUDA 13.5 `V13.5.79` with `GATE_SEP=1`, `AR_FUSE_RS=187`/`MINR=4`, `MOE_REDASYNC=4`, `CERT_G16_MAXR=64`, `TOP8=1`, `DRAFT_FP4=79`, `BATCH_PREFILL=1024,2`, `MINTOK=8`, `WAIT_MS=4,3,12`, `--ring-cap 16777216`):
+This earlier sweep used 64 dynamic buddy slots (`SLOTS=64`, `KV_UNITS=144`, CUDA 13.5 `V13.5.79` with `GATE_SEP=1`, `AR_FUSE_RS=187`/`MINR=4`, `MOE_REDASYNC=4`, `CERT_G16_MAXR=64`, `TOP8=1`, `DRAFT_FP4=79`, `BATCH_PREFILL=1024,2`, `MINTOK=8`, `WAIT_MS=4,3,12`, `--ring-cap 16777216`):
 
 | Concurrency | Aggregate Decode | Per-User | Mean / Med TTFT | Notes |
 | :---: | :---: | :---: | :---: | :---: |
@@ -84,7 +103,7 @@ Measured across 64 dynamic buddy slots (`SLOTS=64`, `KV_UNITS=144`, CUDA 13.5 `V
 | **Cold Vision `1× / 10× / 30× 1024×768`** | Cold (compiled `_FastViTBody`, 0 recompiles) | **`129.3 ms` / `130.4 ms/img` / `132.8 ms/img`** | **`58.8×`** first-req / **`+80.7–88.9%`** cold |
 | **Warm Vision `1× / 30×` cached** | Sparse prefix / LRU span cache | **`9.6 ms`** (`1×`) / **`142.4 ms`** (`30×`, `0 ms` ViT) | **`25.4×`** warm speedup |
 
-- **KV capacity & memory headroom:** `144` × `64K` dynamic buddy KV units = **`9.44M` active GPU KV tokens** (up to **9 concurrent 1M-context sessions**) shared across **`64` logical slots** (`1,048,576` max context per session) + **`14.00 GiB/rank` (`56.0 GiB` cluster, `13.12 GiB/rank` kept between requests) warm GPU session store** (including **`+2.00 GiB/rank` / `+8.0 GiB` cluster** via `spark-attic v0.1.9` VMM) + **`32 GiB/rank` (`128 GiB` cluster) persistent NVMe spill** — unlocked by `ScaleCode::raw` + 5-group arena reclamation (`+4.5+ GiB/rank` freed) while still preserving **`11.6–13.5 GiB/rank` idle `MemAvailable`** (`14.6–17.1 GiB/rank` at `KV_UNITS=112` / `SESSION_GIB=12`).
+- **KV capacity & memory headroom:** `144` × `64K` dynamic buddy KV units = **`9.44M` active GPU KV tokens** (up to **9 concurrent 1M-context sessions**) shared across **`64` logical slots** (`1,048,576` max context per session) + **`14.00 GiB/rank` (`56.0 GiB` cluster, `13.12 GiB/rank` kept between requests) warm GPU session store** (including **`+2.00 GiB/rank` / `+8.0 GiB` cluster** via `spark-attic v0.1.9` VMM) + **`32 GiB/rank` (`128 GiB` cluster) persistent NVMe spill** — unlocked by `ScaleCode::raw` + 5-group arena reclamation (`+4.5+ GiB/rank` freed) while still preserving **`11.6–13.5 GiB/rank` idle `MemAvailable`** (`14.6–17.1 GiB/rank` at `KV_UNITS=144` / `SESSION_GIB=12`).
 
 ### 4. Live Acceptance Verification
 
@@ -131,13 +150,16 @@ For strict deterministic reproducibility where every concurrent batch (`c=1..32+
 
 ## Serving Profiles
 
-Set `PROFILE` in `.env` (or override per launch: `PROFILE=lossless ./start.sh`):
+Set `PROFILE` in `.env` or override it for one launch with `PROFILE=lossless ./start.sh`.
 
-| Profile | Decode / Wide Precision | Expert Routing (`OEA`) | When to Use |
-| :--- | :--- | :--- | :--- |
-| **`balanced`** *(default)* | Exact FP8 (`DEC_FP4=0`, `WIDE_FP4=0`) | `OEA=4,12,9` · `THINK_OEA=4,12` · `FQ_RENORM=0` | Best quality + speed for daily coding, Claude Code, and `c=1..64` serving |
-| **`lossless`** | Exact FP8 + pure BF16/FP8 prefill (`DSGB10_BATCH_EXACT=1`) | Off | Strict `0-ULP` bit-exact `c=1 == c=32` reproducibility (CUDA 13.5 verified: `166` `c=1` pk, `103` `×1` / `366` `×16` Think ON prose, `409` `d16`, `630` `c32`, `680` `c64`, `15.98K` `16K` / `15.15K` `128K` / `14.88K` `256K` cold, `98.3%` AIME, `98.2%` HumanEval, `91.5%` IFEval) |
-| **`max-speed`** | MXFP4 decode (`DEC_FP4=15`) | `OEA=2,24,9` | Maximum synthetic throughput when exact FP8 is not required |
+| Profile | Decode and routing | When to use it |
+| --- | --- | --- |
+| **`balanced`** (default) | FP8 with adaptive expert routing (`OEA=4,12,9`) | Everyday coding and concurrent serving. Batch composition can affect token scores. |
+| **`lossless`** | FP8, exact batch verification and no expert pruning | Reproducibility checks and workloads that require stable token scores across batch sizes. |
+| [`fast-quality`](docs/FAST-QUALITY.md) | MXFP4 with selective expert pruning and constrained draft acceptance | Testing the Wave 11 speed and quality trade-offs. |
+| **`max-speed`** | MXFP4 with `OEA=2,24,9` | Maximum synthetic throughput when approximate decoding is acceptable. |
+
+The current launcher packs up to 2,048 new text tokens per request on balanced and 512 on lossless. Paired rewrites can use up to 64 shared verification rows on balanced and 16 on lossless.
 
 ---
 
@@ -248,11 +270,11 @@ claude --effort high
 
 | Path | Purpose |
 | :--- | :--- |
-| `.env.example`, `fleet.conf.example` | Cluster, `PROFILE=balanced`, `SLOTS=64` / `KV_UNITS=112`, and 4-Spark ring templates |
+| `.env.example`, `fleet.conf.example` | Cluster, `PROFILE=balanced`, `SLOTS=64` / `KV_UNITS=144`, and 4-Spark ring templates |
 | `build.sh`, `prepare-weights.sh` | Build engine/frontend/hairpin; download, convert (`--official` / `--abliterated`), and distribute shards |
 | `start.sh`, `stop.sh`, `status.sh`, `smoke.sh` | Cluster lifecycle, health/RAM/hairpin status, and live smoke test |
 | `vision-enc.sh`, `vision.Dockerfile` | Multimodal image & video encoder sidecar (`dsgx10-vision:v2`, startup warm-up, 200 images / 80K rows) |
-| `tools/anthropic_bridge.py`, `tools/bench/` | Standalone Anthropic `/v1/messages` bridge for Claude Code and decode/throughput bench scripts |
+| `tools/anthropic_bridge.py`, `tools/bench/` | Claude Code bridge and benchmarks for [long follow-ups](tools/bench/warm_suffix.py), [concurrent requests](tools/bench/prefill_burst.py) and [speculative decoding](tools/bench/spec_row_ab.py) |
 | `networking/` | ConnectX-7 hardware ASIC hairpin kit (`cx7_tx_tag.c`, `generate-hairpin-conf.sh`, `setup-nic-hairpin.sh`) |
 | `ds41f-4xgx10-switchless/` | C++/CUDA/Rust inference engine (`dsgb10_rank`, `dsfront`, `wave12_gate.py`, vision encoder) |
 | `docs/`, `results/1214/` | [`RECIPE-1214.md`](docs/RECIPE-1214.md), [`HAIRPIN.md`](docs/HAIRPIN.md), [`TUNING.md`](docs/TUNING.md), graphics (`docs/assets/`), and raw `1214` benchmark/acceptance artifacts |
