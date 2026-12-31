@@ -1,0 +1,305 @@
+{
+  "date": "2026-12-31",
+  "baseline": "2f37904",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "system": "4 DGX Sparks, switchless TP4, production weights and sampling settings. Greedy, thinking off, streaming, top-three log probabilities.",
+  "method": "Times in ms. Medians of eight warm requests after a cold prime per document. post_first_ms is the median of per-request wall time less first-token time. Cold controls use two requests per type. Candidate runs used isolated frontend tables. See docs/RECIPE-1214.md for scope and reproduction.",
+  "prefix_microbench": {
+    "tokens": 262151,
+    "unit": "median ms per 64 reservations per pass",
+    "order": "before, updated, updated, before",
+    "sessions": {
+      "1": [
+        0.043,
+        0.045,
+        0.043,
+        0.044
+      ],
+      "16": [
+        0.156,
+        0.042,
+        0.042,
+        0.096
+      ],
+      "64": [
+        0.228,
+        0.043,
+        0.043,
+        0.187
+      ]
+    }
+  },
+  "balanced": {
+    "warm": [
+      {
+        "kind": "code",
+        "prompt_tokens": 49185,
+        "cached": 48992,
+        "before": {
+          "first_ms": 162.94,
+          "total_ms": 206.41,
+          "post_first_ms": 43.49
+        },
+        "after": {
+          "first_ms": 162.07,
+          "total_ms": 203.18,
+          "post_first_ms": 40.7
+        },
+        "diff_ms": -3.23
+      },
+      {
+        "kind": "prose",
+        "prompt_tokens": 57380,
+        "cached": 57188,
+        "before": {
+          "first_ms": 126.73,
+          "total_ms": 170.49,
+          "post_first_ms": 44.04
+        },
+        "after": {
+          "first_ms": 125.0,
+          "total_ms": 164.83,
+          "post_first_ms": 39.97
+        },
+        "diff_ms": -5.66
+      },
+      {
+        "kind": "code",
+        "prompt_tokens": 294945,
+        "cached": 294752,
+        "before": {
+          "first_ms": 182.67,
+          "total_ms": 235.19,
+          "post_first_ms": 50.13
+        },
+        "after": {
+          "first_ms": 182.24,
+          "total_ms": 224.88,
+          "post_first_ms": 42.46
+        },
+        "diff_ms": -10.31
+      },
+      {
+        "kind": "prose",
+        "prompt_tokens": 344100,
+        "cached": 343908,
+        "before": {
+          "first_ms": 152.84,
+          "total_ms": 217.86,
+          "post_first_ms": 65.34
+        },
+        "after": {
+          "first_ms": 152.16,
+          "total_ms": 194.15,
+          "post_first_ms": 42.19
+        },
+        "diff_ms": -23.71
+      }
+    ],
+    "controls": {
+      "copy": {
+        "equal": {
+          "digest": 2,
+          "scores": 2,
+          "prompt": 2,
+          "output": 2
+        },
+        "before": {
+          "first_ms": 1313.52,
+          "total_ms": 2050.95,
+          "post_first_ms": 737.43
+        },
+        "after": {
+          "first_ms": 1325.83,
+          "total_ms": 2033.3,
+          "post_first_ms": 707.47
+        },
+        "output_tokens": 320
+      },
+      "prose": {
+        "equal": {
+          "digest": 2,
+          "scores": 2,
+          "prompt": 2,
+          "output": 2
+        },
+        "before": {
+          "first_ms": 858.64,
+          "total_ms": 1981.84,
+          "post_first_ms": 1123.19
+        },
+        "after": {
+          "first_ms": 875.22,
+          "total_ms": 1998.7,
+          "post_first_ms": 1123.48
+        },
+        "output_tokens": 256
+      }
+    },
+    "run_id": 6772,
+    "matching_outputs": 40,
+    "matching_top3_traces": 40,
+    "scored_tokens": 648,
+    "cold_primes": [
+      {
+        "prompt_tokens": 49185,
+        "before_first_ms": 2450.85,
+        "after_first_ms": 2687.75,
+        "repeat_first_ms": 2409.34
+      },
+      {
+        "prompt_tokens": 57380,
+        "before_first_ms": 2604.3,
+        "after_first_ms": 3023.54,
+        "repeat_first_ms": 2599.81
+      },
+      {
+        "prompt_tokens": 294945,
+        "before_first_ms": 14558.0,
+        "after_first_ms": 15839.67,
+        "repeat_first_ms": 14589.43
+      },
+      {
+        "prompt_tokens": 344100,
+        "before_first_ms": 16116.22,
+        "after_first_ms": 16115.4,
+        "repeat_first_ms": 16131.98
+      }
+    ],
+    "repeat_note": "Run 6789, fresh session IDs after the first candidate pass, same document bodies. May benefit from warm storage caches."
+  },
+  "lossless": {
+    "warm": [
+      {
+        "kind": "code",
+        "prompt_tokens": 49185,
+        "cached": 48992,
+        "before": {
+          "first_ms": 164.09,
+          "total_ms": 206.82,
+          "post_first_ms": 40.63
+        },
+        "after": {
+          "first_ms": 163.69,
+          "total_ms": 203.5,
+          "post_first_ms": 40.01
+        },
+        "diff_ms": -3.32
+      },
+      {
+        "kind": "prose",
+        "prompt_tokens": 57380,
+        "cached": 57188,
+        "before": {
+          "first_ms": 126.58,
+          "total_ms": 171.82,
+          "post_first_ms": 43.09
+        },
+        "after": {
+          "first_ms": 130.91,
+          "total_ms": 172.84,
+          "post_first_ms": 41.4
+        },
+        "diff_ms": 1.02
+      },
+      {
+        "kind": "code",
+        "prompt_tokens": 294945,
+        "cached": 294752,
+        "before": {
+          "first_ms": 184.95,
+          "total_ms": 238.03,
+          "post_first_ms": 51.24
+        },
+        "after": {
+          "first_ms": 186.77,
+          "total_ms": 230.76,
+          "post_first_ms": 42.25
+        },
+        "diff_ms": -7.27
+      },
+      {
+        "kind": "prose",
+        "prompt_tokens": 344100,
+        "cached": 343908,
+        "before": {
+          "first_ms": 152.96,
+          "total_ms": 218.62,
+          "post_first_ms": 65.51
+        },
+        "after": {
+          "first_ms": 154.64,
+          "total_ms": 196.25,
+          "post_first_ms": 41.45
+        },
+        "diff_ms": -22.37
+      }
+    ],
+    "controls": {
+      "copy": {
+        "equal": {
+          "digest": 2,
+          "scores": 2,
+          "prompt": 2,
+          "output": 2
+        },
+        "before": {
+          "first_ms": 1722.39,
+          "total_ms": 2211.68,
+          "post_first_ms": 489.29
+        },
+        "after": {
+          "first_ms": 1742.41,
+          "total_ms": 2208.84,
+          "post_first_ms": 466.43
+        },
+        "output_tokens": 320
+      },
+      "prose": {
+        "equal": {
+          "digest": 2,
+          "scores": 2,
+          "prompt": 2,
+          "output": 2
+        },
+        "before": {
+          "first_ms": 1210.51,
+          "total_ms": 2158.58,
+          "post_first_ms": 948.07
+        },
+        "after": {
+          "first_ms": 1225.49,
+          "total_ms": 2155.43,
+          "post_first_ms": 929.94
+        },
+        "output_tokens": 256
+      }
+    },
+    "run_id": 6773,
+    "matching_outputs": 40,
+    "matching_top3_traces": 40,
+    "scored_tokens": 648,
+    "cold_primes": [
+      {
+        "prompt_tokens": 49185,
+        "before_first_ms": 3717.48,
+        "after_first_ms": 3712.13
+      },
+      {
+        "prompt_tokens": 57380,
+        "before_first_ms": 4198.1,
+        "after_first_ms": 4223.34
+      },
+      {
+        "prompt_tokens": 294945,
+        "before_first_ms": 20706.5,
+        "after_first_ms": 20856.92
+      },
+      {
+        "prompt_tokens": 344100,
+        "before_first_ms": 23382.93,
+        "after_first_ms": 23540.58
+      }
+    ]
+  }
+}

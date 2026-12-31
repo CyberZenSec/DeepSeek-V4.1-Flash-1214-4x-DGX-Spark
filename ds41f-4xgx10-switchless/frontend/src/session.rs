@@ -153,6 +153,12 @@ pub struct SessionTable {
 fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     let mut i = 0;
+    // Let the platform compare long common runs in bulk. On a mismatch
+    // keep the same byte-exact search inside the first differing block.
+    const BLOCK: usize = 16384;
+    while i + BLOCK <= n && a[i..i + BLOCK] == b[i..i + BLOCK] {
+        i += BLOCK;
+    }
     while i + 64 <= n && a[i..i + 64] == b[i..i + 64] {
         i += 64;
     }
@@ -419,10 +425,18 @@ impl SessionTable {
     /// non-improving sessions without re-scanning shared system prompts across 224+ concurrent sessions.
     fn best_text_match(&self, text: &[u8], spans: &[(usize, usize)], ablit: bool) -> Option<(u64, usize)> {
         let mut top: Option<(u64, usize, bool, u64)> = None; // (id, shared_bytes, idle, last_used)
-        for (&id, s) in &self.sessions {
-            if !s.img_sigs.is_empty() || s.ablit != ablit || s.text.is_empty() {
-                continue;
-            }
+        let candidates = self.sessions.iter().filter(|(_, s)| {
+            s.img_sigs.is_empty() && s.ablit == ablit && !s.text.is_empty()
+        });
+        // For long documents, establish the strongest tie-break first. Then
+        // older forks that diverge at the same byte fail the O(1) probe.
+        // min_by_key keeps the first entry even when timestamps are equal.
+        let first = if text.len() >= 65536 && self.sessions.len() > 1 {
+            candidates.clone().min_by_key(|(_, s)| std::cmp::Reverse((!s.busy, s.last_used)))
+        } else {
+            None
+        };
+        for (&id, s) in first.into_iter().chain(candidates.filter(|(id, _)| Some(*id) != first.map(|t| t.0))) {
             let sb = s.text.as_bytes();
             let idle = !s.busy;
             if let Some((_, bn, b_idle, b_used)) = top {
@@ -1402,6 +1416,43 @@ mod tests {
         let (id3, shared3) = t.best_text_match(q.as_bytes(), &[], false).expect("must match full prompt");
         assert_eq!(shared3, q.len());
         assert_eq!(id3, 105, "exact match must still prefer idle session over busy session");
+    }
+
+    #[test]
+    fn long_prefix_matches_full_scan_across_blocks_and_ties() {
+        let mut table = SessionTable::new(32, 1 << 22);
+        let query = "a".repeat(90000);
+        for (i, diverge) in [0, 63, 64, 16383, 16384, 16385, 65535, 65536, 65537, 80000, 80000, 89999, 90000]
+            .into_iter().enumerate()
+        {
+            let (id, _) = table.reserve_fresh();
+            let s = table.sessions.get_mut(&id).unwrap();
+            s.text = format!("{}b", &query[..diverge]);
+            assert_eq!(common_prefix(query.as_bytes(), s.text.as_bytes()), diverge);
+            s.last_used = 100 - (i / 2) as u64;
+            s.busy = i % 3 == 0;
+            s.ablit = i % 4 == 0;
+            if i == 11 { s.special_spans.push((65534, 65539)); }
+        }
+        for ablit in [false, true] {
+            for n in [65535, 65536, 65537, 80001, 90000] {
+                let text = &query.as_bytes()[..n];
+                for spans in [&[][..], &[(65534, 65539)][..]] {
+                    if spans.last().is_some_and(|&(_, e)| e > n) { continue; }
+                    let mut best = None;
+                    for (&id, s) in &table.sessions {
+                        if s.ablit != ablit { continue; }
+                        let raw = text.iter().zip(s.text.as_bytes()).take_while(|(x, y)| x == y).count();
+                        let shared = SessionTable::clamp_shared_spans(raw, spans, &s.special_spans);
+                        let key = (shared, !s.busy, s.last_used);
+                        if shared > 0 && best.is_none_or(|(_, prev)| key > prev) {
+                            best = Some((id, key));
+                        }
+                    }
+                    assert_eq!(table.best_text_match(text, spans, ablit), best.map(|(id, (n, _, _))| (id, n)));
+                }
+            }
+        }
     }
 
     #[test]

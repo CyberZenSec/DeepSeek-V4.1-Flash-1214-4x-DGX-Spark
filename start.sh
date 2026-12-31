@@ -302,6 +302,7 @@ case "$PROFILE" in
       # Two explicit predictions or two long matches in the clients' own prompts.
       "--setenv" "DSGB10_COPY_SHARED=64" "--setenv" "DSGB10_COPY_PREDICTION_PAIRS=1"
       "--setenv" "DSGB10_COPY_PROMPT_PAIRS=8192"
+      "--setenv" "DSGB10_COPY_OVERLAP=16384"
       # Pack medium text bursts, preserving the normal snapshot cadence for solo turns.
       "--setenv" "DSGB10_BATCH_PREFILL=2048,2"
       "--setenv" "DSGB10_BATCH_PREFILL_MAXLEN=2048"
@@ -416,6 +417,7 @@ case "$PROFILE" in
       # Keep paired rewrites within narrow decode for exact verification.
       "--setenv" "DSGB10_COPY_SHARED=16" "--setenv" "DSGB10_COPY_PREDICTION_PAIRS=1"
       "--setenv" "DSGB10_COPY_PROMPT_PAIRS=8192"
+      "--setenv" "DSGB10_COPY_OVERLAP=16384"
     )
     ;;
   *)

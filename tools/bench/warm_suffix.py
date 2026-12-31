@@ -31,6 +31,7 @@ def main():
     ap.add_argument("--run", type=int, required=True)
     ap.add_argument("--lines", default="4096,12288")
     ap.add_argument("--rounds", type=int, default=6)
+    ap.add_argument("--logprobs", action="store_true", help="hash top-three log probabilities for parity checks")
     ap.add_argument("--kinds", default="code,prose")
     args = ap.parse_args()
     if not 1000 <= args.run <= 9999 or not 1 <= args.rounds <= 20:
@@ -39,7 +40,8 @@ def main():
     sizes = list(map(int, args.lines.split(",")))
     if not set(kinds) <= {"code", "prose"} or min(sizes) <= 0:
         ap.error("use code or prose and positive sizes")
-    args.tokens, args.logprobs = 12, False
+    # The six-digit ticket is two tokens. Stop before the unscored EOS in parity runs.
+    args.tokens = 2 if args.logprobs else 12
     key = Path(args.key_file).expanduser().read_text().strip()
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + key}
     for lines in sizes:

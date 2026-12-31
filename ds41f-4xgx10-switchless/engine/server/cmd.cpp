@@ -30,6 +30,7 @@ std::vector<double> g_t_wait, g_t_late, g_t_launch;
 
 // ---- copy drafts (server/copy.h) --------------------------------------------------------------------
 namespace {
+CopyPrebuild g_prebuild;
 CopyCorpus g_corpus[model::kMaxSlots];         // each slot's prompt, kept between requests
 std::vector<int32_t> g_pred[model::kMaxSlots];  // each slot's prediction
 // slot's copy state for a run from `token` at pos0: the sequence before it is the model's history of the slot
@@ -37,11 +38,20 @@ std::vector<int32_t> g_pred[model::kMaxSlots];  // each slot's prediction
 bool copy_init(model::Model& m, int slot, int pos0, int32_t token, CopySrc& s) {
   const std::vector<int32_t>& h = m.history(slot);
   if (slot < 0 || slot >= model::kMaxSlots || pos0 < 1 || (int)h.size() < pos0) return false;
-  g_corpus[slot].set(h.data(), pos0);
+  if (!g_prebuild.take(slot, h.data(), pos0, g_corpus[slot])) g_corpus[slot].set(h.data(), pos0);
   s.init(&g_corpus[slot], h.data(), pos0, token, g_pred[slot]);
   return true;
 }
 }  // namespace
+
+void prepare_copy(model::Model& m, const Cmd& c) {
+  static const int minimum = CopyKnobs::env("DSGB10_COPY_OVERLAP", 0);
+  const int n = c.pos0 + c.n;
+  if (!c.spec || minimum <= 0 || n < minimum || !CopyKnobs::get().sam) return;
+  const auto& h = m.history(c.slot);
+  if (h.size() == (size_t)n)
+    g_prebuild.start(c.slot, h.data(), n, g_corpus[c.slot], [] { pin_self(18); });
+}
 
 void set_prediction(int slot, const int32_t* t, int n) {
   if (slot < 0 || slot >= model::kMaxSlots) return;
@@ -1502,6 +1512,7 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       std::vector<int32_t> pr(std::max(0, c.n_pred));  // copy drafts: the request's prediction
       if (c.n_pred > 0) bcast_payload(ring, pr.data(), pr.size() * 4, rank);
       set_prediction(m.slot(), pr.data(), (int)pr.size());
+      prepare_copy(m, c);
     } else if (c.op == kCmdImages) {
       if (c.n <= 0) {
         m.set_images(0, nullptr, nullptr, nullptr);

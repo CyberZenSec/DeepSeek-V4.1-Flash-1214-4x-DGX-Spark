@@ -122,6 +122,9 @@ struct Cmd {
   int32_t guard = 0;  // fq: kCmdDecode: the exact-routing guards as of tokens[0] (Model::guard_seed)
 };
 
+// kCmdTokens uses spec to request an optional host index build after set_tokens.
+void prepare_copy(model::Model& m, const Cmd& c);
+
 // copy drafts: slot s's prediction (the client's `prediction` text as token ids; n = 0: none), kept until the next
 void set_prediction(int slot, const int32_t* t, int n);
 

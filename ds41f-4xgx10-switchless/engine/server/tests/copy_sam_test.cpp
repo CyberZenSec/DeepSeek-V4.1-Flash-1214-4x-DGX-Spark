@@ -2,7 +2,9 @@
 #undef NDEBUG
 #include "../copy.h"
 
+#include <atomic>
 #include <cassert>
+#include <thread>
 #include <cstdio>
 #include <random>
 
@@ -39,9 +41,40 @@ int main() {
   for (int i = 0; i < (int)prompt.size(); ++i)
     prompt[i] = i % 503 == 0 ? -1 : (i > 256 && i % 41 < 19 ? prompt[i - 251] : int(rng() % 512));
 
+  // A fork or cancellation can reuse a slot while an earlier index is
+  // pending. The worker must read its own snapshot and publish only on
+  // a full token match. A second request must not queue or steal the job.
+  static std::atomic<bool> wait{true};
+  srv::CopyPrebuild pending;
+  srv::CopyCorpus staged;
+  assert(pending.start(3, prompt.data(), 16384, staged, [] {
+    while (wait.load()) std::this_thread::yield();
+  }));
+  assert(!pending.start(4, prompt.data(), 16384, staged));
+  assert(!pending.take(4, prompt.data(), 16384, staged));
+  prompt[8191] += 1;
+  wait.store(false);
+  assert(!pending.take(3, prompt.data(), 16384, staged));
+  assert(staged.c.empty());
+  assert(pending.start(3, prompt.data(), 16384, staged));
+  assert(!pending.take(3, prompt.data(), 16383, staged));
+  assert(pending.start(4, prompt.data(), 16384, staged));
+  assert(pending.take(4, prompt.data(), 16384, staged));
+  assert(!pending.take(4, prompt.data(), 16384, staged));
+  assert(!pending.start(4, prompt.data(), 32768, staged));  // append
+  assert(staged.sam.size() == 16384);
+  {
+    srv::CopyPrebuild cancelled;
+    assert(cancelled.start(2, prompt.data(), 32768, srv::CopyCorpus{}));
+  }  // destructor joins before releasing the snapshot
+
   srv::CopyCorpus cached;
   for (int n : {4096, 4160, 4225, 4737, 5249, 16384, 32768, 8192, 8704}) {
-    cached.set(prompt.data(), n);
+    if (pending.start(1, prompt.data(), n, cached)) {
+      assert(pending.take(1, prompt.data(), n, cached));
+    } else {
+      cached.set(prompt.data(), n);
+    }
     srv::CopyCorpus fresh;
     fresh.set(prompt.data(), n);
     assert(cached.sam.size() == n);

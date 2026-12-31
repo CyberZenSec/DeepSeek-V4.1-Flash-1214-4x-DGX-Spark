@@ -30,10 +30,13 @@
 //   DSGB10_COPY_DELTA=1    copy drafts: a request's prompt goes to the other ranks from the first token their history of
 //                          the slot does not hold already (at most 3 before the restart point, as without copy
 //                          drafts), with a hash of what is not sent; 0 (default): from position 0
+//   DSGB10_COPY_OVERLAP=N  prepare a SAM during GPU prefill for prompts of at least N tokens (0: off)
 //   DSGB10_COPY_LOG=1      a line per request on rank 0's stderr
 #pragma once
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <future>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -447,6 +450,54 @@ struct CopyCorpus {
     if (CopyKnobs::get().sam) sam.extend(c.data(), n);
     else ix.extend(c.data(), n);
   }
+};
+
+// One optional index build per rank. Only the command thread calls start/take.
+// The worker owns a snapshot, never a live slot, so it may outlive a cancelled
+// request. A busy worker never queues extra builds behind the current one.
+class CopyPrebuild {
+ public:
+  bool start(int slot, const int32_t* tokens, int n, const CopyCorpus& cached, void (*setup)() = nullptr) {
+    if (n <= 0 || (work_.valid() && work_.wait_for(std::chrono::seconds(0)) != std::future_status::ready))
+      return false;
+    // An append already has an incremental index. Leave that fast path alone.
+    if (!cached.c.empty() && cached.c.size() <= (size_t)n &&
+        std::equal(cached.c.begin(), cached.c.end(), tokens)) return false;
+    slot_ = -1;
+    try {
+      staged_.c.assign(tokens, tokens + n);
+      work_ = std::async(std::launch::async, [this, setup, n] {
+        if (setup) setup();
+        staged_.sam.clear();
+        staged_.sam.extend(staged_.c.data(), n);
+      });
+      slot_ = slot;
+      return true;
+    } catch (const std::system_error&) {
+      return false;  // no thread available
+    } catch (const std::bad_alloc&) {
+      return false;
+    }
+  }
+
+  bool take(int slot, const int32_t* tokens, int n, CopyCorpus& out) {
+    if (slot != slot_ || !work_.valid()) return false;
+    slot_ = -1;
+    try {
+      work_.get();
+    } catch (const std::bad_alloc&) {
+      return false;
+    }
+    // The slot may have been rebound or a slice resumed with different ids.
+    if (staged_.c.size() != (size_t)n || !std::equal(staged_.c.begin(), staged_.c.end(), tokens)) return false;
+    std::swap(out, staged_);
+    return true;
+  }
+
+ private:
+  int slot_ = -1;
+  CopyCorpus staged_;
+  std::future<void> work_;  // destroyed first, joining the worker before staged_
 };
 
 // One request's copy state: its sources (the prompt and, when the client sent one, the prediction), where the copy

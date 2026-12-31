@@ -27,6 +27,41 @@ MS_SET="HOST_WFE=7"
 - **Quants & Weights (`PROFILE=balanced`):** Native **FP4 MoE** (`32×32` `ue8m0` scales) + **FP8** (`ue8m0`) attention/dense + **BF16** norms/router/LM-head — **`72.38 GiB/rank` (`289.5 GiB` cluster)**, running exact FP8 decode (`DEC_FP4=0`, `DEC_GATE=0`) and exact FP8 wide (`WIDE_FP4=0`), `DRAFT_FP4=79` (100% lossless verify), `CERT=2` bit-exact LM-head, exact-FP8 `--spec-row-ms` (`19.94..44.84`), `--top-p 0.95`, and gentle `OEA=4,12,9` (`FQ_RENORM=0`, `THINK_EXACT=3`, `THINK_OEA=4,12`, inactive below nine rows, which multiple drafts can exceed even with two clients). **Zero solo MoE pruning** and **exact draft verification** at all temperatures.
 - **Context, Dynamic Buddy KV Pool (PR #15), Memory Reclamation (PR #70) & `spark-attic v0.1.9`:** `1,048,576` (**1M**) max context/session (YaRN 16×); **`144` × 64K dynamic buddy KV units = `9.44M` active GPU tokens** (up to **9 concurrent 1M-context sessions**) shared across `64` logical slots + **`14.00 GiB/rank` (`56.0 GiB` cluster, `13.12 GiB/rank` kept between requests, including `+2,044 MiB/rank` / `+8.0 GiB` cluster `spark-attic v0.1.9` CUDA VMM)** + **`32 GiB/rank` (`128 GiB` cluster) persistent NVMe spill**. Enabled by `ScaleCode::raw` + 5-group weight arenas freeing **`+4.5+ GiB/rank`** (`4.03 GiB` MoE scales/router/mHC + `0.44 GiB` gathered attention + `75 MiB` head + lazy VMM Engram + shared `rope_plain`), verified live with **`11.6–13.5 GiB/rank` idle `MemAvailable`** (`14.6–17.1 GiB/rank` at `KV_UNITS=112` / `SESSION_GIB=12`) and `125` kept sessions (`2.09M` positions / `4.72 GiB`) restored in `25.2 ms`.
 
+## Long prompts and copy index preparation (2026-12-31)
+
+Balanced and lossless now start building the prompt's copy index while the GPU processes the prompt. Previously, the first decode step waited for that CPU work. The launcher sets `DSGB10_COPY_OVERLAP=16384` on both profiles. Each rank can run one background build using a private token snapshot and CPU 18 on the Spark. This costs up to one extra host index per rank. An append keeps its incremental index. If a worker is busy, the engine can still build an index synchronously. The engine checks the slot, length and every token ID before accepting a prepared index. Sampling, verification windows, routing and the speculative cost table are unchanged. Set `--setenv DSGB10_COPY_OVERLAP=0` via `PICO_EXTRA` to disable overlap.
+
+The frontend compares long common prefixes in 16 KiB blocks. For prompts of at least 64 KiB it tries the most recent idle session first, then checks the remaining candidates for longer matches. A longer match still wins even if busy. In a separate 262,151-token test on rank 0 with 64 branches, median time holding the session table for a reservation fell from 0.187–0.228 ms to 0.043 ms. Single-session measurements stayed within 0.043–0.045 ms. These are component timings.
+
+### Matched four-Spark results
+
+Each test changed the final question eight times after a cold prime. The table gives median client wall time for a two-token reply. The last column measures the interval from receipt of the first token to stream completion, calculated per request before taking the median. Both builds reused the same number of cached tokens. The baseline was `2f37904`. The candidate used an isolated frontend table to prevent restored histories from matching old questions. The short cases include run-to-run noise. A low-priority frontend test build also overlapped part of the lossless trial. These measurements do not establish a sustained decode throughput gain.
+
+| Profile | Document | Prompt tokens | Total ms before → after | After first token, ms before → after |
+| --- | --- | ---: | ---: | ---: |
+| Balanced | Code | 49,185 | 206.4 → 203.2 | 43.5 → 40.7 |
+| Balanced | Prose | 57,380 | 170.5 → 164.8 | 44.0 → 40.0 |
+| Balanced | Code | 294,945 | 235.2 → 224.9 | 50.1 → 42.5 |
+| Balanced | Prose | 344,100 | 217.9 → 194.2 | 65.3 → 42.2 |
+| Lossless | Code | 49,185 | 206.8 → 203.5 | 40.6 → 40.0 |
+| Lossless | Prose | 57,380 | 171.8 → 172.8 | 43.1 → 41.4 |
+| Lossless | Code | 294,945 | 238.0 → 230.8 | 51.2 → 42.2 |
+| Lossless | Prose | 344,100 | 218.6 → 196.3 | 65.5 → 41.5 |
+
+The first balanced cold primes at 49K, 57K and 295K were 9–16% slower than the reference. A second pass with fresh session IDs and zero cached tokens was within 1.7% of the reference at all four sizes. A warm storage cache may help a later pass. The first-token timings do not show a consistent improvement. The lossless 57K warm median increased by 1 ms.
+
+All 40 outputs and top-three log-probability traces per profile matched, covering 648 generated tokens each. This includes four primes, 32 warm lookups, two 160-token file rewrite prefixes and two 128-token code generations. Each updated profile passed 32 independent ticket lookups and the six Wave 12 checks. These checks cover the tested prompts and schedules.
+
+See [measurements](../results/1214/long-prompt-overlap.json). Run the following commands on an idle ring with a fresh engine cache and fresh frontend table per build. Reuse the same run ID across isolated builds, 6772 for balanced and 6773 for lossless. Use the updated benchmark scripts on both builds. Compare `digest`, `scores`, `prompt`, `cached` and `output` for every request.
+
+```bash
+python3 tools/bench/warm_suffix.py --run 6772 --lines 4096,24576 --rounds 8 --logprobs
+python3 tools/bench/prefill_burst.py --clients 1 --edit --no-prediction --sizes 1800 --rounds 2 --tokens 160 --seed 51708 --logprobs
+python3 tools/bench/prefill_burst.py --clients 1 --sizes 17000 --rounds 2 --tokens 128 --seed 51009 --logprobs
+cd ds41f-4xgx10-switchless/frontend
+cargo run --release --example long_prefix -- ~/dsgb10/ckpt-official/tokenizer.json
+```
+
 ## Paired rewrites and long document follow-ups (2026-12-31)
 
 Two greedy requests can now use their own prompts as draft sources without supplying OpenAI `prediction`. Both must start with 24 to 8,192 tokens of history and request at least 48 more tokens each. The engine offers a shared verification step only when each output matches at least 24 consecutive tokens in its own history. Repetition in the new output alone cannot qualify. If either match disappears, the pair returns to ordinary speculation. Each token is still verified. Each client draws drafts only from its own session.

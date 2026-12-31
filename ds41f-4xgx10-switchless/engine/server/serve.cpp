@@ -2091,6 +2091,7 @@ class Server {
       }
       c.n = n - c.pos0;
       c.n_pred = copy_on ? (int)f.rq.pred.size() : 0;
+      c.spec = copy_on && o_.spec && !resume && !(h.flags & fe::kFlagLoop) && h.max_new_tokens > 1;
       if (v.size() > (size_t)kMaxOps) die("serve: %zu state operations for one command", v.size());
       c.n_ops = (int)v.size();
       std::copy(v.begin(), v.end(), c.ops);
@@ -2113,6 +2114,7 @@ class Server {
         if (c.n_pred > 0) bcast_payload(ring_, f.rq.pred.data(), f.rq.pred.size() * 4, 0);
         set_prediction(s, f.rq.pred.data(), c.n_pred);
       }
+      prepare_copy(m_, c);
       if (!f.rq.spans.empty()) images(f.rq, q);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
