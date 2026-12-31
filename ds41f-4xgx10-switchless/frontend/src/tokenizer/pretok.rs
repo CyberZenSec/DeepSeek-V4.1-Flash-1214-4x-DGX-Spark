@@ -234,6 +234,25 @@ mod tests {
     }
 
     #[test]
+    fn plain_cuts_preserve_all_pieces() {
+        let contexts = ["", "π", "a", "𐐀", "💡", "12", "中文", ".", "\n", "\r", "\t", " ", "\u{b}", "\u{301}"];
+        for left in contexts {
+            for mid in ["hello world", "a\n.", "a\n", " \n\n", "a  b", " 😄 ", "abc\r\nX", "12345"] {
+                for right in contexts {
+                    let text = format!("{left}{mid}{right}");
+                    for i in 0..=text.len() {
+                        if super::super::plain_boundary(text.as_bytes(), i) {
+                            let mut split = pieces(&text[..i]);
+                            split.extend(pieces(&text[i..]));
+                            assert_eq!(split, pieces(&text), "at {i} in {text:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn basics() {
         assert_eq!(pieces("Hello world"), ["Hello", " world"]);
         assert_eq!(pieces("a  b"), ["a", " ", " b"]);

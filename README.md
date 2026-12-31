@@ -23,6 +23,8 @@ Built first and foremost on **Patrick Moorhead's [`Picom-code/pico-dgx-ds4`](htt
 
 ## Concurrent prompts and predicted edits
 
+For two simultaneous Python file rewrites **without a client prediction**, combined throughput rose **73–96% on balanced** and **26–27% on lossless**. The files matched the previous build. Balanced changed the top-three token probabilities on scored rewrites. Lossless preserved every measured score. Ordinary two-client throughput stayed within 1% across the pooled runs. See [paired rewrite tests and warm document latency](docs/RECIPE-1214.md#paired-rewrites-and-long-document-follow-ups-2026-12-31) and [measurements](results/1214/paired-rewrites.json).
+
 On the four-Spark ring, **balanced** cut mean time to first token from 1,106 to 794 ms across 32 cold requests at eight clients. **Lossless** increased combined output throughput by 22–25% for two simultaneous Python file edits using the OpenAI `prediction` field. These gains apply to the measured workloads. See [configuration, trade-offs and reproduction steps](docs/RECIPE-1214.md#concurrent-prompts-and-edits-2026-12-31) and [measurements](results/1214/prefill-and-edit-bursts.json).
 
 ## Measured Results (`PROFILE=balanced`)

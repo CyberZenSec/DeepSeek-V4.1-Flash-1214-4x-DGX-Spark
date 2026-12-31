@@ -43,6 +43,14 @@ namespace srv {
 struct CopyKnobs {
   int on = 0, rows = 16, shared = 16, match = 8, n0 = 15, reset = 0, mode = 0, enter = 16, exit = 24, log = 0, backoff = 1;
   bool prediction_pairs = false;
+  int prompt_pair_limit = 0;
+  static constexpr int kPromptMatch = 24;
+
+  // Keep indexing costs bounded for pairs without client predictions.
+  bool prompt_candidate(int pos, int remaining, float temperature) const {
+    return prompt_pair_limit > 0 && pos >= kPromptMatch && pos <= prompt_pair_limit &&
+           remaining >= 2 * kPromptMatch && temperature == 0.f;
+  }
   int mintok = 0;
   int sw = 0, delta = 0, self = 0, sam = 0;  // copy drafts (+ Wave 2 self-gen + Wave 1E/2/4C O(1) 3-anchor SAM)
   static int env(const char* k, int d) {
@@ -58,6 +66,7 @@ struct CopyKnobs {
       // shared step, and DSGB10_OEA's re-routing then couples the other requests' experts to them: their texts change)
       c.shared = env("DSGB10_COPY_SHARED", c.rows);
       c.prediction_pairs = env("DSGB10_COPY_PREDICTION_PAIRS", 0) != 0;
+      c.prompt_pair_limit = env("DSGB10_COPY_PROMPT_PAIRS", 0);
       if (c.shared != 0) c.shared = std::max(2, c.shared);
       c.match = std::max(1, env("DSGB10_COPY_MATCH", 8));
       c.n0 = std::max(1, env("DSGB10_COPY_N0", 15));
@@ -547,6 +556,9 @@ struct CopySrc {
       src = 2, sp = g, mlen = best_l = l2;
   }
   bool ready(int min_match) const { return sp >= 0 && mlen >= (min_match << (CopyKnobs::get().backoff ? std::min(fails, 3) : 0)); }
+  // Only the original prompt counts here. Repetition in generated text
+  // must not activate a shared rewrite step for unrelated sessions.
+  bool prompt_ready() const { return src == 0 && ready(CopyKnobs::kPromptMatch); }
   // the tokens predicted next, at most cap of them: how many
   int window(int32_t* out, int cap) const {
     if (sp < 0) return 0;

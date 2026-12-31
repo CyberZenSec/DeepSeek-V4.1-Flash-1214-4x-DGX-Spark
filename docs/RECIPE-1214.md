@@ -24,8 +24,55 @@ MS_SET="HOST_WFE=7"
 
 ### Model, Quantization & Memory Footprint
 - **Checkpoint:** `deepseek-ai/DeepSeek-V4.1-Flash-1214` (40 layers, 384 routed MoE experts + 1 shared, top-6 active, 64 attention heads, 4 KV-source layers `[2, 8, 14, 20]` with 2× compression + 128-tok SWA + TopK-512 sparse indexer, 2 Engram layers `[1, 14]`, 3-layer DSpark MTP block drafter, 32-layer Vision encoder).
-- **Quants & Weights (`PROFILE=balanced`):** Native **FP4 MoE** (`32×32` `ue8m0` scales) + **FP8** (`ue8m0`) attention/dense + **BF16** norms/router/LM-head — **`72.38 GiB/rank` (`289.5 GiB` cluster)**, running exact FP8 decode (`DEC_FP4=0`, `DEC_GATE=0`) and exact FP8 wide (`WIDE_FP4=0`), `DRAFT_FP4=79` (100% lossless verify), `CERT=2` bit-exact LM-head, exact-FP8 `--spec-row-ms` (`19.94..44.84`), `--top-p 0.95`, and gentle `OEA=4,12,9` (`FQ_RENORM=0`, `THINK_EXACT=3`, `THINK_OEA=4,12`, inactive at `c≤8`). **Zero solo MoE pruning** and **exact draft verification** at all temperatures.
+- **Quants & Weights (`PROFILE=balanced`):** Native **FP4 MoE** (`32×32` `ue8m0` scales) + **FP8** (`ue8m0`) attention/dense + **BF16** norms/router/LM-head — **`72.38 GiB/rank` (`289.5 GiB` cluster)**, running exact FP8 decode (`DEC_FP4=0`, `DEC_GATE=0`) and exact FP8 wide (`WIDE_FP4=0`), `DRAFT_FP4=79` (100% lossless verify), `CERT=2` bit-exact LM-head, exact-FP8 `--spec-row-ms` (`19.94..44.84`), `--top-p 0.95`, and gentle `OEA=4,12,9` (`FQ_RENORM=0`, `THINK_EXACT=3`, `THINK_OEA=4,12`, inactive below nine rows, which multiple drafts can exceed even with two clients). **Zero solo MoE pruning** and **exact draft verification** at all temperatures.
 - **Context, Dynamic Buddy KV Pool (PR #15), Memory Reclamation (PR #70) & `spark-attic v0.1.9`:** `1,048,576` (**1M**) max context/session (YaRN 16×); **`144` × 64K dynamic buddy KV units = `9.44M` active GPU tokens** (up to **9 concurrent 1M-context sessions**) shared across `64` logical slots + **`14.00 GiB/rank` (`56.0 GiB` cluster, `13.12 GiB/rank` kept between requests, including `+2,044 MiB/rank` / `+8.0 GiB` cluster `spark-attic v0.1.9` CUDA VMM)** + **`32 GiB/rank` (`128 GiB` cluster) persistent NVMe spill**. Enabled by `ScaleCode::raw` + 5-group weight arenas freeing **`+4.5+ GiB/rank`** (`4.03 GiB` MoE scales/router/mHC + `0.44 GiB` gathered attention + `75 MiB` head + lazy VMM Engram + shared `rope_plain`), verified live with **`11.6–13.5 GiB/rank` idle `MemAvailable`** (`14.6–17.1 GiB/rank` at `KV_UNITS=112` / `SESSION_GIB=12`) and `125` kept sessions (`2.09M` positions / `4.72 GiB`) restored in `25.2 ms`.
+
+## Paired rewrites and long document follow-ups (2026-12-31)
+
+Two greedy requests can now use their own prompts as draft sources without supplying OpenAI `prediction`. Both must start with 24 to 8,192 tokens of history and request at least 48 more tokens each. The engine offers a shared verification step only when each output matches at least 24 consecutive tokens in its own history. Repetition in the new output alone cannot qualify. If either match disappears, the pair returns to ordinary speculation. Each token is still verified. Each client draws drafts only from its own session.
+
+Both profiles set `DSGB10_COPY_PREDICTION_PAIRS=1` and `DSGB10_COPY_PROMPT_PAIRS=8192`. They also support pairs with two explicit predictions. A single explicit prediction in a pair, a batch starting with more than two requests, and solo decoding keep the previous behavior. Rebuild the rank binary and frontend before using the launcher. Both profiles passed 32 ticket lookups at eight clients and all six Wave 12 checks. Set `DSGB10_COPY_PROMPT_PAIRS=0` to disable implicit pairs. Set `DSGB10_COPY_SHARED=0` to disable all paired copies.
+
+Combined output tokens per second include prefill. Times are means for both files to finish over three paired bursts per case. Every complete file contained the requested edit and matched the reference response bytes.
+
+| Profile | Routes per file | Prediction | Before (tok/s) | Updated (tok/s) | Change | Time for both |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Balanced | 32 | No | 256.0 | 442.5 | +72.9% | 2.930 → 1.695 s |
+| Balanced | 64 | No | 271.7 | 533.9 | +96.5% | 5.351 → 2.724 s |
+| Balanced | 32 | Yes | 251.1 | 429.4 | +71.0% | 2.987 → 1.747 s |
+| Lossless | 32 | No | 230.3 | 291.7 | +26.7% | 3.257 → 2.571 s |
+| Lossless | 64 | No | 228.6 | 288.4 | +26.1% | 6.360 → 5.042 s |
+| Lossless | 32 | Yes | 290.9 | 290.2 | -0.2% | 2.578 → 2.584 s |
+
+Lossless keeps the 16-row cap. All 66 response hashes matched the old build. All 48 top-three log-probability traces also matched across 6,272 tokens. An initial 3.0% drop on ordinary requests reversed to a 1.6% gain with fresh prompts and the order reversed. Pooling the two samples gives 133.5 → 134.1 tok/s. Lossless already supported explicit predictions.
+
+Balanced uses up to 64 shared verification rows. All 42 responses matched the old build byte for byte. **All 12 scored edit traces changed** with the wider verification step. Balanced uses approximate expert routing, so other outputs can change too. The eight ordinary and four mixed-control traces matched. Ordinary throughput measured 141.6 → 141.1 tok/s. These gains apply to concurrent rewrites with long unchanged spans.
+
+For edits near the end of a long user or system message, the frontend can reuse token IDs up to a verified piece boundary inside the old prompt. It searches at most 1,024 bytes back and falls back to the last special-token boundary. It can also tokenize single-line English prose in parallel. The prompt cache hit counts were unchanged.
+
+We measured median time to first token over six changes to the final question in each cached document. All 24 follow-ups per profile returned the right ticket and matched the baseline output. Small timing differences can reflect run-to-run variation.
+
+| Document | Prompt tokens | Cached tokens | Balanced (ms) | Lossless (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Code | 49,185 | 48,992 | 161.4 → 162.1 | 167.8 → 165.1 |
+| Prose | 57,380 | 57,188 | 127.6 → 126.4 | 129.8 → 125.9 |
+| Code | 147,489 | 147,296 | 172.0 → 170.8 | 179.5 → 172.8 |
+| Prose | 172,068 | 171,876 | 146.2 → 138.6 | 143.1 → 138.2 |
+
+[Measurements](../results/1214/paired-rewrites.json) compare the complete changes against `a465fd9` on four Sparks. Use the same seeds on each fresh engine and discard bursts with `clean=false`. The two clients edit different Python routing tables. Full rewrites change one timeout and preserve the rest of the file. Scored edits stop after 224 tokens and test prefixes. The ordinary control uses two code-writing requests. The mixed control pairs an edit with a code-writing request. Use a different four-digit run ID for each warm test and exclude trial zero.
+
+```bash
+B=tools/bench/prefill_burst.py
+python3 "$B" --clients 2 --edit --no-prediction --sizes 32 --tokens 512 --seed 12010
+python3 "$B" --clients 2 --edit --no-prediction --sizes 64 --tokens 850 --seed 12020
+python3 "$B" --clients 2 --edit --sizes 32 --tokens 512 --seed 12030
+python3 "$B" --clients 2 --mixed --no-prediction --sizes 32 --tokens 128 --seed 12040 --logprobs --rounds 2
+python3 "$B" --clients 2 --sizes 300,1400 --tokens 96 --seed 12050 --logprobs --rounds 2
+python3 "$B" --clients 2 --edit --no-prediction --sizes 24,48,96 --tokens 224 --seed 12060 --logprobs --rounds 2
+# Reverse-order lossless control
+python3 "$B" --clients 2 --sizes 300,1400 --tokens 96 --seed 15350 --logprobs --rounds 6
+python3 tools/bench/warm_suffix.py --run 5504
+```
 
 ## Concurrent prompts and edits (2026-12-31)
 
@@ -45,7 +92,7 @@ Balanced reroutes experts based on batch composition. In the initial trial 16 of
 
 Lossless keeps its packed-only 512-token limit. Trying the larger balanced limit on lossless changed four of 40 outputs and 36 of 40 top-three log-probability traces against serial references.
 
-Lossless now allows two simultaneous requests that both supply a nonempty OpenAI `prediction` to share up to 16 verification rows (`DSGB10_COPY_SHARED=16`, `DSGB10_COPY_PREDICTION_PAIRS=1`). Each token still passes through the model. This requires the updated engine, which implements the restriction to pairs. The wider 64-row experiment changed token probabilities, so it was discarded. Ordinary and mixed batches, larger groups and solo requests keep their previous copy policy.
+The first lossless update allowed two simultaneous requests that both supply a nonempty OpenAI `prediction` to share up to 16 verification rows (`DSGB10_COPY_SHARED=16`, `DSGB10_COPY_PREDICTION_PAIRS=1`). Each token still passes through the model. This requires the updated engine, which implements the restriction to pairs. The wider 64-row experiment changed token probabilities, so it was discarded. This first version left ordinary and mixed batches, larger groups and solo requests unchanged.
 
 The edit benchmark changes one timeout value near the top of each distinct Python routing table. It sends the old source as the prediction. Rates include prefill and use the sum of completion tokens divided by the sum of burst wall times, three bursts per case.
 

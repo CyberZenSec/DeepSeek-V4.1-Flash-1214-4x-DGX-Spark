@@ -10,6 +10,30 @@
 int main() {
   setenv("DSGB10_COPY_SAM", "1", 1);
   setenv("DSGB10_COPY_SELF", "1", 1);
+  // Shared prompt drafts require a long prompt match. Do not use matches
+  // in a session's own generated text or its client's prediction here.
+  srv::CopyKnobs kn;
+  assert(!kn.prompt_candidate(1024, 128, 0.f));
+  kn.prompt_pair_limit = 8192;
+  assert(kn.prompt_candidate(8192, 48, 0.f));
+  assert(!kn.prompt_candidate(8193, 256, 0.f));
+  assert(!kn.prompt_candidate(1024, 47, 0.f));
+  assert(!kn.prompt_candidate(1024, 256, 0.7f));
+  srv::CopySrc match;
+  match.src = 0;
+  match.sp = 100;
+  match.mlen = 23;
+  assert(!match.prompt_ready());
+  match.mlen = 24;
+  assert(match.prompt_ready());
+  match.src = 1;
+  assert(!match.prompt_ready());
+  match.src = 2;
+  assert(!match.prompt_ready());
+  match.src = 0;
+  match.fails = 1;
+  assert(!match.prompt_ready());
+
   std::mt19937 rng(1214);
   std::vector<int32_t> prompt(32768);
   for (int i = 0; i < (int)prompt.size(); ++i)

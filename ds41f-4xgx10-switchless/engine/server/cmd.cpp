@@ -865,11 +865,16 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   // copy drafts (server/copy.h): each entry's copy state (src[k], off: none), its rows in the newest step laid out
   // (run_rows: the one running), the steps launched (the windows' turn when more entries copy than a step has windows)
   const CopyKnobs& kn = CopyKnobs::get();
-  // For lossless predicted edits, leave ordinary and mixed batches alone. All
-  // ranks have the same per-slot predictions before the first verify step.
+  // Each rank knows the same per-slot predictions and prompt history.
+  // Mixed pairs stay on the ordinary path. Without predictions, require
+  // evidence of a rewrite in *both* prompts before offering extra rows.
   const bool pairs_only = n > 1 && kn.prediction_pairs;
-  const bool copy = kn.on && m.spec_copy() &&
-                    (!pairs_only || (n == 2 && !g_pred[e[0].slot].empty() && !g_pred[e[1].slot].empty()));
+  const bool predicted = pairs_only && n == 2 && !g_pred[e[0].slot].empty() && !g_pred[e[1].slot].empty();
+  const bool prompt_pair = pairs_only && n == 2 && kn.shared > 0 && kn.prompt_pair_limit > 0 &&
+      std::all_of(e.begin(), e.end(), [&](const BatchEntry& x) {
+        return g_pred[x.slot].empty() && kn.prompt_candidate(x.pos0, x.max_new, x.sp.temperature);
+      });
+  const bool copy = kn.on && m.spec_copy() && (!pairs_only || predicted || prompt_pair);
   std::vector<CopySrc> own;
   std::vector<CopySrc*> src(n, nullptr);
   std::vector<int> run_rows(n, 1);
@@ -1067,8 +1072,10 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       int cand[model::ops::kMaxSess], nc = 0;
       for (int j = 0; j < n; ++j) {
         const int k = (j + n_launch) % n;
-        if (b.on[k] && !ending[k] && src[k] && src[k]->ready(kn.match) && (ext || end[k].sampled >= kn.mintok)) cand[nc++] = k;
+        if (b.on[k] && !ending[k] && src[k] && src[k]->ready(kn.match) &&
+            (!prompt_pair || src[k]->prompt_ready()) && (ext || end[k].sampled >= kn.mintok)) cand[nc++] = k;
       }
+      if (prompt_pair && nc != 2) nc = 0;
       nc = std::min(nc, (int)model::ops::kCopyWin);
       const int rows_all = std::min(S == 1 ? kn.rows : kn.shared, m.spec_batch_rows());
       b.copy_cap = rows_all;
@@ -1088,6 +1095,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         off += got;
         bound = std::max(bound, nx[k].pos0 + a + width);
       }
+      if (prompt_pair && nw != 2) nw = 0;
       for (int w = nw; w < model::ops::kCopyWin; ++w) b.copy[w].ent = -1, b.copy[w].n = 0;
       b.copy_on = s.copy = nw > 0;
       // Wave 1F: Lookahead Engram Memory Sensor — pre-warm RowCache for upcoming copy windows BEFORE current step finishes
@@ -1095,7 +1103,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         m.engram_prefetch_tokens(e[b.copy[w].ent].slot, b.copy[w].pos0, b.copy_tok + b.copy[w].off, b.copy[w].n);
     }
     // Also lookahead-prefetch next 1-2 steps of any active CopySrc match while current GPU step runs
-    if (copy && !given && !b.copy_on) {
+    if (copy && !prompt_pair && !given && !b.copy_on) {
       int32_t pf_tok[33];
       for (int k = 0; k < n; ++k) {
         if (!b.on[k] || ending[k] || !src[k] || src[k]->sp < 0) continue;

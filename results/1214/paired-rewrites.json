@@ -1,0 +1,340 @@
+{
+  "date": "2026-12-31",
+  "system": "4x DGX Spark, TP4 switchless, DeepSeek-V4.1-Flash-1214",
+  "baseline": "a465fd9",
+  "method": "Idle ring, streaming, temperature 0, thinking off. Two clients per synchronized burst, no cached prompt tokens, no other completions. Sum of output tokens / sum of slower client wall times including prefill. All changes measured together. Top-three compares full returned logprob traces. First-token latency excludes four priming requests per run, six follow-ups per document. See docs/RECIPE-1214.md for commands and scope.",
+  "lossless": {
+    "bursts": {
+      "small": {
+        "first_seed": 12010,
+        "bursts": 3,
+        "requests": 6,
+        "baseline": {
+          "total_tokens": 2250,
+          "total_burst_ms": 9771.31,
+          "combined_tok_s": 230.27,
+          "correct_files": 6
+        },
+        "updated": {
+          "total_tokens": 2250,
+          "total_burst_ms": 7714.1,
+          "combined_tok_s": 291.67,
+          "correct_files": 6
+        },
+        "rate_change_pct": 26.67,
+        "equal_outputs": 6
+      },
+      "large": {
+        "first_seed": 12020,
+        "bursts": 3,
+        "requests": 6,
+        "baseline": {
+          "total_tokens": 4362,
+          "total_burst_ms": 19081.28,
+          "combined_tok_s": 228.6,
+          "correct_files": 6
+        },
+        "updated": {
+          "total_tokens": 4362,
+          "total_burst_ms": 15127.33,
+          "combined_tok_s": 288.35,
+          "correct_files": 6
+        },
+        "rate_change_pct": 26.14,
+        "equal_outputs": 6
+      },
+      "explicit": {
+        "first_seed": 12030,
+        "bursts": 3,
+        "requests": 6,
+        "baseline": {
+          "total_tokens": 2250,
+          "total_burst_ms": 7734.28,
+          "combined_tok_s": 290.91,
+          "correct_files": 6
+        },
+        "updated": {
+          "total_tokens": 2250,
+          "total_burst_ms": 7752.7,
+          "combined_tok_s": 290.22,
+          "correct_files": 6
+        },
+        "rate_change_pct": -0.24,
+        "equal_outputs": 6
+      },
+      "mixed": {
+        "first_seed": 12040,
+        "bursts": 2,
+        "requests": 4,
+        "baseline": {
+          "total_tokens": 512,
+          "total_burst_ms": 3425.27,
+          "combined_tok_s": 149.48,
+          "correct_prefixes": 2
+        },
+        "updated": {
+          "total_tokens": 512,
+          "total_burst_ms": 3457.67,
+          "combined_tok_s": 148.08,
+          "correct_prefixes": 2
+        },
+        "rate_change_pct": -0.94,
+        "equal_outputs": 4,
+        "equal_top3_traces": 4
+      },
+      "normal": {
+        "first_seed": 12050,
+        "bursts": 4,
+        "requests": 8,
+        "baseline": {
+          "total_tokens": 768,
+          "total_burst_ms": 5592.1,
+          "combined_tok_s": 137.34
+        },
+        "updated": {
+          "total_tokens": 768,
+          "total_burst_ms": 5765.5,
+          "combined_tok_s": 133.21
+        },
+        "rate_change_pct": -3.01,
+        "equal_outputs": 8,
+        "equal_top3_traces": 8
+      },
+      "scored": {
+        "first_seed": 12060,
+        "bursts": 6,
+        "requests": 12,
+        "baseline": {
+          "total_tokens": 2688,
+          "total_burst_ms": 13246.74,
+          "combined_tok_s": 202.92,
+          "correct_prefixes": 12
+        },
+        "updated": {
+          "total_tokens": 2688,
+          "total_burst_ms": 10882.17,
+          "combined_tok_s": 247.01,
+          "correct_prefixes": 12
+        },
+        "rate_change_pct": 21.73,
+        "equal_outputs": 12,
+        "equal_top3_traces": 12
+      },
+      "repeat": {
+        "first_seed": 15350,
+        "bursts": 12,
+        "requests": 24,
+        "baseline": {
+          "total_tokens": 2304,
+          "total_burst_ms": 17412.51,
+          "combined_tok_s": 132.32
+        },
+        "updated": {
+          "total_tokens": 2304,
+          "total_burst_ms": 17137.01,
+          "combined_tok_s": 134.45
+        },
+        "rate_change_pct": 1.61,
+        "equal_outputs": 24,
+        "equal_top3_traces": 24
+      }
+    },
+    "warm": {
+      "baseline_run": 5502,
+      "updated_run": 5503,
+      "matching_followups": 24,
+      "first_token": [
+        {
+          "kind": "code",
+          "lines": 4096,
+          "prompt_tokens": 49185,
+          "cached_tokens": 48992,
+          "baseline_median_ms": 167.82,
+          "updated_median_ms": 165.09
+        },
+        {
+          "kind": "prose",
+          "lines": 4096,
+          "prompt_tokens": 57380,
+          "cached_tokens": 57188,
+          "baseline_median_ms": 129.83,
+          "updated_median_ms": 125.88
+        },
+        {
+          "kind": "code",
+          "lines": 12288,
+          "prompt_tokens": 147489,
+          "cached_tokens": 147296,
+          "baseline_median_ms": 179.53,
+          "updated_median_ms": 172.84
+        },
+        {
+          "kind": "prose",
+          "lines": 12288,
+          "prompt_tokens": 172068,
+          "cached_tokens": 171876,
+          "baseline_median_ms": 143.12,
+          "updated_median_ms": 138.19
+        }
+      ]
+    }
+  },
+  "balanced": {
+    "bursts": {
+      "small": {
+        "first_seed": 12010,
+        "bursts": 3,
+        "requests": 6,
+        "baseline": {
+          "total_tokens": 2250,
+          "total_burst_ms": 8790.72,
+          "combined_tok_s": 255.95,
+          "correct_files": 6
+        },
+        "updated": {
+          "total_tokens": 2250,
+          "total_burst_ms": 5084.62,
+          "combined_tok_s": 442.51,
+          "correct_files": 6
+        },
+        "rate_change_pct": 72.89,
+        "equal_outputs": 6
+      },
+      "large": {
+        "first_seed": 12020,
+        "bursts": 3,
+        "requests": 6,
+        "baseline": {
+          "total_tokens": 4362,
+          "total_burst_ms": 16051.76,
+          "combined_tok_s": 271.75,
+          "correct_files": 6
+        },
+        "updated": {
+          "total_tokens": 4362,
+          "total_burst_ms": 8170.71,
+          "combined_tok_s": 533.86,
+          "correct_files": 6
+        },
+        "rate_change_pct": 96.45,
+        "equal_outputs": 6
+      },
+      "explicit": {
+        "first_seed": 12030,
+        "bursts": 3,
+        "requests": 6,
+        "baseline": {
+          "total_tokens": 2250,
+          "total_burst_ms": 8961.37,
+          "combined_tok_s": 251.08,
+          "correct_files": 6
+        },
+        "updated": {
+          "total_tokens": 2250,
+          "total_burst_ms": 5240.14,
+          "combined_tok_s": 429.38,
+          "correct_files": 6
+        },
+        "rate_change_pct": 71.01,
+        "equal_outputs": 6
+      },
+      "mixed": {
+        "first_seed": 12040,
+        "bursts": 2,
+        "requests": 4,
+        "baseline": {
+          "total_tokens": 512,
+          "total_burst_ms": 3000.21,
+          "combined_tok_s": 170.65,
+          "correct_prefixes": 2
+        },
+        "updated": {
+          "total_tokens": 512,
+          "total_burst_ms": 2925.03,
+          "combined_tok_s": 175.04,
+          "correct_prefixes": 2
+        },
+        "rate_change_pct": 2.57,
+        "equal_outputs": 4,
+        "equal_top3_traces": 4
+      },
+      "normal": {
+        "first_seed": 12050,
+        "bursts": 4,
+        "requests": 8,
+        "baseline": {
+          "total_tokens": 768,
+          "total_burst_ms": 5422.39,
+          "combined_tok_s": 141.63
+        },
+        "updated": {
+          "total_tokens": 768,
+          "total_burst_ms": 5441.42,
+          "combined_tok_s": 141.14
+        },
+        "rate_change_pct": -0.35,
+        "equal_outputs": 8,
+        "equal_top3_traces": 8
+      },
+      "scored": {
+        "first_seed": 12060,
+        "bursts": 6,
+        "requests": 12,
+        "baseline": {
+          "total_tokens": 2688,
+          "total_burst_ms": 11309.7,
+          "combined_tok_s": 237.67,
+          "correct_prefixes": 12
+        },
+        "updated": {
+          "total_tokens": 2688,
+          "total_burst_ms": 7516.86,
+          "combined_tok_s": 357.6,
+          "correct_prefixes": 12
+        },
+        "rate_change_pct": 50.46,
+        "equal_outputs": 12,
+        "equal_top3_traces": 0
+      }
+    },
+    "warm": {
+      "baseline_run": 5501,
+      "updated_run": 5504,
+      "matching_followups": 24,
+      "first_token": [
+        {
+          "kind": "code",
+          "lines": 4096,
+          "prompt_tokens": 49185,
+          "cached_tokens": 48992,
+          "baseline_median_ms": 161.38,
+          "updated_median_ms": 162.09
+        },
+        {
+          "kind": "prose",
+          "lines": 4096,
+          "prompt_tokens": 57380,
+          "cached_tokens": 57188,
+          "baseline_median_ms": 127.56,
+          "updated_median_ms": 126.39
+        },
+        {
+          "kind": "code",
+          "lines": 12288,
+          "prompt_tokens": 147489,
+          "cached_tokens": 147296,
+          "baseline_median_ms": 171.97,
+          "updated_median_ms": 170.76
+        },
+        {
+          "kind": "prose",
+          "lines": 12288,
+          "prompt_tokens": 172068,
+          "cached_tokens": 171876,
+          "baseline_median_ms": 146.22,
+          "updated_median_ms": 138.59
+        }
+      ]
+    }
+  }
+}

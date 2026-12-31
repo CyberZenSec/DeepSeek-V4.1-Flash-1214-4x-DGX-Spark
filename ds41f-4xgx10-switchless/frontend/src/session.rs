@@ -3,7 +3,7 @@
 //! Clients do not name their conversation, so a request is matched by text: the session whose text
 //! (prompt plus generated output) shares the longest prefix with the new prompt. The shared part is
 //! sent as that session's own token ids, which is what is in the engine's KV state; the rest is
-//! tokenised on its own from a cut next to an added token, where tokenisation restarts anyway.
+//! tokenised from a special-token edge or a proven plain-text piece boundary.
 //!
 //! The table outlives a stop (`save`, `load`; docs/engine.md, "Kept sessions"): the engine keeps its
 //! sessions across a planned stop, and the table is what finds them again. It holds the conversations'
@@ -484,6 +484,23 @@ impl SessionTable {
                         }
                     }
                 }
+                // A suffix edit in a large user or system message would otherwise
+                // retokenize the entire message. Never split generated history:
+                // its original token ids need not be canonical plain BPE.
+                let end = shared.min(s.prompt_len);
+                if end > cut.0 + 1024 && eligible > 0 {
+                    let (a, e) = spans[eligible - 1];
+                    if e == cut.0 && matches!(&text[a..e], crate::encoding::USER_SP | crate::encoding::SYSTEM_SP) {
+                        // Bound the work under the session lock even for long unbroken strings.
+                        let start = (cut.0 + 1).max(end.saturating_sub(1024));
+                        let prefix = &text.as_bytes()[..end];
+                        if let Some(p) = (start..end).rev().find(|&p| crate::tokenizer::plain_boundary(prefix, p)) {
+                            if let Ok(k) = s.ends.binary_search(&p) {
+                                cut = (p, k + 1);
+                            }
+                        }
+                    }
+                }
                 let ids = s.ids[..cut.1].to_vec();
                 let in_place = !s.busy && shared + PROMPT_SLACK >= s.prompt_len;
                 let plan = if in_place {
@@ -911,6 +928,28 @@ mod tests {
     use super::*;
 
     const TOKENIZER: &str = "/data/models/DeepSeek-V4.1-Flash-UNCENSORED-FP8/tokenizer.json";
+
+    #[test]
+    fn plain_edits_reuse_only_prompt_bytes_and_match_serial_bpe() {
+        let path = std::env::var("DSGB10_TEST_TOKENIZER").unwrap_or_else(|_| TOKENIZER.into());
+        if !std::path::Path::new(&path).exists() { return; }
+        let tok = Tokenizer::from_file(&path).unwrap();
+        let user = crate::encoding::USER_SP;
+        for (body, reuse) in [("alpha beta gamma ".repeat(9000), true),
+                              ("a = 2\r\nprint('中文 <｜Assistant｜>')\n".repeat(200), true),
+                              ("x".repeat(2048), false)] {
+            let mut table = SessionTable::new(8, 1 << 20);
+            let old = format!("{user}{body}old value");
+            let markers = [(0, user.len())];
+            let (first, _) = table.plan_with_spans(&old, &markers, &tok, 8);
+            assert_eq!(first.ids, tok.encode_spans(&old, &markers, 1));
+            table.finish(first.session_id, &old, &first.ids, &[], &tok);
+            let next = format!("{user}{body}other choice");
+            let (plan, _) = table.plan_with_spans(&next, &markers, &tok, 8);
+            assert_eq!(plan.ids, tok.encode_spans(&next, &markers, 1));
+            assert_eq!(plan.reused > 1, reuse);
+        }
+    }
 
     #[test]
     fn reuses_the_models_own_ids() {

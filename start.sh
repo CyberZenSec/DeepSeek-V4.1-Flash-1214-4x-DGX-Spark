@@ -299,6 +299,9 @@ case "$PROFILE" in
       "--setenv" "DSGB10_DRAFT_FP4=79"
       "--setenv" "DSGB10_DRAFT_AR_BULK=32,48"
       "--setenv" "DSGB10_DRAFT_DYN=2"
+      # Two explicit predictions or two long matches in the clients' own prompts.
+      "--setenv" "DSGB10_COPY_SHARED=64" "--setenv" "DSGB10_COPY_PREDICTION_PAIRS=1"
+      "--setenv" "DSGB10_COPY_PROMPT_PAIRS=8192"
       # Pack medium text bursts, preserving the normal snapshot cadence for solo turns.
       "--setenv" "DSGB10_BATCH_PREFILL=2048,2"
       "--setenv" "DSGB10_BATCH_PREFILL_MAXLEN=2048"
@@ -410,8 +413,9 @@ case "$PROFILE" in
       "--setenv" "DSGB10_WIDE_EXACT=95"
       "--setenv" "DSGB10_WIDE_EXACT_MT=2"
       "--setenv" "DSGB10_BATCH_EXACT=1"
-      # Only two predicted edits share copy rows. Keep their combined verify step within narrow decode.
+      # Keep paired rewrites within narrow decode for exact verification.
       "--setenv" "DSGB10_COPY_SHARED=16" "--setenv" "DSGB10_COPY_PREDICTION_PAIRS=1"
+      "--setenv" "DSGB10_COPY_PROMPT_PAIRS=8192"
     )
     ;;
   *)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure cold prompts, warm continuations, or file edits with a prediction.
+"""Measure cold prompts, warm continuations, or file edits with or without a prediction.
 
 Run on rank 0 with no other traffic. Records timings and hashes, never credentials or response text.
 Use the same seed across fresh engines for cold comparisons. Use fresh seeds for
@@ -96,8 +96,9 @@ def main():
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--logprobs", action="store_true")
     ap.add_argument("--serial", action="store_true", help="send the same set one by one for parity checks")
-    ap.add_argument("--edit", action="store_true", help="rewrite Python routing tables with prediction (--sizes in rows)")
-    ap.add_argument("--mixed", action="store_true", help="pair one predicted edit with a regular prompt (--clients 2)")
+    ap.add_argument("--edit", action="store_true", help="rewrite Python routing tables (--sizes in rows)")
+    ap.add_argument("--no-prediction", action="store_true", help="omit prediction from --edit or --mixed requests")
+    ap.add_argument("--mixed", action="store_true", help="pair one edit with a regular prompt (--clients 2)")
     ap.add_argument("--recall", action="store_true", help="check retrieval of a distinct ticket number per prompt")
     ap.add_argument("--warm", type=int, default=0, help="words in a follow-up turn per request")
     args = ap.parse_args()
@@ -110,6 +111,8 @@ def main():
         if args.clients != 2 or args.edit:
             ap.error("Use --mixed with --clients 2 in place of --edit")
         args.edit = True
+    if args.no_prediction and not args.edit:
+        ap.error("--no-prediction requires --edit or --mixed")
     if args.edit and (args.recall or args.warm):
         ap.error("Use --edit by itself")
     if args.recall and args.warm:
@@ -125,6 +128,8 @@ def main():
                     if args.mixed:
                         edits[1] = (prompt(args.seed+trial, 380, 1), None, None)
                     messages, predictions, expected = zip(*edits)
+                    if args.no_prediction:
+                        predictions = [None] * args.clients
                 else:
                     messages = [prompt(args.seed+trial, size, i) for i in range(args.clients)]
                     predictions = [None] * args.clients

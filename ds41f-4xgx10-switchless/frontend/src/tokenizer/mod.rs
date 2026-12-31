@@ -10,6 +10,21 @@
 //! Decoding maps every id back to its bytes (added tokens to their text).
 
 mod pretok;
+
+/// A guaranteed piece boundary in a plain (no special tokens) span.
+/// A newline ends a whitespace or punctuation piece. A space between ASCII
+/// letters starts the following piece, so keep it with the word on the right.
+/// All lookahead must be inside the common prefix when reusing cached ids.
+#[inline]
+pub(crate) fn plain_boundary(bytes: &[u8], cut: usize) -> bool {
+    if cut == 0 || cut >= bytes.len() {
+        return false;
+    }
+    let (left, right) = (bytes[cut - 1], bytes[cut]);
+    (left == b'\n' && right.is_ascii() && !right.is_ascii_whitespace() && right != 0x0b)
+        || (left.is_ascii_alphabetic() && right == b' ' && bytes.get(cut + 1).is_some_and(u8::is_ascii_alphabetic))
+}
+
 mod unicode_tables;
 
 pub use pretok::pretokenize;
@@ -348,7 +363,7 @@ impl Tokenizer {
         pretokenize(text, &mut |piece| self.bpe_piece(piece.as_bytes(), cache, out));
     }
 
-    /// Encode plain BPE text on several threads, cutting only after `\n` before a non-whitespace ASCII byte.
+    /// Encode plain BPE text on several threads, cutting only between pre-tokenizer pieces.
     pub fn encode_plain_parallel(&self, text: &str, threads: usize) -> Vec<u32> {
         const CHUNK: usize = 1 << 16;
         if text.len() < 2 * CHUNK || threads <= 1 {
@@ -362,19 +377,7 @@ impl Tokenizer {
         let mut cuts = vec![0usize];
         let mut pos = target;
         while pos < b.len() {
-            let mut i = pos;
-            let mut found = None;
-            while i + 1 < b.len() {
-                if b[i] == b'\n' {
-                    let nb = b[i + 1];
-                    let ws = matches!(nb, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) || nb >= 0x80;
-                    if !ws {
-                        found = Some(i + 1);
-                        break;
-                    }
-                }
-                i += 1;
-            }
+            let found = (pos..b.len()).find(|&cut| plain_boundary(b, cut));
             match found {
                 Some(c) => {
                     cuts.push(c);
