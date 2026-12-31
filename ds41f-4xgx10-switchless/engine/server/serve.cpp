@@ -493,7 +493,7 @@ const Interleave& interleave_cfg() {
 struct BatchPrefillOpts {
   int max_tok = 0, min_n = 9;
   int wait_probe_ms = 0, wait_gap_ms = 0, wait_max_ms = 0;
-  bool warm = true, packed = true, accept = true;
+  bool warm = true, packed = true, packed_only = false, accept = true;
   int max_len = 1024, min_tok = 384;
 };
 
@@ -515,6 +515,7 @@ const BatchPrefillOpts& batch_prefill_opts() {
     }
     x.warm = !getenv("DSGB10_BATCH_PREFILL_WARM") || atoi(getenv("DSGB10_BATCH_PREFILL_WARM")) != 0;
     x.packed = !getenv("DSGB10_BATCH_PREFILL_PACKED") || atoi(getenv("DSGB10_BATCH_PREFILL_PACKED")) != 0;
+    x.packed_only = getenv("DSGB10_BATCH_PREFILL_PACKED_ONLY") && atoi(getenv("DSGB10_BATCH_PREFILL_PACKED_ONLY")) != 0;
     x.accept = !getenv("DSGB10_BATCH_PREFILL_ACCEPT") || atoi(getenv("DSGB10_BATCH_PREFILL_ACCEPT")) != 0;
     if (const char* s = getenv("DSGB10_BATCH_PREFILL_MAXLEN")) x.max_len = std::max(128, std::min(4096, atoi(s)));
     if (const char* s = getenv("DSGB10_BATCH_PREFILL_MINTOK")) x.min_tok = atoi(s);
@@ -1269,7 +1270,7 @@ class Server {
     if (reuse_exact() >= 2) return false;
     const int kBatchWarmMaxCtx = o_.max_ctx - 1;  // prefill_batch supports full 1M ctx via L=20 pool + reindex
     const BatchPrefillOpts& bpo = batch_prefill_opts();
-    const bool bp_warm = bpo.warm, bp_accept = bpo.accept, bp_packed = bpo.packed;
+    const bool bp_warm = bpo.warm, bp_accept = bpo.accept, bp_packed = bpo.packed, bp_packed_only = bpo.packed_only;
     const int bp_max_len = bpo.max_len, bp_min_tok = bpo.min_tok;
     const int cap_n = std::min<int>((int)slot_.size(), model::ops::kMaxSess);
     struct Cand {
@@ -1493,6 +1494,24 @@ class Server {
       for (auto it = skipped.rbegin(); it != skipped.rend(); ++it) ready_.push_front(std::move(*it));
       return false;
     }
+    if (bp_packed_only) {
+      const int pcap_chk = m_.prefill_cap();
+      int c_tot = 0, c_max = 0, c_min = 1 << 30;
+      bool all_fit = bp_packed;
+      for (size_t k = 0; k < cands.size(); ++k) {
+        const int full_n = (int)cands[k].rq.prompt.size();
+        const int nl = full_n - cands[k].pl.q;
+        c_tot += nl;
+        c_max = std::max(c_max, nl);
+        c_min = std::min(c_min, nl);
+        if (nl < 4 || nl > bp_max_len || full_n > pcap_chk) all_fit = false;
+      }
+      if (!all_fit || c_tot < bp_min_tok || c_max > bp_max_len) {
+        for (auto it = cands.rbegin(); it != cands.rend(); ++it) ready_.push_front(std::move(it->rq));
+        for (auto it = skipped.rbegin(); it != skipped.rend(); ++it) ready_.push_front(std::move(*it));
+        return false;
+      }
+    }
     for (auto it = skipped.rbegin(); it != skipped.rend(); ++it) ready_.push_front(std::move(*it));
 
     const int N = (int)cands.size();
@@ -1669,6 +1688,8 @@ class Server {
     auto run_tf_group = [&](const std::vector<int>& idxs) {
       const int sub_n = (int)idxs.size();
       if (sub_n <= 0) return;
+      if (bp_packed_only)
+        die("serve: DSGB10_BATCH_PREFILL_PACKED_ONLY=1 refused kCmdBatchTf fallback (sub_n=%d)", sub_n);
       std::vector<BatchEntry> sub_e(sub_n);
       std::vector<std::vector<int32_t>> sub_t(sub_n);
       for (int i = 0; i < sub_n; ++i) {
@@ -1725,10 +1746,11 @@ class Server {
       }
       auto run_packed_group = [&](const std::vector<int>& idxs, bool do_ced) {
         const int G_n = (int)idxs.size();
+        const int sub_cap = (bp_packed_only && !do_ced) ? std::min(pcap, 512) : pcap;
         const int max_sub_n = std::min<int>(model::ops::kMaxSess, do_ced ? std::max(1, pcap / kReplay) : G_n);
         for (int b0 = 0; b0 < G_n; ) {
           int b1 = b0, sub_tok = 0;
-          while (b1 < G_n && (b1 == b0 || (sub_tok + e[idxs[b1]].max_new <= pcap && (b1 - b0) < max_sub_n))) {
+          while (b1 < G_n && (b1 == b0 || (sub_tok + e[idxs[b1]].max_new <= sub_cap && (b1 - b0) < max_sub_n))) {
             sub_tok += e[idxs[b1]].max_new;
             ++b1;
           }

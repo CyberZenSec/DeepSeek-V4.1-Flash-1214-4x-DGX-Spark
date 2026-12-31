@@ -407,7 +407,7 @@ struct Model::Impl {
   // win_lo >= 0: CED's decoder replay (the window starts at win_lo with nothing before it; layer 20's
   // compressor ran in the encoder chunks)
   void attention_p(int L, int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1);
-  void ffn_p(int L, int M);
+  void ffn_p(int L, int M, const int* bos_rows = nullptr, int n_bos = -1);
   void ffn_front_paired_p(int L, int M, bool defer_join = false);
   uint64_t prefill_paired(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps);
   void last_layer_m1_p(int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1);

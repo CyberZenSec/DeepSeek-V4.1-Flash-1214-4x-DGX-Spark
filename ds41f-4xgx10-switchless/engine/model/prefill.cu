@@ -1222,9 +1222,9 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     comm::reduce_scatter_rows_bf16(ch, p.part, kDim, p.sub, kDim, Q, kDim, st, kRsBlocks);
     if (pr) prof_rec(p, Prefill::kPrAttnBnd, st);
     if (n > 0) boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
-  } else if (([&]{ static const bool on = !std::getenv("DSGB10_PF_WOB_RS") || std::atoi(std::getenv("DSGB10_PF_WOB_RS")) != 0; return on; })() && M <= 256) {
-    // Wave 3A: for small M <= 256 (CED replay & short turns), run 1x local wo_b(M) (10.5 MB) + rank-order BF16
-    // reduce-scatter instead of 4x gathered wo_b(n) (41.9 MB) + sum4_bf16_p. Bit-identical!
+  } else if (([&]{ static const bool on = !std::getenv("DSGB10_PF_WOB_RS") || std::atoi(std::getenv("DSGB10_PF_WOB_RS")) != 0; return on; })() && M <= 512) {
+    // Wave 3A + v22: for small M <= 512 (CED replay, short turns & packed batches), run 1x local wo_b(M) (10.5 MB)
+    // + rank-order BF16 reduce-scatter instead of 4x gathered wo_b(n) (41.9 MB) + sum4_bf16_p. Bit-identical!
     dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
     if (pr) prof_rec(p, Prefill::kPrWob, st);
     const dsk::Fp8Seg wob_seg{w.wob, w.sob, p.part, kDim};
@@ -1333,7 +1333,7 @@ void Model::Impl::ffn_front_paired_p(int L, int M, bool defer_join) {
   if (!defer_join) rs_join(p, st);
 }
 
-void Model::Impl::ffn_p(int L, int M) {
+void Model::Impl::ffn_p(int L, int M, const int* bos_rows, int n_bos) {
   NVTX_RANGE("ffn L%02d", L);
   Prefill& p = *pf;
   const LayerW& w = lw[L];
@@ -1377,9 +1377,21 @@ void Model::Impl::ffn_p(int L, int M) {
     const float* gb_vl = w.gate_bias_vl_non_bos ? w.gate_bias_vl_non_bos : w.gate_bias_vl;
     dsk::router_topk(p.gl, gb, n, kExperts, p.ridx + (size_t)r0 * kTopK, p.rwts + (size_t)r0 * kTopK,
                      kRouteScale, st);
-    if (w.gate_bias_non_bos && p.a_cur + r0 == 0)
-      dsk::router_topk(p.gl, w.gate_bias, 1, kExperts, p.ridx + (size_t)r0 * kTopK, p.rwts + (size_t)r0 * kTopK,
-                       kRouteScale, st);
+    if (w.gate_bias_non_bos) {
+      if (n_bos >= 0) {
+        for (int b = 0; b < n_bos; ++b) {
+          const int br = bos_rows[b];
+          if (br >= r0 && br < r0 + n) {
+            const int i = br - r0;
+            dsk::router_topk(p.gl + (size_t)i * kExperts, w.gate_bias, 1, kExperts,
+                             p.ridx + (size_t)br * kTopK, p.rwts + (size_t)br * kTopK, kRouteScale, st);
+          }
+        }
+      } else if (p.a_cur + r0 == 0) {
+        dsk::router_topk(p.gl, w.gate_bias, 1, kExperts, p.ridx + (size_t)r0 * kTopK, p.rwts + (size_t)r0 * kTopK,
+                         kRouteScale, st);
+      }
+    }
     if (!img_span.empty() && gb_vl)  // vision: image-span rows route with the VL bias (model.py Gate)
       img_runs(p.a_cur + r0, n, [&](size_t, int i0, int i1) {
         dsk::router_topk(p.gl + (size_t)i0 * kExperts, gb_vl, i1 - i0, kExperts,
@@ -1729,7 +1741,7 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
 #endif
   for (int q = s; q < P; ++q)
     if (p.ced_pos[q % kReplay] != q) die("model: CED replay of [%d, %d) without the encoder's position %d", s, P, q);
-  p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
+  p.rq = q_rows_small(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
   p.a_cur = s;
   static const bool ced_a2a = !std::getenv("DSGB10_PF_CED_A2A") || std::atoi(std::getenv("DSGB10_PF_CED_A2A")) != 0;
   if (ced_a2a) {
@@ -2083,7 +2095,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     if (s <= a || s > a + M || s < kSnapRows) die("model: snapshot at %d outside (%d, %d]", s, a, a + M);
     if (uint8_t* b = state_snap_buf(handle, s)) snaps.emplace_back(s, b);  // none: the store had no room
   }
-  p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
+  p.rq = q_rows_small(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
   const int slot = (int)(n_steps % ops::kOutSlots);
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   CUDA_CHECK(cudaEventRecord(ev_pf[0], st));
@@ -2530,6 +2542,13 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
     dsk::gemm_mxf4_k64_p(p.oq, p.os, M, w.wob_4, w.sob_4, kDim, kOPart, p.part, st);
     comm::reduce_scatter_rows_bf16(ch, p.part, kDim, p.sub, kDim, Q, kDim, st, pf_rsb()[2]);
     if (n > 0) boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+  } else if (([&]{ static const bool on = !std::getenv("DSGB10_PF_WOB_RS") || std::atoi(std::getenv("DSGB10_PF_WOB_RS")) != 0; return on; })() && M <= 512) {
+    // Match solo attention_p() local wo_b + BF16 reduce-scatter for M <= 512 (4x less wob DRAM & 0-ULP parity).
+    dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
+    const dsk::Fp8Seg wob_seg{w.wob, w.sob, p.part, kDim};
+    dsk::gemm_fp8_p(p.oq, p.os, M, &wob_seg, 1, kOPart, st);
+    comm::reduce_scatter_rows_bf16(ch, p.part, kDim, p.sub, kDim, Q, kDim, st, kRsBlocks);
+    if (n > 0) boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
   } else {
     dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
     cs_after(p, st, 0);
@@ -2586,7 +2605,7 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
   prefill_engram_batch(N, slots, off.data(), lens, tokens, M, set, pos0);
   p.e_last = set;
 
-  const int Q = q_rows(M), r0 = rank * Q, n = std::max(0, std::min(Q, M - r0));
+  const int Q = q_rows_small(M), r0 = rank * Q, n = std::max(0, std::min(Q, M - r0));
   const int Q_rep = ced ? q_rows(M_rep) : Q;
   const int r0_rep = rank * Q_rep, n_rep = std::max(0, std::min(Q_rep, M_rep - r0_rep));
   p.rq = Q, p.r0 = r0, p.n = n, p.a_cur = 0, p.ced_end = -1;
@@ -2685,6 +2704,10 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
     CUDA_CHECK(cudaMemcpyAsync(p.acc_pos_d, acc_pos_h, (size_t)acc_w * 4, cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(p.acc_slot_d, acc_slot_h, (size_t)acc_w * 4, cudaMemcpyHostToDevice, st));
   }
+  std::vector<int> bos_rows;
+  bos_rows.reserve(N);
+  for (int k = 0; k < N; ++k)
+    if ((pos0 ? pos0[k] : 0) == 0) bos_rows.push_back(off[k]);
   if (n > 0) ops::embed(embed, p.tok + r0, n, p.x, p.pm, st);
   const int enc_end = ced ? 20 : kLayers;
   for (int L = 0; L < enc_end; ++L) {
@@ -2703,7 +2726,7 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
       }
     }
     attention_p_batch(L, M, N, off.data(), lens, slots, pos0, any_warm, nullptr);
-    ffn_p(L, M);
+    ffn_p(L, M, bos_rows.data(), (int)bos_rows.size());
   }
   p.e_pos0[set] = -1;
   if (ced) {
@@ -2773,6 +2796,10 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
     CUDA_CHECK(cudaMemcpyAsync(p.seg_len, rep_slen_h, (size_t)M_rep * 4, cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(p.slot_d, rep_slot_h, (size_t)M_rep * 4, cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(p.pb_win_lo_d, rep_wlo_h, (size_t)M_rep * 4, cudaMemcpyHostToDevice, st));
+    std::vector<int> rep_bos_rows;
+    rep_bos_rows.reserve(N);
+    for (int k = 0; k < N; ++k)
+      if (rep_pos0[k] == 0) rep_bos_rows.push_back(rep_off[k]);
     for (int L = 20; L < kLayers; ++L) {
       if (do_spec && L >= kSpecLayer0 && n_rep > 0) {
         for (int i = 0; i < n_rep; i += dspark::kMaxHidden) {
@@ -2782,7 +2809,7 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
         }
       }
       attention_p_batch(L, M_rep, N, rep_off.data(), rep_lens.data(), slots, rep_pos0.data(), false, p.pb_win_lo_d);
-      ffn_p(L, M_rep);
+      ffn_p(L, M_rep, rep_bos_rows.data(), (int)rep_bos_rows.size());
     }
   }
   // Populate DSpark KV windows for all N sessions in chunks of <= 256 rows (0 extra VRAM)

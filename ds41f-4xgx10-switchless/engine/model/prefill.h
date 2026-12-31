@@ -1,5 +1,6 @@
 // The many-row path (prefill.cu): buffers for chunks of up to `cap` rows, made on the first prefill.
 #pragma once
+#include <cstdlib>
 #include "model/impl.h"
 #include "model/vmm.h"
 
@@ -18,6 +19,13 @@ inline uint8_t* snap_sc(uint8_t* b, int L) { return b + kLayers * kSnapKv + L * 
 // Arrays of every row have 4q rows, rank r's at row r q, so that all-gathers fill them in place; the
 // rows past M are padding.
 inline int q_rows(int M) { return ((M + 3) / 4 + 7) & ~7; }
+// v24 Bet 1B (MIT, MiaAI-Lab): 2-aligned per-rank rows for M < 64 (every collective segment stays
+// 16-byte aligned while cutting 2x-4x dead padded rows from small-M RDMA collectives; 0-bit exact).
+inline int q_rows_small(int M) {
+  static const bool on = !std::getenv("DSGB10_PF_SMALL_OPT") || std::atoi(std::getenv("DSGB10_PF_SMALL_OPT")) != 0;
+  if (on && M > 0 && M < 64) return ((M + 3) / 4 + 1) & ~1;
+  return q_rows(M);
+}
 
 // CED (docs/ced.md): the decoder replays the last kReplay positions. Its input is layer 20's input as
 // the encoder left it, kept per position (slot = position mod kReplay) in records of kCedRow bytes: the
