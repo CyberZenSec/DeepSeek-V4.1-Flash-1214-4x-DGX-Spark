@@ -19,7 +19,16 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda-13.0}"
+if [ -z "${CUDA_HOME:-}" ]; then
+  if [ -x /usr/local/cuda-13.5/bin/nvcc ]; then
+    CUDA_HOME=/usr/local/cuda-13.5
+  elif [ -x /usr/local/cuda/bin/nvcc ]; then
+    CUDA_HOME=/usr/local/cuda
+  else
+    CUDA_HOME=/usr/local/cuda-13.0
+  fi
+fi
+export CUDA_HOME
 export PATH="$HOME/.cargo/bin:$CUDA_HOME/bin:$PATH"
 
 if ! command -v nvcc >/dev/null 2>&1; then

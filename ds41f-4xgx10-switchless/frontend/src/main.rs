@@ -173,12 +173,24 @@ fn serve(args: &[String]) {
             });
         }
         // every address bound before any is served: one that cannot be bound stops the start
+        // Use a 1024-entry accept backlog (above Linux/std's 128 default, clamped to somaxconn)
+        // so C=128+ connection bursts do not drop SYN packets.
         let mut listeners = Vec::new();
         for a in &listen {
-            listeners.push(tokio::net::TcpListener::bind(a).await.unwrap_or_else(|e| {
+            let sock = match a {
+                std::net::SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
+                std::net::SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
+            }
+            .and_then(|s| {
+                s.set_reuseaddr(true)?;
+                s.bind(*a)?;
+                s.listen(1024)
+            })
+            .unwrap_or_else(|e| {
                 eprintln!("cannot listen on {a}: {e}");
                 std::process::exit(1)
-            }));
+            });
+            listeners.push(sock);
         }
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let gate = app.gate.clone();

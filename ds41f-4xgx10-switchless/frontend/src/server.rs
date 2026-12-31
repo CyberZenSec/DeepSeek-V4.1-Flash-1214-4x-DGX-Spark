@@ -182,6 +182,8 @@ pub struct App {
     // A cached request can hold a full body but zero rows. Bound probes and queued
     // sparse bodies independently of the row budget (matched to our 64-slot engine).
     sparse_slots: Arc<tokio::sync::Semaphore>,
+    /// Places for large request bodies (>1 MiB); caps concurrent JSON DOM expansion on unified memory.
+    big_bodies: Arc<tokio::sync::Semaphore>,
     img_cache: Mutex<ImgCache>,
     sessions: Mutex<SessionTable>,
     think_end_id: Option<u32>,
@@ -222,6 +224,7 @@ impl App {
             gate,
             image_rows,
             sparse_slots: Arc::new(tokio::sync::Semaphore::new(32)),
+            big_bodies: Arc::new(tokio::sync::Semaphore::new(BIG_BODIES)),
             img_cache: Mutex::new(ImgCache::new()),
             // Sized for 224..512+ simultaneous active SSE streams plus idle multi-turn prefix cache
             // without triggering eviction thrash at c=256.
@@ -251,6 +254,15 @@ impl App {
             Ok(n) => format!("session table: {n} sessions saved to {}", path.display()),
             Err(e) => format!("session table: NOT saved: {e}"),
         }
+    }
+
+    /// A place for a body of `len` bytes, waited for if it is large; None for a small one.
+    async fn big_body(&self, len: usize) -> Option<BigBody> {
+        if len <= BIG_BODY_BYTES {
+            return None;
+        }
+        let place = self.big_bodies.clone().acquire_owned().await;
+        place.ok().map(|_place| BigBody { _place })
     }
 
     fn random_hex(&self, n: usize) -> String {
@@ -301,6 +313,31 @@ async fn method_not_allowed() -> Response {
 /// Bodies over `max` bytes are answered 413 before a handler runs.
 fn body_limit<S: Clone + Send + Sync + 'static>(routes: Router<S>, max: usize) -> Router<S> {
     routes.layer(axum::extract::DefaultBodyLimit::max(max))
+}
+
+/// A request body above this is large: only `BIG_BODIES` of those are parsed and prepared at a time,
+/// the others wait with their raw bytes only. As `serde_json` values a body of small nested values
+/// can take ~100x its wire size on unified memory shared with the inference engine.
+const BIG_BODY_BYTES: usize = 1 << 20;
+const BIG_BODIES: usize = 2;
+
+/// One of the `BIG_BODIES` places, held while a large body's parsed form is alive.
+struct BigBody {
+    _place: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for BigBody {
+    /// glibc keeps the many small blocks of a freed request in the arena of the thread that parsed it.
+    fn drop(&mut self) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            extern "C" {
+                fn malloc_trim(pad: usize) -> i32;
+            }
+            // SAFETY: malloc_trim takes a pad size and may be called at any time from any thread.
+            unsafe { malloc_trim(0) };
+        }
+    }
 }
 
 fn now_secs() -> u64 {
@@ -1342,12 +1379,78 @@ impl JsonFenceFilter {
     }
 }
 
+/// One-shot recovery state when `LoopGuard` trips inside `Phase::Reasoning` (`<think>`).
+enum ThinkRecovery {
+    /// Eligible to close `</think>` and continue once on the same engine session.
+    Armed { template: Submit, max_context: usize },
+    /// Leg 1 cancelled; draining until leg 1's `Done` arrives before submitting leg 2.
+    Draining { template: Submit, next_max_new: u32 },
+    /// Leg 2 is in flight; carries the token offset where post-`</think>` loop detection starts.
+    Active { guard_start: usize },
+    /// Not applicable (non-thinking request, logprobs requested, missing `</think>` token, or
+    /// image request on an engine without sparse-image support).
+    Off,
+}
+
+impl ThinkRecovery {
+    fn arm(
+        app: &App,
+        mode: ThinkingMode,
+        has_images: bool,
+        info: &crate::protocol::HelloEngine,
+        submit: &Submit,
+        max_new_total: u32,
+    ) -> Self {
+        if app.cfg.loop_guard.is_none() || mode != ThinkingMode::Thinking || (submit.flags & FLAG_LOGPROBS) != 0 {
+            return ThinkRecovery::Off;
+        }
+        let Some(te) = app.think_end_id else {
+            return ThinkRecovery::Off;
+        };
+        if submit.stop_ids.contains(&te) || (has_images && (info.caps & crate::protocol::HELLO_CAP_SPARSE_IMAGES) == 0) {
+            return ThinkRecovery::Off;
+        }
+        ThinkRecovery::Armed {
+            template: Submit {
+                req_id: 0,
+                session_id: submit.session_id,
+                base_session_id: 0,
+                seed: submit.seed,
+                temperature: submit.temperature,
+                top_p: submit.top_p,
+                top_k: submit.top_k,
+                max_new_tokens: max_new_total,
+                flags: submit.flags & !(crate::protocol::FLAG_IMAGES | crate::protocol::FLAG_IMAGES_SPARSE),
+                n_top_logprobs: 0,
+                prefix_hint: 0,
+                stop_ids: submit.stop_ids.clone(),
+                prompt: Vec::new(),
+                images: None,
+                prediction: submit.prediction.clone(),
+            },
+            max_context: info.max_context as usize,
+        }
+    }
+
+    fn is_draining(&self) -> bool {
+        matches!(self, ThinkRecovery::Draining { .. })
+    }
+
+    fn guard_start(&self) -> usize {
+        match self {
+            ThinkRecovery::Active { guard_start } => *guard_start,
+            _ => 0,
+        }
+    }
+}
+
 /// One request in flight on the engine: decodes, stops, guards and parses its token stream.
 struct Gen {
     app: Arc<App>,
     /// counts the request in flight at the gate until it ends (or its client goes away)
     _pass: Pass,
     req_id: u64,
+    dump_req_id: u64,
     session_id: u64,
     prompt_text: String,
     prompt_ids: Vec<u32>,
@@ -1358,6 +1461,7 @@ struct Gen {
     img_adaptive: bool,
     img_max_rows: usize,
     sparse_fallback: Option<SparseImageFallback>,
+    think_recovery: ThinkRecovery,
     submitted: bool,
     rx: mpsc::UnboundedReceiver<EngineEvent>,
     stop_ids: Vec<u32>,
@@ -1488,7 +1592,7 @@ impl Gen {
                     let k_top = self.n_top_logprobs as usize;
                     for (idx, &id) in t.ids.iter().enumerate() {
                         self.ids.push(id);
-                        if self.stopped.is_some() {
+                        if self.stopped.is_some() || self.think_recovery.is_draining() {
                             continue;
                         }
                         self.kept = self.ids.len();
@@ -1555,10 +1659,11 @@ impl Gen {
                         }
                     }
                     self.record_delta_presence(&out[out_before..]);
-                    if self.stopped.is_none() {
+                    if self.stopped.is_none() && !self.think_recovery.is_draining() {
                         if let Some(g) = &self.app.cfg.loop_guard {
-                            let out_ids = &self.ids[..self.kept];
-                            let from = out_ids.len().saturating_sub(LINE_WINDOW_TOKENS);
+                            let guard_start = self.think_recovery.guard_start();
+                            let out_ids = &self.ids[guard_start..self.kept];
+                            let from = guard_start + out_ids.len().saturating_sub(LINE_WINDOW_TOKENS);
                             let start = if from == 0 { 0 } else { self.gen_ends[from - 1] };
                             let tail = String::from_utf8_lossy(&self.gen_bytes[start..]);
                             let hit_loop = if self.parser.in_tool_block() {
@@ -1567,11 +1672,7 @@ impl Gen {
                                 g.check(out_ids, &tail)
                             };
                             if let Some(keep) = hit_loop {
-                                eprintln!("req {}: repetition loop after {} tokens; keeping {keep}", self.req_id, out_ids.len());
-                                self.loop_aborted = true;
-                                self.stopped = Some(Finish::Stop);
-                                self.stopped_by_user = true;
-                                self.app.engine.cancel(self.req_id);
+                                self.on_loop_detected(out_ids.len(), keep);
                             }
                         }
                     }
@@ -1619,12 +1720,38 @@ impl Gen {
                             }
                         }
                     }
+                    if self.think_recovery.is_draining() && d.reason != DoneReason::Error && d.reason != DoneReason::NeedImages {
+                        match self.continue_after_think_loop(&d, out) {
+                            Ok(true) => {
+                                if !out.is_empty() {
+                                    return None;
+                                }
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                self.done = true;
+                                self.app.sessions.lock().unwrap().abandon(self.session_id);
+                                self.app.engine.release(self.session_id);
+                                return Some(Err(ApiError::engine(e)));
+                            }
+                        }
+                    }
                     self.sparse_fallback = None;
                     self.done = true;
-                    if d.reason == DoneReason::Error || d.reason == DoneReason::NeedImages {
+                    let recovery_evicted_images =
+                        d.reason == DoneReason::NeedImages && matches!(self.think_recovery, ThinkRecovery::Active { .. });
+                    if d.reason == DoneReason::Error || (d.reason == DoneReason::NeedImages && !recovery_evicted_images) {
                         self.app.sessions.lock().unwrap().abandon(self.session_id);
                         self.app.engine.release(self.session_id);
                         return Some(Err(ApiError::engine(if d.error.is_empty() { "engine error".into() } else { d.error })));
+                    }
+                    if recovery_evicted_images {
+                        eprintln!(
+                            "req {} session {}: image session evicted before reasoning-loop continuation; ending with length",
+                            self.req_id, self.session_id
+                        );
+                        self.stopped = Some(Finish::Length);
                     }
                     // Wave 12: Seamless KV-cached thinking-budget wrap-up & answer reserve.
                     // Case A (still inside `<think>`): inject a concise budget-wrap cue + `</think>\n`
@@ -1842,7 +1969,7 @@ impl Gen {
                         _ => 0,
                     };
                     let prompt_len_ids = self.prompt_ids.len();
-                    if self.loop_mode {
+                    if self.loop_mode || recovery_evicted_images {
                         self.app.sessions.lock().unwrap().abandon(self.session_id);
                         self.app.engine.release(self.session_id);
                     } else if self.img_sigs.is_empty() {
@@ -1883,9 +2010,9 @@ impl Gen {
                     self.metered = true;
                     if let Some(dir) = &self.app.cfg.dump_dir {
                         // the output's ids: the first `kept` count as output, the rest came after a stop
-                        let rec = json!({"req_id": self.req_id, "ids": self.ids, "kept": self.kept, "finish": finish.as_str(),
+                        let rec = json!({"req_id": self.dump_req_id, "ids": self.ids, "kept": self.kept, "finish": finish.as_str(),
                             "usage": usage.json(), "ttft_s": ttft, "total_s": total});
-                        if let Err(e) = std::fs::write(dir.join(format!("{:06}.out.json", self.req_id)), rec.to_string()) {
+                        if let Err(e) = std::fs::write(dir.join(format!("{:06}.out.json", self.dump_req_id)), rec.to_string()) {
                             eprintln!("dump: {e}");
                         }
                     }
@@ -1916,6 +2043,132 @@ impl Gen {
             let tail = self.stopper.finish();
             self.parser.push_marked(&tail, false, out);
         }
+    }
+
+    fn loop_phase(&self) -> &'static str {
+        if self.parser.in_reasoning() {
+            "reasoning"
+        } else if self.parser.in_tool_block() {
+            "tool"
+        } else {
+            "content"
+        }
+    }
+
+    fn remaining_after_think_close(&self, max_new_tokens: u32, max_context: usize) -> u32 {
+        let used = (self.kept as u64).saturating_add(1);
+        let rem_tokens = (max_new_tokens as u64).saturating_sub(used);
+        let rem_ctx = max_context.saturating_sub(self.prompt_ids.len().saturating_add(self.kept).saturating_add(1)) as u64;
+        rem_tokens.min(rem_ctx).min(u32::MAX as u64) as u32
+    }
+
+    fn on_loop_detected(&mut self, window_len: usize, keep: usize) {
+        let phase = self.loop_phase();
+        self.app.engine.cancel(self.req_id);
+        if self.parser.in_reasoning() {
+            if let ThinkRecovery::Armed { template, max_context } =
+                std::mem::replace(&mut self.think_recovery, ThinkRecovery::Off)
+            {
+                let next_max_new = self.remaining_after_think_close(template.max_new_tokens, max_context);
+                if next_max_new > 0 {
+                    eprintln!(
+                        "req {}: repetition loop in {phase} after {window_len} tokens (keeping {keep}); closing </think> to continue (max_new {next_max_new})",
+                        self.req_id
+                    );
+                    self.think_recovery = ThinkRecovery::Draining { template, next_max_new };
+                    return;
+                }
+                eprintln!(
+                    "req {}: repetition loop in {phase} after {window_len} tokens (keeping {keep}); no token budget left to continue",
+                    self.req_id
+                );
+                self.loop_aborted = true;
+                self.stopped = Some(Finish::Length);
+                return;
+            }
+        }
+        eprintln!("req {}: repetition loop in {phase} after {window_len} tokens; keeping {keep}", self.req_id);
+        self.loop_aborted = true;
+        self.stopped = Some(Finish::Stop);
+        self.stopped_by_user = true;
+    }
+
+    /// Synchronously closes `</think>` after leg 1's `Done` and submits leg 2 on the same session.
+    /// Returns `Ok(true)` if leg 2 was submitted, `Ok(false)` if a client stop string terminated
+    /// the stream during the transition, or `Err` if submission failed.
+    fn continue_after_think_loop(&mut self, leg1: &crate::protocol::Done, out: &mut Vec<Delta>) -> Result<bool, String> {
+        let ThinkRecovery::Draining { mut template, next_max_new } =
+            std::mem::replace(&mut self.think_recovery, ThinkRecovery::Off)
+        else {
+            return Ok(false);
+        };
+        let Some(te) = self.app.think_end_id else {
+            self.stopped = Some(Finish::Stop);
+            return Ok(false);
+        };
+        // Drop any post-cancel burst tokens so engine history and client stream stay identical.
+        self.ids.truncate(self.kept);
+        self.gen_ends.truncate(self.kept);
+        self.gen_bytes.truncate(self.gen_ends.last().copied().unwrap_or(0));
+
+        // Flush any incomplete UTF-8 sequence at the cut before emitting authenticated `</think>`.
+        let out_before = out.len();
+        let mut pre = String::new();
+        self.dec.finish(&mut pre);
+        if !pre.is_empty() && feed_token_through_stopper(&mut self.stopper, &mut self.parser, &pre, None, out) {
+            self.record_delta_presence(&out[out_before..]);
+            self.stopped = Some(Finish::Stop);
+            self.stopped_by_user = true;
+            return Ok(false);
+        }
+        self.ids.push(te);
+        self.kept = self.ids.len();
+        let te_bytes = self.app.tok.token_bytes(te);
+        self.gen_bytes.extend_from_slice(te_bytes);
+        self.gen_ends.push(self.gen_bytes.len());
+        let mut te_text = String::new();
+        self.dec.push(&self.app.tok, te, &mut te_text);
+        if feed_token_through_stopper(&mut self.stopper, &mut self.parser, &te_text, Some(THINK_END), out) {
+            self.record_delta_presence(&out[out_before..]);
+            self.stopped = Some(Finish::Stop);
+            self.stopped_by_user = true;
+            return Ok(false);
+        }
+        self.record_delta_presence(&out[out_before..]);
+
+        let mut cont_prompt = Vec::with_capacity(self.prompt_ids.len() + self.ids.len());
+        cont_prompt.extend_from_slice(&self.prompt_ids);
+        cont_prompt.extend_from_slice(&self.ids);
+        let cont_len = cont_prompt.len();
+        template.prefix_hint = (cont_len - 1) as u32;
+        template.max_new_tokens = next_max_new;
+        template.prompt = cont_prompt;
+        if !self.img_sigs.is_empty() {
+            let starts: Vec<u32> = self.img_sigs.iter().map(|&(s, _, _)| s as u32).collect();
+            let rows: Vec<u32> = self.img_sigs.iter().map(|&(_, r, _)| r).collect();
+            let hashes: Vec<u64> = self.img_sigs.iter().map(|&(_, _, h)| h).collect();
+            template.flags |= crate::protocol::FLAG_IMAGES | crate::protocol::FLAG_IMAGES_SPARSE;
+            template.images = Some(crate::vision::sparse_payload(
+                &starts,
+                &rows,
+                &hashes,
+                [0u64; crate::protocol::SPARSE_MASK_WORDS],
+                &[],
+            ));
+        }
+        let old_req_id = self.req_id;
+        let (req_id, rx) = self.app.engine.submit(template)?;
+        self.req_id = req_id;
+        self.rx = rx;
+        self.submitted = true;
+        self.cached_phase1.get_or_insert(leg1.cached_tokens);
+        self.think_recovery = ThinkRecovery::Active { guard_start: self.kept };
+        eprintln!(
+            "req {old_req_id} -> {req_id} session {}: closed reasoning loop at {} tokens, continuing (max_new {next_max_new})",
+            self.session_id,
+            self.kept - 1
+        );
+        Ok(true)
     }
 
     fn parser_was_thinking(&self) -> bool {
@@ -2140,6 +2393,8 @@ async fn start(app: &Arc<App>, p: &mut Prepared, pass: Pass) -> Result<Gen, ApiE
         images: None,
         prediction,
     };
+    let max_new_total = (p.max_tokens as usize).min(ctx - plan.ids.len()) as u32;
+    let think_recovery = ThinkRecovery::arm(app, p.mode, false, &info, &submit, max_new_total);
     let (req_id, rx) = match app.engine.submit(submit) {
         Ok(x) => {
             guard.active = false;
@@ -2160,6 +2415,7 @@ async fn start(app: &Arc<App>, p: &mut Prepared, pass: Pass) -> Result<Gen, ApiE
         app: app.clone(),
         _pass: pass,
         req_id,
+        dump_req_id: req_id,
         session_id: plan.session_id,
         prompt_text,
         prompt_ids: plan.ids,
@@ -2169,6 +2425,7 @@ async fn start(app: &Arc<App>, p: &mut Prepared, pass: Pass) -> Result<Gen, ApiE
         img_adaptive: false,
         img_max_rows: 0,
         sparse_fallback: None,
+        think_recovery,
         submitted: true,
         rx,
         stop_ids,
@@ -2556,6 +2813,7 @@ async fn start_images(app: &Arc<App>, p: &mut Prepared, pass: Pass, info: crate:
             return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e));
         }
     };
+    let think_recovery = ThinkRecovery::arm(app, p.mode, true, &info, &submit_template, max_new);
     let sparse_fallback = if skipped > 0 {
         guard.disarm_transfer_fork_pin();
         Some(SparseImageFallback {
@@ -2588,6 +2846,7 @@ async fn start_images(app: &Arc<App>, p: &mut Prepared, pass: Pass, info: crate:
         app: app.clone(),
         _pass: pass,
         req_id,
+        dump_req_id: req_id,
         session_id: plan.session_id,
         prompt_text,
         prompt_ids: ids,
@@ -2597,6 +2856,7 @@ async fn start_images(app: &Arc<App>, p: &mut Prepared, pass: Pass, info: crate:
         img_adaptive: adaptive,
         img_max_rows: max_rows,
         sparse_fallback,
+        think_recovery,
         submitted: true,
         rx,
         stop_ids,
@@ -2668,6 +2928,8 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     if let Err(r) = check_auth(&app, &headers) {
         return r;
     }
+    // `big` is declared before `req` so on early returns `req` is freed before `malloc_trim(0)` runs.
+    let big = app.big_body(body.len()).await;
     let mut req: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return bad_request(format!("invalid JSON: {e}")),
@@ -2700,7 +2962,13 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
         Err(e) => return bad_request(e),
     };
     // The parsed request is only read again by --dump-dir's record.
-    let req = if app.cfg.dump_dir.is_some() { req } else { Value::Null };
+    let req = if app.cfg.dump_dir.is_some() {
+        req
+    } else {
+        drop(req);
+        Value::Null
+    };
+    drop(big);
     let mut p = match admit_images(&app, p).await {
         Ok(p) => p,
         Err(e) => return e.response(),
@@ -4515,6 +4783,132 @@ pub(crate) mod tests {
 
         enc_task.abort();
         eng_task.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    /// RUSTSEC-2026-0650: below serde_json 1.0.157 these nested "RawValue" strings go past the parser's
+    /// depth limit, and a body of this shape ends the process with a stack overflow.
+    #[test]
+    fn a_body_of_nested_raw_value_keys_does_not_overflow_the_stack() {
+        let mut body = "1".to_string();
+        for _ in 0..400 {
+            let text = format!("{}{body}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            body = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let parsed = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || serde_json::from_slice::<Value>(body.as_bytes()).is_ok());
+        parsed.unwrap().join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn big_body_semaphore_limits_large_requests_without_blocking_small() {
+        let vocab: std::collections::HashMap<_, _> = crate::tokenizer::bytes_to_unicode()
+            .into_iter()
+            .enumerate()
+            .map(|(id, c)| (c.to_string(), id))
+            .collect();
+        let tok = Tokenizer::from_json(
+            &json!({"model": {"type": "BPE", "vocab": vocab, "merges": []}, "added_tokens": []}).to_string(),
+        )
+        .unwrap();
+        let app = App::new(cfg(), Arc::new(tok), EngineClient::start("/nonexistent/engine.sock".into()));
+        assert!(app.big_body(1024).await.is_none());
+        let one = app.big_body(BIG_BODY_BYTES + 1).await;
+        let _two = app.big_body(BIG_BODY_BYTES + 1).await;
+        assert!(one.is_some());
+        assert_eq!(app.big_bodies.available_permits(), 0);
+        let app2 = app.clone();
+        let mut third = tokio::spawn(async move { app2.big_body(BIG_BODY_BYTES + 1).await.is_some() });
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut third).await.is_err());
+        drop(one);
+        assert!(tokio::time::timeout(Duration::from_millis(500), third).await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn loop_guard_in_reasoning_closes_think_and_emits_answer() {
+        let mut vocab: std::collections::HashMap<String, usize> = crate::tokenizer::bytes_to_unicode()
+            .into_iter()
+            .enumerate()
+            .map(|(id, c)| (c.to_string(), id))
+            .collect();
+        let mut next_id = vocab.len();
+        let mut added = Vec::new();
+        for tok_str in [
+            crate::encoding::BOS,
+            crate::encoding::EOS,
+            crate::encoding::USER_SP,
+            crate::encoding::ASSISTANT_SP,
+            crate::encoding::THINK_START,
+            crate::encoding::THINK_END,
+            crate::encoding::DSML,
+        ] {
+            vocab.insert(tok_str.to_string(), next_id);
+            added.push(json!({
+                "id": next_id,
+                "content": tok_str,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            }));
+            next_id += 1;
+        }
+        let tok = Arc::new(
+            Tokenizer::from_json(
+                &json!({"model": {"type": "BPE", "vocab": vocab, "merges": []}, "added_tokens": added}).to_string(),
+            )
+            .unwrap(),
+        );
+        let sock = std::env::temp_dir().join(format!("dsfront-think-loop-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let mock_tok = tok.clone();
+        let mock_sock = sock.clone();
+        let mock_task = tokio::spawn(async move {
+            let _ = crate::mock::run(crate::mock::MockConfig {
+                socket: mock_sock,
+                tok: mock_tok,
+                delay: Duration::ZERO,
+                prefill_tok_per_s: 1e9,
+                max_context: 4096,
+            })
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut c = cfg();
+        c.loop_guard = Some(LoopGuard::default());
+        let app = App::new(c, tok, EngineClient::start(sock.clone()));
+        let pass = app.gate.enter(&app.engine).await.unwrap();
+        let req = json!({
+            "model": "m",
+            "max_tokens": 2048,
+            "chat_template_kwargs": {"thinking": true},
+            "messages": [{"role": "user", "content": "MOCK_THINK_LOOP solve x"}]
+        });
+        let mut p = prepare(&app.cfg, &req).unwrap();
+        let mut gen = start(&app, &mut p, pass).await.unwrap_or_else(|e| panic!("{}", e.message));
+        let (mut reasoning, mut content) = (String::new(), String::new());
+        let (mut out, mut out_lp) = (Vec::new(), Vec::new());
+        let (finish, _usage) = loop {
+            let end = gen.next(&mut out, &mut out_lp).await;
+            for d in out.drain(..) {
+                match d {
+                    Delta::Reasoning(s) => reasoning.push_str(&s),
+                    Delta::Content(s) => content.push_str(&s),
+                    _ => {}
+                }
+            }
+            if let Some(res) = end {
+                break res.unwrap_or_else(|e| panic!("{}", e.message));
+            }
+        };
+        assert_eq!(finish, Finish::Stop);
+        assert!(reasoning.contains("Initial reasoning before stall"), "reasoning={reasoning:?}");
+        assert!(content.contains("Mock reply to:"), "content={content:?}");
+        mock_task.abort();
         let _ = std::fs::remove_file(&sock);
     }
 }

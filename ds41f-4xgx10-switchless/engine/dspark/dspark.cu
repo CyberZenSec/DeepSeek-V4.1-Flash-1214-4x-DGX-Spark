@@ -2125,7 +2125,7 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
   bool cf_piggybacked = false;
   auto run_solo_head_and_markov = [&](int vr) {
     if (w_.head4)  // ch8's wk: the FP8 kernel's sums, on the MXFP4 values
-      dsk::gemv_fp4w_f32(bf(b.hxn), nd, w_.head4, w_.head4_s, vr, kDim, b.logits, ch8, s);
+      dsk::gemv_fp4w_f32(bf(b.hxn), nd, w_.head4, w_.head4_s, vr, kDim, b.logits, dsk::GemvCfg{1, 1, 8}, s);
     else if (w_.head8)
       dsk::gemv_fp8w_f32(bf(b.hxn), nd, w_.head8, w_.head8_s, vr, kDim, b.logits, ch8, s);
     else if (w_.head_coded)
@@ -2434,13 +2434,15 @@ void Draft::draft_batch_head(const BatchPass& p, int R, int ndb, cudaStream_t s)
   bool cf_batch_piggybacked = false;
   auto run_batch_head_and_markov = [&](int vr) {
     if (use_head4_low && R <= dsk::kMaxRows) {
-      dsk::gemv_fp4w_f32(bf(b.bhxn), R, w_.head4, w_.head4_s, vr, kDim, b.blogits, ch8, s);
+      dsk::gemv_fp4w_f32(bf(b.bhxn), R, w_.head4, w_.head4_s, vr, kDim, b.blogits,
+                         R <= 8 ? dsk::GemvCfg{1, 1, 8} : dsk::GemvCfg{1, 2, 8}, s);
     } else if (use_head4_low && (vr % 64 == 0)) {
       dsk::gemm_fp4w_f32_p(bf(b.bhxn), R, w_.head4, w_.head4_s, vr, kDim, b.blogits, s);
     } else if (w_.head4 && (p.n == 1 || !w_.head8)) {
       for (int q = 0; q < p.n; ++q)
         dsk::gemv_fp4w_f32(bf(b.bhxn) + (size_t)q * ndb * kDim, ndb, w_.head4, w_.head4_s, vr, kDim,
-                           b.blogits + (size_t)q * ndb * vr, ch8, s);
+                           b.blogits + (size_t)q * ndb * vr,
+                           ndb <= 8 ? dsk::GemvCfg{1, 1, 8} : dsk::GemvCfg{1, 2, 8}, s);
     } else if (use_head4_l3) {
       // Wave 11C: 488-TFLOPS MXFP4 x MXFP4 drafter batch head (82.7 MB full / ~56 MB pruned, 100% output-lossless)
       dsk::gemm_mxf4_k64_f32_p(hq4, hs4, R, w_.head4_l3, w_.head4_l3s, vr, kDim, b.blogits, s);

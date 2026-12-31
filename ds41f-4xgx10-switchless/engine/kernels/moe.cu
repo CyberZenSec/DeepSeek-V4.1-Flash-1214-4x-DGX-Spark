@@ -411,7 +411,8 @@ __device__ __forceinline__ uint32_t moe_ldg32_sel_ef(uint32_t flags, uint32_t ma
 
 template <int BID>
 __device__ __forceinline__ void mma4_b(float c[4], uint2 a, uint32_t word, uint32_t sfa, uint32_t sfb) {
-  const uint32_t b0 = e2m1x4_expand(word & 0xFFFFu), b1 = e2m1x4_expand(word >> 16);
+  uint32_t b0, b1;
+  e2m1x8_expand(word, b0, b1);
   if constexpr (BID == 0) {
     asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{0,0};\n"
@@ -465,10 +466,11 @@ __device__ __forceinline__ float2 e4m3x2_to_f2(uint32_t v16) {
 __device__ __forceinline__ void act_frag(uint2 (&a)[2], uint32_t (&sfa)[2], const uint8_t* arow, const uint8_t* srow,
                                          int p, bool live, bool odd) {
 #pragma unroll
-  for (int h = 0; h < 2; ++h) {
+  for (int h = 0; h < 2; ++h)
     a[h] = live ? __ldg(reinterpret_cast<const uint2*>(arow + (2 * p + h) * 32)) : make_uint2(0, 0);
-    sfa[h] = (odd || !live) ? 127u : __ldg(srow + 2 * p + h);
-  }
+  const uint32_t sf = (odd || !live) ? 0x7F7Fu : __ldg(reinterpret_cast<const uint16_t*>(srow + 2 * p));
+  sfa[0] = sf;
+  sfa[1] = sf >> 8;
 }
 
 // L2-coherent (bypass L1) activation loads and GPU-scope acquire/release atomics for per-expert red.async overlap.
@@ -549,12 +551,15 @@ __device__ __forceinline__ void act_frag2(uint2 (&a)[2], uint2 (&a2)[2], uint32_
   for (int h = 0; h < 2; ++h) {
     a[h] = live ? __ldg(reinterpret_cast<const uint2*>(arow + (2 * p + h) * 32)) : make_uint2(0, 0);
     a2[h] = live2 ? __ldg(reinterpret_cast<const uint2*>(arow2 + (2 * p + h) * 32)) : make_uint2(0, 0);
-    sfa[h] = slive ? __ldg(srowm + 2 * p + h) : 127u;
   }
+  const uint32_t sf = slive ? __ldg(reinterpret_cast<const uint16_t*>(srowm + 2 * p)) : 0x7F7Fu;
+  sfa[0] = sf;
+  sfa[1] = sf >> 8;
 }
 template <int BID>
 __device__ __forceinline__ void mma4h_b(float c[4], uint2 a, uint2 a2, uint32_t word, uint32_t sfa, uint32_t sfb) {
-  const uint32_t b0 = e2m1x4_expand(word & 0xFFFFu), b1 = e2m1x4_expand(word >> 16);
+  uint32_t b0, b1;
+  e2m1x8_expand(word, b0, b1);
   if constexpr (BID == 0) {
     asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{0,0};\n"

@@ -1,39 +1,30 @@
 {
-  "benchmark": "AIME 2025 + AIME 2026 (60 problems, lossless 307ea72, effort=high, T=0, c=16)",
-  "profile": "lossless (DSGB10_BATCH_EXACT=1, NON_BOS_GUARD=1)",
-  "aime25_passed": 29,
+  "benchmark": "AIME 2025 + AIME 2026 (60 problems, lossless v1.10+PR81, effort=high, T=0, c=16)",
+  "profile": "lossless (DSGB10_BATCH_EXACT=1, NON_BOS_GUARD=1, UNFUSED_R5=1, LoopGuard </think> recovery)",
+  "aime25_passed": 30,
   "aime25_total": 30,
-  "aime25_pct": 96.67,
+  "aime25_pct": 100.0,
   "aime26_passed": 29,
   "aime26_total": 30,
   "aime26_pct": 96.67,
-  "total_passed": 58,
+  "total_passed": 59,
   "total": 60,
-  "total_pct": 96.67,
-  "tokens": 250649,
+  "total_pct": 98.33,
+  "tokens": 256687,
   "length_cuts": 0,
-  "elapsed_s": 882.38,
-  "agg_tps": 284.1,
+  "elapsed_s": 893.92,
+  "agg_tps": 287.1,
   "misses": [
     {
-      "year": "AIME25",
-      "idx": 29,
-      "gold": 240,
-      "pred": null,
-      "boxed": null,
-      "passed": false,
-      "finish_reason": "stop",
-      "completion_tokens": 1075
-    },
-    {
+      "gidx": 59,
       "year": "AIME26",
       "idx": 29,
       "gold": 393,
-      "pred": null,
-      "boxed": null,
+      "pred": 379,
+      "boxed": "379",
       "passed": false,
       "finish_reason": "stop",
-      "completion_tokens": 2723
+      "completion_tokens": 3411
     }
   ]
 }

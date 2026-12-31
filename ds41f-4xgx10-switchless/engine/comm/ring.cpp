@@ -164,6 +164,17 @@ int tcp_listen(const char* ip, int port) {
   return s;
 }
 
+// A neighbour that loses power or its cable closes nothing: probes make its socket fail after 30 s of
+// silence (10 s idle, then 4 probes 5 s apart), and check_peers takes that error for "gone".
+void keepalive(int fd) {
+  int on = 1, idle = 10, interval = 5, count = 4;
+  if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on) ||
+      setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle) ||
+      setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof interval) ||
+      setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof count))
+    die("comm: setting keep-alive: %s", strerror(errno));
+}
+
 int tcp_connect(const char* ip, int port, int timeout_s) {
   sockaddr_in a{};
   a.sin_family = AF_INET;
@@ -175,6 +186,7 @@ int tcp_connect(const char* ip, int port, int timeout_s) {
     if (!connect(s, (sockaddr*)&a, sizeof a)) {
       int one = 1;
       setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+      keepalive(s);
       return s;
     }
     close(s);
@@ -193,6 +205,7 @@ int tcp_accept(int ls, int timeout_s) {
   if (c < 0) die("accept: %s", strerror(errno));
   int one = 1;
   setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  keepalive(c);
   return c;
 }
 

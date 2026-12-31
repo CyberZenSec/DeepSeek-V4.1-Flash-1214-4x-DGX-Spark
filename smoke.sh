@@ -7,12 +7,14 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 
 URL="${DSGB10_URL:-http://127.0.0.1:${LISTEN_PORT:-8888}/v1/chat/completions}"
 MODEL="${MODEL_NAME:-DeepSeek-V4.1-Flash-1214}"
-KEY="$(cat "${API_KEY_FILE:-$HOME/api-key}")"
+KEY_FILE="${API_KEY_FILE:-$HOME/api-key}"
 
-python3 - "$URL" "$MODEL" "$KEY" <<'PY'
-import json, sys, time, urllib.request
+# Pass the key file path rather than the secret itself so the key never appears in /proc/<pid>/cmdline.
+python3 - "$URL" "$MODEL" "$KEY_FILE" <<'PY'
+import json, pathlib, sys, time, urllib.request
 
-url, model, key = sys.argv[1], sys.argv[2], sys.argv[3]
+url, model, key_file = sys.argv[1], sys.argv[2], sys.argv[3]
+key = pathlib.Path(key_file).read_text().strip()
 hdr = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
 
 def post(body):
