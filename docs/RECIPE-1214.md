@@ -71,6 +71,29 @@ python3 "$B" --edit --clients 2 --sizes 24,48,96 --tokens 240 --rounds 2 --seed 
 python3 "$B" --mixed --clients 2 --sizes 32 --tokens 96 --seed 8101 --logprobs
 ```
 
+## Balanced speculative verification cost test (2026-12-31)
+
+**Keep the current `--spec-row-ms` table.** A table fitted to 8,668 timed verification steps predicted GPU time more closely on separate live traffic, but it did not improve solo decode throughput. In the 5,748-step check on prompts above 90,000 tokens, the count-weighted absolute error against the eight observed row means fell from 2.13 to 0.09 ms. The net gate uses differences between costs and estimates tokens per millisecond from the same table. Uniform scaling largely cancels out.
+
+| Verification rows | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original ms | 16.50 | 19.50 | 22.40 | 24.80 | 27.20 | 29.50 | 32.00 | 35.20 |
+| Candidate ms | 18.05 | 21.39 | 24.44 | 27.30 | 29.99 | 32.28 | 34.71 | 36.88 |
+
+The [benchmark](../tools/bench/spec_row_ab.py) ran the original, candidate, candidate and original tables in that order on the same engine binary. Each pass used six tasks per prefix length, one client, greedy decoding, thinking off and 224 output tokens. The harness primed each synthetic archive prefix and timed the 223 tokens after first content. It excluded and repeated one request that overlapped other traffic.
+
+| Approximate context | Original tok/s | Candidate tok/s | Change |
+| --- | ---: | ---: | ---: |
+| 1K | 111.93 | 112.17 | +0.22% |
+| 32K | 109.79 | 108.71 | −0.98% |
+| 52K | 107.67 | 107.22 | −0.41% |
+| 96K | 105.69 | 105.28 | −0.39% |
+| 32K–96K pooled | 107.69 | 107.05 | −0.59% |
+
+The initial pass reused different prefix lengths and gave different output on two of 24 prompts, including one long prompt. The final two passes matched cached token counts and output bytes on all 24. On those 18 long requests the candidate ran 0.16% slower. Both needed 1,480 verification steps. The candidate verified about 2.53 drafts per step against 2.50 and accepted about 1.70 for both. These small differences do not establish a repeatable speedup. This test covers solo balanced requests and synthetic contexts through 98,304 archive words.
+
+To repeat, run `python3 tools/bench/spec_row_ab.py > A1.jsonl` on idle rank 0. Restart balanced with `PICO_EXTRA="--spec-row-ms 18.05,21.39,24.44,27.3,29.99,32.28,34.71,36.88"` for the two candidate passes, saving B1.jsonl and B2.jsonl. Restore the original launch flags for A2.jsonl. Use `python3 tools/bench/spec_row_ab.py --compare A1.jsonl B1.jsonl B2.jsonl A2.jsonl` to compare. The [recorded results](../results/1214/spec-row-ms-balanced.json) include the per-request hashes, timings and cache counts in pass order. The intervals reflect variation across sampled prompts and exclude restart effects.
+
 ## Live Concurrency Decode Scaling (`c=1` → `c=64`)
 
 ![Decode Scaling c=1 to c=64](assets/02-decode-c1-to-c32.png)
