@@ -1050,7 +1050,7 @@ __global__ void probe_merge_kernel(const float* grec, const int* path, const flo
 // better()'s order), and the sum of exp(v - max) in the block's fixed order.
 __device__ __forceinline__ float apply_gumbel_mlp(float lg_clean, int j, const Cand2& gc, int d_tok, float gap_12,
                                                   float neg_log_z, float prev_non_mode, const NoiseSamp& sp, int pos,
-                                                  const GumbelMlpW& W) {
+                                                  const GumbelMlpW& W, bool use_f8 = false, bool use_guard = true) {
   const float gd = nz_gumbel(sp.seed, pos, d_tok);
   const bool is_mode = (d_tok == gc.id1);
   const float m_minus_vd = is_mode ? 0.f : fmaxf(0.f, gc.v1 - gc.v2);
@@ -1065,7 +1065,7 @@ __device__ __forceinline__ float apply_gumbel_mlp(float lg_clean, int j, const C
   }
   const float clamped = fminf(8.f, fmaxf(-8.f, __fadd_rn(lg_clean, gd)));
   const float race = fmaxf(-16.f, -expf(-clamped));
-  const float f[12] = {lg_clean, gd, gap_12, m_minus_vd, rk, neg_log_z, a_mass, m1, 0.f, prev_non_mode,
+  const float f[12] = {lg_clean, gd, gap_12, m_minus_vd, rk, neg_log_z, a_mass, m1, use_f8 ? z_inv : 0.f, prev_non_mode,
                        (float)(j + 1), race};
   float xn[12];
 #pragma unroll
@@ -1080,7 +1080,7 @@ __device__ __forceinline__ float apply_gumbel_mlp(float lg_clean, int j, const C
     res = __fmaf_rn(W.w2[k], h, res);
   }
   // Protect high-confidence code & long-context spans (singleton nucleus at top_p < 1) from negative prose-mean bias.
-  if (sp.top_p < 1.f && (lg_clean > 1.0f || gap_12 > 3.0f) && res < 0.f) res = 0.f;
+  if (use_guard && sp.top_p < 1.f && (lg_clean > 1.0f || gap_12 > 3.0f) && res < 0.f) res = 0.f;
   return __fadd_rn(lg_clean, res);
 }
 
@@ -1089,7 +1089,7 @@ __global__ void __launch_bounds__(32) cf_mlp_kernel(const float* grec, const flo
                                                     const int* ids, float* conf, int dbg, float* rawout,
                                                     float tail_a, float tail_b, const NoiseSamp* nz,
                                                     const NoiseSamp* samp, const int* start, int gumbel_mlp_on,
-                                                    float ca, float cb) {
+                                                    float ca, float cb, int gumbel_v20) {
   __shared__ float s_raw[kCfIn], s_x[kCfIn], s_c[kDraft], s_h[kCfHid], s_out[kCfD];
   pdl_trigger();
   pdl_wait();
@@ -1165,9 +1165,12 @@ __global__ void __launch_bounds__(32) cf_mlp_kernel(const float* grec, const flo
       } else if (use_gmlp) {
         const Cand2 gc = gcand[j];
         const int d_tok = ids[1 + j];
-        const GumbelMlpW& W = (gsp.top_p >= 0.999f) ? kGumbelMlpP10 : kGumbelMlpP95;
+        const bool use_v20_p95 = gumbel_v20 && (gsp.temperature >= 0.8f) && (gsp.top_p < 0.999f);
+        const GumbelMlpW& W = (gsp.top_p >= 0.999f) ? kGumbelMlpP10
+                              : use_v20_p95          ? kGumbelMlpP95V20
+                                                     : kGumbelMlpP95;
         lg = apply_gumbel_mlp(lg_clean, j, gc, d_tok, s_raw[kCfD + j], s_raw[2 * kCfD + j], prev_nm, gsp,
-                              st_pos + 1 + j, W);
+                              st_pos + 1 + j, W, use_v20_p95, !use_v20_p95);
         prev_nm = (d_tok == gc.id1) ? 0.f : 1.f;
       }
       p *= 1.f / (1.f + expf(-lg));
@@ -1190,7 +1193,8 @@ __global__ void __launch_bounds__(32) cf_mlp_batch_kernel(const float* grec, int
                                                           const Cand2* bgcand, const int* bids, float* bconf,
                                                           const int* ent, float tail_a, float tail_b,
                                                           const NoiseSamp* nz, const NoiseSamp* samp,
-                                                          const int* bstart, int gumbel_mlp_on, float ca, float cb) {
+                                                          const int* bstart, int gumbel_mlp_on, float ca, float cb,
+                                                          int gumbel_v20) {
   __shared__ float s_raw[kCfIn], s_x[kCfIn], s_c[kDraft], s_h[kCfHid], s_out[kCfD];
   pdl_trigger();
   pdl_wait();
@@ -1273,9 +1277,12 @@ __global__ void __launch_bounds__(32) cf_mlp_batch_kernel(const float* grec, int
       } else if (use_gmlp) {
         const Cand2 gc = bgcand[j * kCandStride + q];
         const int d_tok = bids[8 * e + 1 + j];
-        const GumbelMlpW& W = (gsp.top_p >= 0.999f) ? kGumbelMlpP10 : kGumbelMlpP95;
+        const bool use_v20_p95 = gumbel_v20 && (gsp.temperature >= 0.8f) && (gsp.top_p < 0.999f);
+        const GumbelMlpW& W = (gsp.top_p >= 0.999f) ? kGumbelMlpP10
+                              : use_v20_p95          ? kGumbelMlpP95V20
+                                                     : kGumbelMlpP95;
         lg = apply_gumbel_mlp(lg_clean, j, gc, d_tok, s_raw[kCfD + j], s_raw[2 * kCfD + j], prev_nm, gsp,
-                              st_pos + 1 + j, W);
+                              st_pos + 1 + j, W, use_v20_p95, !use_v20_p95);
         prev_nm = (d_tok == gc.id1) ? 0.f : 1.f;
       }
       conf[j] = lg;
@@ -2205,9 +2212,10 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
       const GatherSeg g{cf_rec_, (size_t)nd * 16, cf_grec_, (size_t)nd * 16, (size_t)nd * 16, 1};
       comm_->all_gather(&g, 1, s);  // COLLECTIVE: all-gather of the ranks' (max, second, sum exp) per depth
     }
+    static const int gumbel_v20 = !(getenv("DSGB10_GUMBEL_V20") && atoi(getenv("DSGB10_GUMBEL_V20")) == 0);
     launch(cf_mlp_kernel, dim3(1), dim3(32), 0, s, true, (const float*)cf_grec_, (const float*)cf_w_,
            (const Cand2*)b.gcand, (const int*)ids_, conf_, cf_dbg_, cf_raw_, cf_tail_[0], cf_tail_[1],
-           cpl_, samp_, (const int*)b.start, cf_gmlp, cpl_cf_[0], cpl_cf_[1]);
+           cpl_, samp_, (const int*)b.start, cf_gmlp, cpl_cf_[0], cpl_cf_[1], gumbel_v20);
   }
   comm_->prefetch_join(s);
 }
@@ -2541,9 +2549,10 @@ void Draft::draft_batch_head(const BatchPass& p, int R, int ndb, cudaStream_t s)
       const GatherSeg g{b.bcf_rec, bytes, b.bcf_grec, bytes, bytes, 1};
       comm_->all_gather(&g, 1, s);  // <= 10 KB across 4 ranks (~5 us)
     }
+    static const int gumbel_v20 = !(getenv("DSGB10_GUMBEL_V20") && atoi(getenv("DSGB10_GUMBEL_V20")) == 0);
     launch(cf_mlp_batch_kernel, dim3(p.n), dim3(32), 0, s, true, (const float*)b.bcf_grec, p.n, cf_nd,
            (const float*)cf_w_, (const Cand2*)b.bgcand, (const int*)b.bids, b.bconf, p.ent, cf_tail_[0], cf_tail_[1],
-           cpl_, samp_, (const int*)b.bstart, cf_gmlp, cpl_cf_[0], cpl_cf_[1]);
+           cpl_, samp_, (const int*)b.bstart, cf_gmlp, cpl_cf_[0], cpl_cf_[1], gumbel_v20);
   }
 }
 
