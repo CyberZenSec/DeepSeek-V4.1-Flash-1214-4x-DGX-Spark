@@ -7,7 +7,7 @@
   ],
   "bridge_commit": "93eddc6",
   "profile": "balanced",
-  "hardware": "4x NVIDIA DGX Spark (GB10, 512 GiB unified, switchless 2x200G CX7 hairpin)",
+  "hardware": "4x NVIDIA DGX Spark (GB10, 512 GiB unified, switchless hairpin)",
   "bench_py_idle": {
     "c1_code_median_tps": 154.4,
     "c1_code_peak_tps": 159.5,

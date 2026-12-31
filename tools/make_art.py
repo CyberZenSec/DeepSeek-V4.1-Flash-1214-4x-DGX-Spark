@@ -222,7 +222,7 @@ def render(data):
     banner.text(55, 76, 'NVIDIA  /  4 × DGX SPARK', 23, GREEN, 700)
     banner.text(52, 161, 'DeepSeek V4.1 Flash', 71, LIGHT, 750)
     banner.text(55, 219, '1214     /     Balanced + Lossless', 35, BLUE, 650)
-    banner.text(55, 291, '512 GiB unified memory     •     2 × 200G ConnectX-7     •     TP = 4', 23, MUTED)
+    banner.text(55, 291, '512 GiB unified memory     •     switchless hairpin     •     TP = 4', 23, MUTED)
     for x, y, w, h in [(905, 84, 230, 6), (905, 248, 230, 6), (903, 84, 6, 168), (1132, 84, 6, 168)]:
         banner.rect(x, y, w, h, BLUE)
     for i, (x, y) in enumerate([(906, 87), (1135, 87), (1135, 251), (906, 251)]):

@@ -1,4 +1,4 @@
-# 4x NVIDIA DGX Spark switchless 200G ConnectX-7 ring topology.
+# 4x NVIDIA DGX Spark switchless hairpin topology.
 # Copy to fleet.conf and edit hostnames, SSH targets, and ring IPs for your cluster:
 #   cp fleet.conf.example fleet.conf
 #

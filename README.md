@@ -9,7 +9,7 @@
 ![Balanced HumanEval](https://img.shields.io/badge/Balanced%20HumanEval-158%20of%20164-7c3aed?style=flat-square)
 <!-- balanced badges end -->
 
-Production recipe for running **[`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)** locally on **4× NVIDIA DGX Spark** (GB10 `sm_121a`, 512 GiB unified memory, TP=4 over a switchless 2×200G ConnectX-7 hairpin ring).
+Production recipe for running **[`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)** locally on **4× NVIDIA DGX Spark** (GB10 `sm_121a`, 512 GiB unified memory, TP=4 over a switchless hairpin ring).
 
 Start with **`PROFILE=balanced`** for everyday coding and concurrent requests. Choose **`PROFILE=lossless`** when you need reproducible token scores across batch sizes. Both profiles support long conversations, file rewrites, multimodal input and a standalone Anthropic `/v1/messages` bridge for Claude Code.
 
@@ -169,9 +169,9 @@ Edit `fleet.conf` with your 4 hostnames, SSH targets, and ring IPs. `.env` defau
 ./prepare-weights.sh --abliterated
 ```
 
-Converts `rank0.dsw`–`rank3.dsw` (`72.38 GiB/rank`), packs Engram shards (`engram-l1`/`l14`), generates `$HOME/api-key` if missing, and distributes shards to ranks 1–3 over the 200G ring.
+Converts `rank0.dsw`–`rank3.dsw` (`72.38 GiB/rank`), packs Engram shards (`engram-l1`/`l14`), generates `$HOME/api-key` if missing, and distributes shards to ranks 1–3 over the ring.
 
-### 4. Enable ConnectX-7 Hardware ASIC Hairpin (Recommended)
+### 4. Enable switchless hairpin (recommended)
 
 ```bash
 bash networking/generate-hairpin-conf.sh ./fleet.conf
@@ -246,7 +246,7 @@ claude --effort high
 | `start.sh`, `stop.sh`, `status.sh`, `smoke.sh` | Cluster lifecycle, health/RAM/hairpin status, and live smoke test |
 | `vision-enc.sh`, `vision.Dockerfile` | Multimodal image & video encoder sidecar (`dsgx10-vision:v2`, startup warm-up, 200 images / 80K rows) |
 | `tools/anthropic_bridge.py`, `tools/bench/` | Claude Code bridge, [profile sweep](tools/bench/refresh.py), [HumanEval](tools/bench/humaneval.py), [vision](tools/bench/vision_refresh.py), [long follow-ups](tools/bench/warm_suffix.py), [concurrent requests](tools/bench/prefill_burst.py) and [speculative decoding](tools/bench/spec_row_ab.py) |
-| `networking/` | ConnectX-7 hardware ASIC hairpin kit (`cx7_tx_tag.c`, `generate-hairpin-conf.sh`, `setup-nic-hairpin.sh`) |
+| `networking/` | Switchless hairpin kit (`cx7_tx_tag.c`, `generate-hairpin-conf.sh`, `setup-nic-hairpin.sh`) |
 | `ds41f-4xgx10-switchless/` | C++/CUDA/Rust inference engine (`dsgb10_rank`, `dsfront`, `wave12_gate.py`, vision encoder) |
 | `docs/`, `results/1214/` | [`RECIPE-1214.md`](docs/RECIPE-1214.md), [`HAIRPIN.md`](docs/HAIRPIN.md), [`TUNING.md`](docs/TUNING.md), graphics (`docs/assets/`), and raw `1214` benchmark/acceptance artifacts |
 

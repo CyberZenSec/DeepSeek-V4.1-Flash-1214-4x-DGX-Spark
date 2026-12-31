@@ -30,7 +30,7 @@ Measured on **2026-12-31** with thinking off and temperature zero. Solo decode e
 # 4× NVIDIA DGX Spark — Wave 12 Final Full Benchmark, `c=1` Workloads & OpenLLMs IQ v1 Report
 
 **Date:** 2026-12-05  
-**Cluster:** 4× NVIDIA DGX Spark (GB10 `sm_121a`, 128 GiB unified LPDDR5X @ 273 GB/s each, 512 GiB aggregate, switchless 200G RoCEv2 ConnectX-7 ring with hardware ASIC hairpin)  
+**Cluster:** 4× NVIDIA DGX Spark (GB10 `sm_121a`, 128 GiB unified LPDDR5X @ 273 GB/s each, 512 GiB aggregate, switchless hairpin)<br>
 **Engine:** Pico v2 (`dsgb10_rank` + `dsfront`), `spark-max` Wave 12 Final (`7630149`..`4cec002` / `a3c9df0`)  
 **Model:** `DeepSeek-V4.1-Flash-1017` (Keys-abliterated `wo_b` layers 10–35 overlay)  
 **Raw Data:** `results/decode_workloads.json`, `results/full-bench.json`, `results/kl_comparison.json` · Live Hub: https://openllms.bonellisystems.com/

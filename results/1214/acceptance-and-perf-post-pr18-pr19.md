@@ -1,7 +1,7 @@
 # Live Acceptance & Performance Verification (`PROFILE=balanced`, post-PR #18 & PR #19)
 
 **Date:** 2026-12-15
-**Stack:** `DeepSeek-V4.1-Flash-1214` (+ simultaneous `DeepSeek-V4.1-Flash-1214-a4.0` overlay) on 4× NVIDIA DGX Spark (GB10, TP=4, switchless 2×200G ConnectX-7 hairpin), `PROFILE=balanced` (`DEC_FP4=0`, `WIDE_FP4=0`, `OEA=4,12,9`, `FQ_RENORM=0`, PR #37 Engram `iowq_affinity`, MiaAI-Lab PR #18 vision warm-up, MiaAI-Lab PR #19 `SessionTable::unplan()` + `PlanGuard`).
+**Stack:** `DeepSeek-V4.1-Flash-1214` (+ simultaneous `DeepSeek-V4.1-Flash-1214-a4.0` overlay) on 4× NVIDIA DGX Spark (GB10, TP=4, switchless hairpin), `PROFILE=balanced` (`DEC_FP4=0`, `WIDE_FP4=0`, `OEA=4,12,9`, `FQ_RENORM=0`, PR #37 Engram `iowq_affinity`, MiaAI-Lab PR #18 vision warm-up, MiaAI-Lab PR #19 `SessionTable::unplan()` + `PlanGuard`).
 **Raw sweep artifact:** [`perf-sweep-post-pr18-pr19.json`](perf-sweep-post-pr18-pr19.json)
 
 ---

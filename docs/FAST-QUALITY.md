@@ -1,6 +1,6 @@
 # fast-quality: Wave 11 max-speed with its quality bugs fixed, at most of its speed
 
-Work on 2026-12-05 and 2026-12-06 on a four-box DGX Spark ring (TP4, switchless ConnectX-7 ring, hairpin on, 16 slots), following up an A/B comparison of the max-speed and lossless profiles on the same ring. That comparison found broken tool-call/JSON answers under load, more thinking runaways, and repetitive long answers at low temperature in max-speed.
+Work on 2026-12-05 and 2026-12-06 on a four-box DGX Spark ring (TP4, switchless hairpin, 16 slots), following up an A/B comparison of the max-speed and lossless profiles on the same ring. That comparison found broken tool-call/JSON answers under load, more thinking runaways, and repetitive long answers at low temperature in max-speed.
 
 - **Run it:** `PROFILE=fast-quality ./start.sh`, or `PROFILE=fast-quality` in `.env`.
 - **Upstream Wave 12:** this work was measured on the Wave 11 base and then merged onto upstream Wave 12. Wave 12 changed `max-speed` itself (no relaxed acceptance, no pruning, `OEA=2`), so `fast-quality` is now its own profile block in `start.sh`. Section 7 has the results on the merged build, against Wave 12's `max-speed`.

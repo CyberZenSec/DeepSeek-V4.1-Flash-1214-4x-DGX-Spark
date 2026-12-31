@@ -1,4 +1,4 @@
-# ConnectX-7 Hardware ASIC Hairpin (`DSGB10_RING_DIRECT=3`)
+# Switchless hairpin (`DSGB10_RING_DIRECT=3`)
 
 On a switchless 4× DGX Spark ring, adjacent ranks (`0↔1`, `1↔2`, `2↔3`, `3↔0`) communicate in 1 direct hop over 200G RoCEv2, while opposite ranks (`0↔2` and `1↔3`) normally require a CPU relay hop through an intermediate Spark.
 
