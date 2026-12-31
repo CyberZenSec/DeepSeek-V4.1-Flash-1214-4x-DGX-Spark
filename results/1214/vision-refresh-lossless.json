@@ -1,0 +1,67 @@
+{
+  "profile": "lossless",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "utc": "2026-12-31T15:46:53.067738+00:00",
+  "runs": [
+    {
+      "color": "red",
+      "reused": false,
+      "prompt": 517,
+      "cached": 0,
+      "output": 2,
+      "digest": "ba19e9c3d5f49882ddaafed4f286a8a81491150426d321179270e27e74a89097",
+      "first_ms": 371.41,
+      "total_ms": 421.21
+    },
+    {
+      "color": "red",
+      "reused": true,
+      "prompt": 517,
+      "cached": 324,
+      "output": 2,
+      "digest": "ba19e9c3d5f49882ddaafed4f286a8a81491150426d321179270e27e74a89097",
+      "first_ms": 167.4,
+      "total_ms": 214.92
+    },
+    {
+      "color": "blue",
+      "reused": false,
+      "prompt": 517,
+      "cached": 0,
+      "output": 2,
+      "digest": "ec7d56a01607001e6401366417c5e2eb00ffa0df17ca1a9a831e0b32c8f11bf7",
+      "first_ms": 309.85,
+      "total_ms": 359.12
+    },
+    {
+      "color": "blue",
+      "reused": true,
+      "prompt": 517,
+      "cached": 324,
+      "output": 2,
+      "digest": "ec7d56a01607001e6401366417c5e2eb00ffa0df17ca1a9a831e0b32c8f11bf7",
+      "first_ms": 164.47,
+      "total_ms": 210.97
+    },
+    {
+      "color": "green",
+      "reused": false,
+      "prompt": 517,
+      "cached": 0,
+      "output": 2,
+      "digest": "d486dfbd5fb578340bccbdd0a662527eab38550648d5f44517e5ac71b8824703",
+      "first_ms": 348.65,
+      "total_ms": 398.12
+    },
+    {
+      "color": "green",
+      "reused": true,
+      "prompt": 517,
+      "cached": 324,
+      "output": 2,
+      "digest": "d486dfbd5fb578340bccbdd0a662527eab38550648d5f44517e5ac71b8824703",
+      "first_ms": 170.57,
+      "total_ms": 221.98
+    }
+  ]
+}

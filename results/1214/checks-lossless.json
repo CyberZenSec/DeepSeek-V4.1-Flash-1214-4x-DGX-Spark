@@ -1,0 +1,97 @@
+{
+  "profile": "lossless",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "utc": "2026-12-31T15:48:24Z",
+  "ruler": [
+    {
+      "depth": "16K",
+      "ptok": 15687,
+      "seed": 910000,
+      "niah4": "4/4",
+      "niah4_pct": 100.0,
+      "var_track": true,
+      "agg_count": true,
+      "multihop_qa": true,
+      "score_pct": 100.0,
+      "cache_hit_q2_pct": 98.7
+    },
+    {
+      "depth": "32K",
+      "ptok": 31047,
+      "seed": 910097,
+      "niah4": "4/4",
+      "niah4_pct": 100.0,
+      "var_track": true,
+      "agg_count": false,
+      "multihop_qa": true,
+      "score_pct": 85.7,
+      "cache_hit_q2_pct": 99.3
+    },
+    {
+      "depth": "64K",
+      "ptok": 61768,
+      "seed": 910194,
+      "niah4": "4/4",
+      "niah4_pct": 100.0,
+      "var_track": true,
+      "agg_count": false,
+      "multihop_qa": true,
+      "score_pct": 85.7,
+      "cache_hit_q2_pct": 99.7
+    },
+    {
+      "depth": "128K",
+      "ptok": 123207,
+      "seed": 910291,
+      "niah4": "4/4",
+      "niah4_pct": 100.0,
+      "var_track": true,
+      "agg_count": false,
+      "multihop_qa": true,
+      "score_pct": 85.7,
+      "cache_hit_q2_pct": 99.8
+    },
+    {
+      "depth": "256K",
+      "ptok": 246087,
+      "seed": 910388,
+      "niah4": "4/4",
+      "niah4_pct": 100.0,
+      "var_track": true,
+      "agg_count": true,
+      "multihop_qa": true,
+      "score_pct": 100.0,
+      "cache_hit_q2_pct": 99.9
+    }
+  ],
+  "structured": {
+    "short_1k_think_off": {
+      "json_valid": "5/5",
+      "json_schema_ok": "5/5",
+      "tool_called": "5/5",
+      "tool_schema_ok": "5/5",
+      "overall_adherence_pct": 100.0
+    },
+    "short_1k_think_on": {
+      "json_valid": "5/5",
+      "json_schema_ok": "5/5",
+      "tool_called": "5/5",
+      "tool_schema_ok": "5/5",
+      "overall_adherence_pct": 100.0
+    },
+    "long_64k_think_off": {
+      "json_valid": "5/5",
+      "json_schema_ok": "4/5",
+      "tool_called": "5/5",
+      "tool_schema_ok": "5/5",
+      "overall_adherence_pct": 90.0
+    },
+    "long_64k_think_on": {
+      "json_valid": "5/5",
+      "json_schema_ok": "5/5",
+      "tool_called": "5/5",
+      "tool_schema_ok": "5/5",
+      "overall_adherence_pct": 100.0
+    }
+  }
+}

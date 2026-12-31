@@ -1,119 +1,317 @@
 {
- "banner": {
-  "subtitle": "DeepSeek V4.1 Flash on 4x DGX Spark  ·  dsgx10 fork  ·  1M context  ·  images + video",
-  "stats": [
-   [
-    "90/147",
-    "chat/code, 1 user, tok/s"
-   ],
-   [
-    "413",
-    "16 users, distinct, tok/s"
-   ],
-   [
-    "1M",
-    "context"
-   ],
-   [
-    "10.8k",
-    "prefill tok/s"
-   ]
-  ]
- },
- "charts": [
-  {
-   "file": "c16.png",
-   "title": "16 users: total decode tok/s",
-   "sub": "4x DGX Spark (GB10) · TP4 over a 200G RoCE switch · 512 tok · temp 0",
-   "rows": [
-    [
-     "pico-dgx  distinct",
-     413,
-     "16 different prompts",
-     true
+  "balanced": {
+    "date": "2026-12-31",
+    "seed": 83711,
+    "model": "DeepSeek-V4.1-Flash-1214",
+    "chat": {
+      "tok_s": 89.9,
+      "min": 84.3,
+      "max": 99.8,
+      "first_ms": 95.9
+    },
+    "code": {
+      "tok_s": 160.3,
+      "min": 149.7,
+      "max": 172.3,
+      "first_ms": 95.3
+    },
+    "c2": {
+      "tok_s": 221.6,
+      "first_ms": 115.6
+    },
+    "c4": {
+      "tok_s": 290.8,
+      "first_ms": 138.0
+    },
+    "c8": {
+      "tok_s": 467.4,
+      "first_ms": 162.0
+    },
+    "c16": {
+      "tok_s": 637.6,
+      "first_ms": 199.6
+    },
+    "c32": {
+      "tok_s": 909.4,
+      "first_ms": 300.7
+    },
+    "c64": {
+      "tok_s": 1266.5,
+      "first_ms": 373.3
+    },
+    "distinct": {
+      "tok_s": 526.6,
+      "first_ms": 246.1
+    },
+    "edit32": {
+      "tok_s": 406.0,
+      "first_ms": 215.6
+    },
+    "edit64": {
+      "tok_s": 520.5,
+      "first_ms": 248.1
+    },
+    "p16": {
+      "tokens": 16408,
+      "cold_ms": 803.0,
+      "tok_s": 20433,
+      "warm_ms": 118.7,
+      "finish_ms": 157.9
+    },
+    "p32": {
+      "tokens": 32788,
+      "cold_ms": 1523.74,
+      "tok_s": 21518,
+      "warm_ms": 119.2,
+      "finish_ms": 166.4
+    },
+    "p64": {
+      "tokens": 65562,
+      "cold_ms": 2993.52,
+      "tok_s": 21901,
+      "warm_ms": 125.7,
+      "finish_ms": 175.2
+    },
+    "p128": {
+      "tokens": 131096,
+      "cold_ms": 5943.27,
+      "tok_s": 22058,
+      "warm_ms": 131.2,
+      "finish_ms": 172.6
+    },
+    "p256": {
+      "tokens": 262164,
+      "cold_ms": 12138.72,
+      "tok_s": 21597,
+      "warm_ms": 144.1,
+      "finish_ms": 187.1
+    },
+    "p512": {
+      "tokens": 524314,
+      "cold_ms": 25503.72,
+      "tok_s": 20558,
+      "warm_ms": 162.5,
+      "finish_ms": 203.5
+    },
+    "p735": {
+      "tokens": 752668,
+      "cold_ms": 38047.06,
+      "tok_s": 19783,
+      "warm_ms": 174.2,
+      "finish_ms": 216.3
+    },
+    "vision": {
+      "new": 348.4,
+      "reused": 159.6
+    },
+    "human": {
+      "profile": "balanced",
+      "model": "DeepSeek-V4.1-Flash-1214",
+      "utc": "2026-12-31T15:39:46.023755+00:00",
+      "concurrency": 16,
+      "temperature": 0,
+      "thinking": false,
+      "max_tokens": 512,
+      "passed": 158,
+      "total": 164,
+      "pass_at_1_pct": 96.34,
+      "total_completion_tokens": 30057,
+      "total_wall_s": 63.418,
+      "aggregate_tok_s": 474.0,
+      "failed_tasks": [
+        "HumanEval/32",
+        "HumanEval/106",
+        "HumanEval/130",
+        "HumanEval/132",
+        "HumanEval/140",
+        "HumanEval/145"
+      ]
+    },
+    "quality": {
+      "HumanEval \u00b7 pass@1": 96.34,
+      "Document recall": 94.29,
+      "JSON + tool calls": 95.0,
+      "AIME 2025 + 2026": 100.0,
+      "GPQA Diamond": 91.92,
+      "MATH-500 L5 \u00b7 strict": 97.01,
+      "IFEval \u00b7 prompt loose": 90.39
+    },
+    "recall_seeds": [
+      910000,
+      910097,
+      910194,
+      910291,
+      910388
     ],
-    [
-     "pico-dgx  copies",
-     441,
-     "same prompts repeated (v1 build)",
-     true
+    "recall": [
+      7,
+      6,
+      6,
+      7,
+      7
     ],
-    [
-     "sglang tp4",
-     427,
-     "copies",
-     false
-    ],
-    [
-     "upstream dsgx10",
-     177,
-     "copies",
-     false
-    ]
-   ],
-   "note": "copies share experts and drafts, so they score ~15% higher than distinct prompts; we lead with distinct"
+    "structured": {
+      "short_1k_think_off": 9,
+      "short_1k_think_on": 10,
+      "long_64k_think_off": 9,
+      "long_64k_think_on": 10
+    }
   },
-  {
-   "file": "c1.png",
-   "title": "1 user: decode tok/s",
-   "sub": "1 user · temp 0 · our bench (not sparkDash) · 2026-11-19",
-   "rows": [
-    [
-     "pico-dgx  code",
-     147,
-     "3-prompt bench",
-     true
+  "lossless": {
+    "date": "2026-12-31",
+    "seed": 83712,
+    "model": "DeepSeek-V4.1-Flash-1214",
+    "chat": {
+      "tok_s": 88.8,
+      "min": 85.9,
+      "max": 96.9,
+      "first_ms": 94.5
+    },
+    "code": {
+      "tok_s": 156.7,
+      "min": 146.8,
+      "max": 165.2,
+      "first_ms": 99.3
+    },
+    "c2": {
+      "tok_s": 185.8,
+      "first_ms": 125.3
+    },
+    "c4": {
+      "tok_s": 256.1,
+      "first_ms": 135.7
+    },
+    "c8": {
+      "tok_s": 351.2,
+      "first_ms": 168.9
+    },
+    "c16": {
+      "tok_s": 462.2,
+      "first_ms": 201.8
+    },
+    "c32": {
+      "tok_s": 611.2,
+      "first_ms": 220.2
+    },
+    "c64": {
+      "tok_s": 671.7,
+      "first_ms": 450.4
+    },
+    "distinct": {
+      "tok_s": 395.9,
+      "first_ms": 263.9
+    },
+    "edit32": {
+      "tok_s": 282.3,
+      "first_ms": 238.9
+    },
+    "edit64": {
+      "tok_s": 292.0,
+      "first_ms": 309.4
+    },
+    "p16": {
+      "tokens": 16408,
+      "cold_ms": 1533.89,
+      "tok_s": 10697,
+      "warm_ms": 118.6,
+      "finish_ms": 158.4
+    },
+    "p32": {
+      "tokens": 32788,
+      "cold_ms": 2261.72,
+      "tok_s": 14497,
+      "warm_ms": 128.8,
+      "finish_ms": 167.6
+    },
+    "p64": {
+      "tokens": 65562,
+      "cold_ms": 4431.21,
+      "tok_s": 14796,
+      "warm_ms": 125.2,
+      "finish_ms": 165.0
+    },
+    "p128": {
+      "tokens": 131096,
+      "cold_ms": 8831.85,
+      "tok_s": 14844,
+      "warm_ms": 132.4,
+      "finish_ms": 172.4
+    },
+    "p256": {
+      "tokens": 262164,
+      "cold_ms": 17795.52,
+      "tok_s": 14732,
+      "warm_ms": 144.8,
+      "finish_ms": 185.5
+    },
+    "p512": {
+      "tokens": 524314,
+      "cold_ms": 36737.54,
+      "tok_s": 14272,
+      "warm_ms": 162.2,
+      "finish_ms": 203.1
+    },
+    "p735": {
+      "tokens": 752668,
+      "cold_ms": 54119.9,
+      "tok_s": 13907,
+      "warm_ms": 181.5,
+      "finish_ms": 230.6
+    },
+    "vision": {
+      "new": 348.6,
+      "reused": 167.4
+    },
+    "human": {
+      "profile": "lossless",
+      "model": "DeepSeek-V4.1-Flash-1214",
+      "utc": "2026-12-31T15:48:24.425555+00:00",
+      "concurrency": 16,
+      "temperature": 0,
+      "thinking": false,
+      "max_tokens": 512,
+      "passed": 159,
+      "total": 164,
+      "pass_at_1_pct": 96.95,
+      "total_completion_tokens": 29206,
+      "total_wall_s": 86.253,
+      "aggregate_tok_s": 338.6,
+      "failed_tasks": [
+        "HumanEval/32",
+        "HumanEval/106",
+        "HumanEval/132",
+        "HumanEval/140",
+        "HumanEval/145"
+      ]
+    },
+    "quality": {
+      "HumanEval \u00b7 pass@1": 96.95,
+      "Document recall": 91.43,
+      "JSON + tool calls": 97.5,
+      "AIME 2025 + 2026": 98.33,
+      "GPQA Diamond": 88.89,
+      "MATH-500 L5 \u00b7 strict": 96.27,
+      "IFEval \u00b7 prompt loose": 91.5
+    },
+    "recall_seeds": [
+      910000,
+      910097,
+      910194,
+      910291,
+      910388
     ],
-    [
-     "  before  code",
-     136.6,
-     "3-prompt bench",
-     false
+    "recall": [
+      7,
+      6,
+      6,
+      6,
+      7
     ],
-    [
-     "upstream  code",
-     140,
-     "3-prompt bench",
-     false
-    ],
-    [
-     "sglang    code",
-     117,
-     "3-prompt bench",
-     false
-    ],
-    [
-     "pico-dgx  chat",
-     89.5,
-     "320-prompt set",
-     true
-    ],
-    [
-     "  before  chat",
-     86.2,
-     "320-prompt set",
-     false
-    ],
-    [
-     "pico-dgx  chat",
-     84,
-     "3-prompt bench",
-     true
-    ],
-    [
-     "upstream  chat",
-     80,
-     "3-prompt bench",
-     false
-    ],
-    [
-     "sglang    chat",
-     64,
-     "3-prompt bench",
-     false
-    ]
-   ],
-   "note": "chat is shown on both prompt sets; upstream and sglang were only measured on the 3-prompt bench"
+    "structured": {
+      "short_1k_think_off": 10,
+      "short_1k_think_on": 10,
+      "long_64k_think_off": 9,
+      "long_64k_think_on": 10
+    }
   }
- ]
 }

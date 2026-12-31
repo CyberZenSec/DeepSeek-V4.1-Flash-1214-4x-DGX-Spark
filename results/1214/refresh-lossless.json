@@ -1,0 +1,2039 @@
+{
+  "profile": "lossless",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "seed": 83712,
+  "start_utc": "2026-12-31T15:40:45.586356+00:00",
+  "temperature": 0,
+  "thinking": false,
+  "runs": [
+    {
+      "kind": "warmup",
+      "clients": 1,
+      "limit": 8,
+      "requests": [
+        {
+          "prompt": 8,
+          "cached": 0,
+          "output": 8,
+          "digest": "391a20e2c86bcf408c0b3c1e054f25c7cc5fe71c6fa2e08664bb5bdaa3ad2ff7",
+          "first_ms": 40.76,
+          "total_ms": 141.19
+        }
+      ]
+    },
+    {
+      "kind": "chat",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 27,
+          "cached": 0,
+          "output": 263,
+          "digest": "f61b6014c838c0ea499b821f76e5cf78c57abaef7d5a443ecb32d016fdff7f99",
+          "first_ms": 96.02,
+          "total_ms": 2800.57
+        }
+      ]
+    },
+    {
+      "kind": "chat",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "c11ee666c7f0a8f73466edcc9f9fb27548b3a49cbae057e03e14094be673f262",
+          "first_ms": 94.48,
+          "total_ms": 6019.37
+        }
+      ]
+    },
+    {
+      "kind": "chat",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 27,
+          "cached": 0,
+          "output": 512,
+          "digest": "616b4697ae0e1795a4e939d47b060b099550d95eee673afd97149426f0481a86",
+          "first_ms": 93.17,
+          "total_ms": 6038.3
+        }
+      ]
+    },
+    {
+      "kind": "chat",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 27,
+          "cached": 0,
+          "output": 241,
+          "digest": "4234b0b23a49351b5bbe25d3c0a56ed1853c8cc013bdcf9faacd88efa5628c6f",
+          "first_ms": 94.54,
+          "total_ms": 2581.56
+        }
+      ]
+    },
+    {
+      "kind": "chat",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "d9b4055b041af94b3414b12c68da8292b83ecc48af039b6193140a2388579eec",
+          "first_ms": 94.83,
+          "total_ms": 5744.54
+        }
+      ]
+    },
+    {
+      "kind": "chat",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 27,
+          "cached": 0,
+          "output": 512,
+          "digest": "ccc286b980e5473073c7e9049dc1a19fd8082ccc1c65e48442bc410a3f1c4547",
+          "first_ms": 110.07,
+          "total_ms": 5907.7
+        }
+      ]
+    },
+    {
+      "kind": "chat",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 27,
+          "cached": 0,
+          "output": 268,
+          "digest": "0b17803ed12c262e979425c6679ec8a7e1051c215368ade86114766e35d695dd",
+          "first_ms": 101.48,
+          "total_ms": 2859.85
+        }
+      ]
+    },
+    {
+      "kind": "chat",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "834d9254d4c97539910c5ded9857a31d1a9e57897d890d65c537865643f73213",
+          "first_ms": 94.43,
+          "total_ms": 5850.63
+        }
+      ]
+    },
+    {
+      "kind": "chat",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 27,
+          "cached": 0,
+          "output": 512,
+          "digest": "d304def395223c1f84e2ade50ccfdd907ffe5a905bae3fe4e3dc11e2d4e58ed7",
+          "first_ms": 93.97,
+          "total_ms": 6040.1
+        }
+      ]
+    },
+    {
+      "kind": "code",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 32,
+          "cached": 0,
+          "output": 512,
+          "digest": "70c107c7273a9da074ff43717a6c42cb80579943b65539034cc635e9fc72ae2b",
+          "first_ms": 99.92,
+          "total_ms": 3456.5
+        }
+      ]
+    },
+    {
+      "kind": "code",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "c87728c99f4d0939cb38b7bd3794cda690d6f70ec938ddc4b9bca1ec10b709b3",
+          "first_ms": 93.95,
+          "total_ms": 3263.52
+        }
+      ]
+    },
+    {
+      "kind": "code",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 27,
+          "cached": 0,
+          "output": 512,
+          "digest": "d1ff0a8c9568bc8b231bd3c6c61530b1961b8ad2090a5153c577fbb8dbb6a19a",
+          "first_ms": 102.78,
+          "total_ms": 3321.9
+        }
+      ]
+    },
+    {
+      "kind": "code",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 32,
+          "cached": 0,
+          "output": 512,
+          "digest": "8655ddcaad80a74962994c06a03177d4ef771bec9b09e6cb08777eb344cf2be3",
+          "first_ms": 98.9,
+          "total_ms": 3580.2
+        }
+      ]
+    },
+    {
+      "kind": "code",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "691bd1bcc784974c4e3e01056111c556894dd05a13daa180a5614565b0502b74",
+          "first_ms": 95.48,
+          "total_ms": 3406.2
+        }
+      ]
+    },
+    {
+      "kind": "code",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 27,
+          "cached": 0,
+          "output": 512,
+          "digest": "4d9185ad918c27fcbc191fc2e5fa766b872c66fec23dec432db72614681b4f03",
+          "first_ms": 92.48,
+          "total_ms": 3185.01
+        }
+      ]
+    },
+    {
+      "kind": "code",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 32,
+          "cached": 0,
+          "output": 512,
+          "digest": "2d2104bad4a88adf1c1f16e64d5be29b12251bc3f2c3b534640783462140cd53",
+          "first_ms": 100.71,
+          "total_ms": 3545.74
+        }
+      ]
+    },
+    {
+      "kind": "code",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "fcccc623c019ff7b2499c082e7c4bf920fc9591eba9f1dd54462cfab182466b2",
+          "first_ms": 99.34,
+          "total_ms": 3360.75
+        }
+      ]
+    },
+    {
+      "kind": "code",
+      "clients": 1,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 27,
+          "cached": 0,
+          "output": 512,
+          "digest": "21c4aad04eed13bee2fbb071439794f7395e0499b5e58b34c7fba38806fcc058",
+          "first_ms": 103.49,
+          "total_ms": 3330.91
+        }
+      ]
+    },
+    {
+      "kind": "copies",
+      "clients": 2,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "ca26840c47699be0a96b65c37ca9c98a5153391fc44a814fa4ade28c9be9a691",
+          "first_ms": 125.25,
+          "total_ms": 5512.0
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "92d943b6839b88dabc63a58b923c3ed6e0d84feadff35790a7823b49a8676366",
+          "first_ms": 125.43,
+          "total_ms": 5372.29
+        }
+      ]
+    },
+    {
+      "kind": "copies",
+      "clients": 4,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "23689f2ed622de6f561bba7b749f9ad05c60cc6c850c8fb026253f6d596581e0",
+          "first_ms": 135.71,
+          "total_ms": 7769.22
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "cc623469461da625209b0e134e61a5e0d0607b0e6cc12425a2c6cda5b3da1efe",
+          "first_ms": 135.58,
+          "total_ms": 7995.42
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "37e18ab1277a19d808f9fb20b437446ac6cbc92ba850e4f81824d1321c4d2891",
+          "first_ms": 135.66,
+          "total_ms": 7561.77
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "c258024504de2630fe619f48fcd546bccce3afb8de04b8fdc80a0122298776dc",
+          "first_ms": 135.8,
+          "total_ms": 7995.97
+        }
+      ]
+    },
+    {
+      "kind": "copies",
+      "clients": 8,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "aea788d5d769c177e7c39f2a6268d837457195ddef2d6b5aa49b7aa469c5e5bf",
+          "first_ms": 169.53,
+          "total_ms": 11608.32
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "0b90b5a730a4cdc4a15fcd2cd80a015cada4b373aceb86c496721118b1f7d4e4",
+          "first_ms": 169.12,
+          "total_ms": 11169.15
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "13afcd42634f7fd38542fcf1f4f5fdb9e20529b786f24b169683b3169ad7faa9",
+          "first_ms": 168.77,
+          "total_ms": 11169.23
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "5b0cb7dc98fc2b8806a2cb4fa75cba7d4913c2e375e5934edff3bcad155e3a45",
+          "first_ms": 168.21,
+          "total_ms": 11574.42
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "fbfff43accd27cb094e6d008226ff3e6efa900e29c8c3ee56d0fdc1f11f06534",
+          "first_ms": 167.22,
+          "total_ms": 11167.39
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "5b56b33f4e85c98a68a3b7c79d2094bf62e8e13100d113ece79efe8540c494cb",
+          "first_ms": 168.25,
+          "total_ms": 10954.77
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "79344e323aca62daaa2c008578d2dfcc059903e4a4b09144a7fc107bdbc9ec40",
+          "first_ms": 168.97,
+          "total_ms": 11664.46
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "abf53d9ae6155d1c9307c7a0d00f04e922c5eb5086df65ccc593e843b3b91eaf",
+          "first_ms": 169.02,
+          "total_ms": 11032.17
+        }
+      ]
+    },
+    {
+      "kind": "copies",
+      "clients": 16,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "4857301515f7dc353f5a72e25baed9d8b17d607bc1175f6d339451447c74a72c",
+          "first_ms": 201.59,
+          "total_ms": 17356.0
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "09ecdf750c45500141f67e2c35dc0f4ea729ba7be63c8e62c0b50945062d032e",
+          "first_ms": 202.14,
+          "total_ms": 17122.6
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "3dd3c35d3cb693b16a02f3732fe7b20797a08b50757167ca9e4c04b92e5d0064",
+          "first_ms": 202.64,
+          "total_ms": 17418.54
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "ee2bc2339e5def02786c944703b789abaaea4cea21e8b573c6fcecf85526f8cd",
+          "first_ms": 200.47,
+          "total_ms": 16931.26
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "050ccb9588bee498934547b5dc8860881c01a5d95972aac813c2a7c039ede2c9",
+          "first_ms": 201.36,
+          "total_ms": 17123.15
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "93d20b0fc5cbeed24a9caf7296c94a9be4318d6c72edc5390aa93d1bfaf062a4",
+          "first_ms": 202.04,
+          "total_ms": 16392.89
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "38cc2834d3b79a1b71d96703fdcff740961ca0a0f5a99c60f752208057240cb7",
+          "first_ms": 199.65,
+          "total_ms": 16930.25
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "8c6054528d7ebc4554a30d45d93f8979bc53a261b396a9867d8d6ad38acc78a2",
+          "first_ms": 201.71,
+          "total_ms": 17722.91
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "633dacf4cf14bd6ba7dd4f6bd8d30cfd940bfe6bfa7625f577e0ba277dc7a641",
+          "first_ms": 201.25,
+          "total_ms": 16618.08
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "1b95613bc581eb6de5d7466e4f739118f8a3d75c45756b5f05e64a9dc5ccbbea",
+          "first_ms": 201.47,
+          "total_ms": 17356.08
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "fe92ded30a141106cd12c6676dfe17f554d00cfe9f7ed95cdb4eeabc6d5faf9d",
+          "first_ms": 201.85,
+          "total_ms": 17570.28
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "255179621894b3097059af177ca2c1cf7759b988ea29a9ba607cc6f66f20b10e",
+          "first_ms": 201.97,
+          "total_ms": 16826.97
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "aea788d5d769c177e7c39f2a6268d837457195ddef2d6b5aa49b7aa469c5e5bf",
+          "first_ms": 202.05,
+          "total_ms": 17525.41
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "3d78f0f2eb181c76ff8fe2e9929c4089fd70fdf5981b21350ef7c45a65ea6223",
+          "first_ms": 202.45,
+          "total_ms": 16047.21
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "ab66c03fb6c44892b00ca9f771f213f6a87dde0ad667c6269eca22053d1b1ee5",
+          "first_ms": 199.95,
+          "total_ms": 16505.82
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "a56c041715bb93dcd4b30884d2da01a3de4a148e990c19dcc22c3172880957a5",
+          "first_ms": 202.12,
+          "total_ms": 17470.37
+        }
+      ]
+    },
+    {
+      "kind": "copies",
+      "clients": 32,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "887a863d37d039ac7e3fa21bd7bd5f4e612f30c29991271c7d4672fa3e5fdcb3",
+          "first_ms": 220.37,
+          "total_ms": 26266.74
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "42085a17b9e0aa3e9c9bbba6642077aac897186479d4420fab677ff8200ffdf9",
+          "first_ms": 219.07,
+          "total_ms": 26421.29
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "ee6b39eb81df7c08a1289c0808cdde9ee9012ab62c48625a36457abddf7702e5",
+          "first_ms": 220.05,
+          "total_ms": 25117.73
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "471c11071d47abe516f2520b29e90e18cf8fc18d546e95ad594b16321a23a636",
+          "first_ms": 405.29,
+          "total_ms": 26055.03
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "70295f19405b613baab357fca64871b402042800409cf8225d1207b13aa53964",
+          "first_ms": 217.92,
+          "total_ms": 26170.18
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "7658a839dd707d62471f0b85388a69e211d7e3515f33b537a0bace2f3df260a7",
+          "first_ms": 219.56,
+          "total_ms": 25453.78
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "0ea37fbbb8246d170d4d4d5b823bf9f2aef24a5a39d3766aaa05fdab2c635f3c",
+          "first_ms": 402.81,
+          "total_ms": 26806.38
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "ac74fe2694f83cd7f354d0a04aaa83bac03000cb10ea37ac9be44db4e8708662",
+          "first_ms": 403.59,
+          "total_ms": 26169.48
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "c8b04079b817c307af4e4af30a620e298e5754fc7f9abfabebd5e0257e5cb7ab",
+          "first_ms": 404.9,
+          "total_ms": 26055.17
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "5347413a0d1772af679adcad0c82c05ae5868f1bc88fd79756939a01da109203",
+          "first_ms": 218.65,
+          "total_ms": 26708.46
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "93ca38b82cda22f3b39a7bff3aef58e55c5eafca715b5bcd6e77148641265901",
+          "first_ms": 220.01,
+          "total_ms": 26054.79
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "3ae7fdb8adbeee8077148b5be92ec65cfa4c839a9ea217638b173e9a3f2111dd",
+          "first_ms": 217.43,
+          "total_ms": 25745.05
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "c4b433db3984c10eeec105e1181fe05031cf5eded4991ced49a860d7ea5dcbcc",
+          "first_ms": 403.26,
+          "total_ms": 26169.98
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "fa650dd92245cdaba0b132daa723735d8322122859203b1197d3399d8adea2d6",
+          "first_ms": 218.22,
+          "total_ms": 24775.54
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "cc9a5c4c371538f69bc51619adba2e571134bdd32d6b5ddf13758fcc2c6e09da",
+          "first_ms": 405.24,
+          "total_ms": 25746.61
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "0581e3db7acc587e32ba7ce71101ff1949ca6bc8022904ccef89aad0a809091b",
+          "first_ms": 403.98,
+          "total_ms": 26665.32
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "b52c7a1c099028b816ec6e96015f8522b16be83d6088f31f2b2ac059e276ba83",
+          "first_ms": 218.06,
+          "total_ms": 26054.03
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "00104a0792480698ffd55fb459fb7539c91f0ae590f46ed3485495de8221f42a",
+          "first_ms": 404.32,
+          "total_ms": 25283.9
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "4225804f3953171ea2cd57c543877981c8fc8a088a5ed75269fb504e50ba928d",
+          "first_ms": 402.65,
+          "total_ms": 26610.98
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "0b90b5a730a4cdc4a15fcd2cd80a015cada4b373aceb86c496721118b1f7d4e4",
+          "first_ms": 401.72,
+          "total_ms": 26551.36
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "a3615a8b39de3a7a039587aa1e1f111ca7a35201ee9efa4c011dbfa362173f7a",
+          "first_ms": 219.57,
+          "total_ms": 25116.8
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "66b483a5eb875835aea7801ad32ed8066a229c574427766224d3e22a13301507",
+          "first_ms": 218.45,
+          "total_ms": 26421.88
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "a45d273ccc2ccb9b9e3a419cdc07c1f26de7368451bebc067fa7722bae8a637e",
+          "first_ms": 402.92,
+          "total_ms": 26169.45
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "7caedfc3cac08405863a82318da37c12c479743e7476fae457c23067281767ab",
+          "first_ms": 218.26,
+          "total_ms": 25115.66
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "e5de3023bcbcf18e4008b34dc0fe1d8aaad7be2422d8d295a1df99498a3c0c7b",
+          "first_ms": 218.86,
+          "total_ms": 25453.14
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "0bb2c1aa9b362fa5c653c720432192039e237c7b3e24255a03ce78ed0943bd1c",
+          "first_ms": 218.56,
+          "total_ms": 25597.3
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "7471fae3bfc17555a910ffc4eca1f5279aaa2567b35184616b10d67b0a73efc5",
+          "first_ms": 403.51,
+          "total_ms": 24775.17
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "4e8ca53330d0761e4cc9b6c68c6b11ecff147da76a2c7f2553270964fa237881",
+          "first_ms": 218.56,
+          "total_ms": 25911.14
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "c07a44a37f6274509196631fd9a98a27b91c7bde6f0674ac2e8a4696ee6ea41a",
+          "first_ms": 402.93,
+          "total_ms": 26168.56
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "18d724de57c3984526c0d4092ee307138e754773856f181a6be2cfd6793bc879",
+          "first_ms": 402.98,
+          "total_ms": 25910.09
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "ba377eb4bb20940f53518dc00733e8ab8de31c5563b69eb84cf56f5fd345addb",
+          "first_ms": 219.54,
+          "total_ms": 26342.88
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "0e76df51d26700dfa0dd813be1ffb62658f5eb65c4bb07d3aa741482ba1ef1a2",
+          "first_ms": 405.56,
+          "total_ms": 26613.44
+        }
+      ]
+    },
+    {
+      "kind": "copies",
+      "clients": 64,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "cb52723c26e1b2879211adad598f87525463ae9560f5dbadbcc122d5363293b6",
+          "first_ms": 941.52,
+          "total_ms": 48553.73
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "9fc265ba1c6aff4f8932ca03fa1dd7e2770cc0efd4c366bbcffde1dfbd060911",
+          "first_ms": 450.94,
+          "total_ms": 48469.34
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "16b26191d8b0d6b3412d61785bb8bd55518cb1dc75d7bb6775c462216d54f4a6",
+          "first_ms": 448.85,
+          "total_ms": 44119.09
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "dd13bf51360a6ae938ceeae86106799ca59b4782e340d2eeb17828e0cbe3623b",
+          "first_ms": 649.92,
+          "total_ms": 48117.79
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "97579d0574178bfc7bd1f15644ff1fac1ad148666e52c00d5195cc106df1662f",
+          "first_ms": 649.9,
+          "total_ms": 47903.16
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "c52fca647d1a369bf55d11668f31fe1d4cd60db1487fb4264a837692805d02d0",
+          "first_ms": 775.65,
+          "total_ms": 42899.16
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "aef42cb364ce1a09a95377c2fab953368ff607b6bfd41a65bee48dd5352411c1",
+          "first_ms": 450.19,
+          "total_ms": 48469.41
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "18fa68f2a51529509e55be97823f311c8ef7f835f8c7d279217ee861c3b4a76e",
+          "first_ms": 237.99,
+          "total_ms": 48628.7
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "7d7d5d44102132683f0d48ae0ac534cf40e6e9247ee86af2f89749bafbcf7828",
+          "first_ms": 646.54,
+          "total_ms": 42895.25
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "4abe7bb5be1b609e1214f38fb2f28d2a1090493a8d61cf97e2fd75d43c2dde88",
+          "first_ms": 239.31,
+          "total_ms": 47691.55
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "49e7a6bd12f71310c1482d732fd97ca531fe9d88d0451280dacb6c4dbc3d9dfe",
+          "first_ms": 942.38,
+          "total_ms": 48302.03
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "bfac36c5761134e5bef1ea7cf806d088adff9b27294d934025390ef8a5a64306",
+          "first_ms": 448.01,
+          "total_ms": 40863.65
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "5b0cb7dc98fc2b8806a2cb4fa75cba7d4913c2e375e5934edff3bcad155e3a45",
+          "first_ms": 238.63,
+          "total_ms": 47801.12
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "03591a7d46f10dd53e5150f727aef7fb05d4df5365c483ef5d867ae8764ab38b",
+          "first_ms": 450.4,
+          "total_ms": 45519.42
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "b94f785ba6080ac435f4894ab788d7a82ac662b486b67a77d06ce0f8c3ecf7f2",
+          "first_ms": 237.32,
+          "total_ms": 44508.85
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "ea9b472d65a3982e1c8551bd62b6c6af5295858cd4a0a1977c5a0b02478fec37",
+          "first_ms": 940.06,
+          "total_ms": 47795.83
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "eadab7037cf0564c0162e5d6a120bca8029550b53f44c2d0a24fa508673c8c69",
+          "first_ms": 775.47,
+          "total_ms": 45901.4
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "ea483fa30a47ff2d3c05d6bea4ed6d6e17574fdc8be1f97a505f55d264adaee5",
+          "first_ms": 236.82,
+          "total_ms": 44714.46
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "a0533c41f43b8d5b79769379bcd733bd194754290d79544f18b98d2702b73c49",
+          "first_ms": 646.86,
+          "total_ms": 47069.91
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "ab7b136aaf874cb204e582a23cf61b17df91bb9083fa89d17e92a99e81da1098",
+          "first_ms": 649.27,
+          "total_ms": 47902.63
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "3d74243077a180fe52063de03b0d3e420025eef85055f8e0820ae2ea335d7f05",
+          "first_ms": 944.13,
+          "total_ms": 43118.51
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "332ab269888ca3454ffd9e63670a58b87085bc6debd5fccb88df14816d3a5bc0",
+          "first_ms": 448.3,
+          "total_ms": 47415.01
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "12054b05b3146feca7e734f143c7cda9008c5bbd00ae9d2645ee3f91792351a8",
+          "first_ms": 450.0,
+          "total_ms": 45327.7
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "0eba61cd2f1160ac1cb2dbc1f6b70e15985700da7a48065aa4a1229fde21a4cd",
+          "first_ms": 449.29,
+          "total_ms": 44314.41
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "50f7d023cf092b202523f1c74aa1350f23c9afcad0d763ab8c51d1fd92611da6",
+          "first_ms": 446.28,
+          "total_ms": 47413.11
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "fe62d4a788d4f1f42876594ebe9dd99cf8fda72a3cd79cde71575954ee5e75f8",
+          "first_ms": 449.84,
+          "total_ms": 47416.56
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "669bd514a5afd7a60ffc3d0784956cd3020b8a1f60c82d5a95c0636d467d7ec8",
+          "first_ms": 448.52,
+          "total_ms": 43920.62
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "5787fa01ad30e64e78e6e99f70722d2d94dbc2dd2e4f774767255cff9da156db",
+          "first_ms": 450.29,
+          "total_ms": 47690.59
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "94711f955b98d2d71d01940c0146051571de9aea4af9aea1b8b1f35abf5a2010",
+          "first_ms": 649.69,
+          "total_ms": 47260.15
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "a381d09c938b388ba73471c26eeb7a0ea361012b5e428b47aa84cb9b88c6b4fa",
+          "first_ms": 236.71,
+          "total_ms": 44713.83
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "70c107c7273a9da074ff43717a6c42cb80579943b65539034cc635e9fc72ae2b",
+          "first_ms": 647.04,
+          "total_ms": 46472.47
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "09ecdf750c45500141f67e2c35dc0f4ea729ba7be63c8e62c0b50945062d032e",
+          "first_ms": 649.39,
+          "total_ms": 47415.54
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "255179621894b3097059af177ca2c1cf7759b988ea29a9ba607cc6f66f20b10e",
+          "first_ms": 942.74,
+          "total_ms": 45123.34
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "887a863d37d039ac7e3fa21bd7bd5f4e612f30c29991271c7d4672fa3e5fdcb3",
+          "first_ms": 648.79,
+          "total_ms": 47800.83
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "33e61f3d12f93273302c17ed7e7b90a7e3c3d6a3a65f5f95eca3808946abf0fa",
+          "first_ms": 649.19,
+          "total_ms": 47552.83
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "37e18ab1277a19d808f9fb20b437446ac6cbc92ba850e4f81824d1321c4d2891",
+          "first_ms": 941.41,
+          "total_ms": 43920.38
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "8a28b078910761b3dd1dcb083670e864710846a97ced0cc07f2ac70a3498af83",
+          "first_ms": 236.14,
+          "total_ms": 47070.36
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "7ae878a211686e8aaf4f04d7ca53310f19ec099e606f5d51f0f7c83ac0b80eaa",
+          "first_ms": 450.41,
+          "total_ms": 48782.94
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "20fdba6cafdf8f567a40fa43efc7e799c45a11303962a46b2b2fa8e9189ff1b0",
+          "first_ms": 236.08,
+          "total_ms": 43719.37
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "04fbf065e82fe235e9a45d3afc07964b71b30d0723ec0981c45c4de01eee18a4",
+          "first_ms": 238.99,
+          "total_ms": 47690.08
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "0f6c7f7195a730b5f123f693d228ebe1fb66454db9780854f1f3a4cf127a76ce",
+          "first_ms": 942.57,
+          "total_ms": 48055.19
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "669bd514a5afd7a60ffc3d0784956cd3020b8a1f60c82d5a95c0636d467d7ec8",
+          "first_ms": 238.21,
+          "total_ms": 44911.74
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "1262d2094248553e34bad8734678c85c005a2a3d3e6f6853647dcef795bbb52c",
+          "first_ms": 646.34,
+          "total_ms": 47687.2
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "192d394c957de9b42abff52ad8f56a42e36d496030b0197ae02ef9caba22371a",
+          "first_ms": 774.44,
+          "total_ms": 48187.13
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "492fd8ec088ffcc8b4ca9cb3f06dc5b128923c5b98c0a9e4f5efd385d062268b",
+          "first_ms": 237.02,
+          "total_ms": 42069.94
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "9c928673d1414168ffc158eda1fa7e4bb3a6064ef89f9845443d0e6a6d81205e",
+          "first_ms": 941.12,
+          "total_ms": 47257.56
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "340c5045e21001c7747d492706c5daf8cdb8308df79dec2fea2bd5ae044a9fe8",
+          "first_ms": 445.64,
+          "total_ms": 45323.66
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "cc9a5c4c371538f69bc51619adba2e571134bdd32d6b5ddf13758fcc2c6e09da",
+          "first_ms": 238.42,
+          "total_ms": 44714.94
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "136722df8dc75a5d4c9a47c6d306bd76e839d594062aeaab6733d2ec8143e99b",
+          "first_ms": 446.17,
+          "total_ms": 47686.38
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "fa650dd92245cdaba0b132daa723735d8322122859203b1197d3399d8adea2d6",
+          "first_ms": 237.07,
+          "total_ms": 43921.02
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "c5fc2f65f5bd24448de1cfea189c420e884289d9b952ead48a847b650adf2d35",
+          "first_ms": 647.68,
+          "total_ms": 43720.24
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "41618b73b876547bd8bc750dd8eeb0d1bac738b08db1f6e1e3fafd17cffdbc62",
+          "first_ms": 237.82,
+          "total_ms": 46879.98
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "fa650dd92245cdaba0b132daa723735d8322122859203b1197d3399d8adea2d6",
+          "first_ms": 235.76,
+          "total_ms": 44313.96
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "7cc3f5a8dc4851e5d4034a98830b5893b7cf52881787eb7ad4296ddfdcb2d5f2",
+          "first_ms": 646.35,
+          "total_ms": 41874.08
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "708eb7a951ea242d7e0f084098e1961798c0c92c30a89443b4f0c36e08356680",
+          "first_ms": 648.46,
+          "total_ms": 47259.77
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "2ace72603e495b8cd32e861969f868c509e97b4c76f2556f5e7fa342650ac556",
+          "first_ms": 448.38,
+          "total_ms": 47798.36
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "caaf0297a8cdf4132c97dff13423d38f8b2a6ffdc2f0866d1b8cd797b42c296b",
+          "first_ms": 774.12,
+          "total_ms": 44509.03
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "ed90b4794eca45fbfd347b52609287f6aad2eab0dcca9e3c7509bc7e4f508707",
+          "first_ms": 941.32,
+          "total_ms": 47070.02
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "126bff934833c3f77542baa535f47f64adbae2d2f5abc00ceb053620522b7a72",
+          "first_ms": 238.37,
+          "total_ms": 47800.05
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "26a5a3bb87b44113512e4c1913597a56055c116de7c9615601200fd0cbd98209",
+          "first_ms": 647.23,
+          "total_ms": 44713.1
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "f209e0b37e8b64bbfd426a98ab1e360e6cc18cb35eb45e75df77b0eb2f5dd04d",
+          "first_ms": 647.92,
+          "total_ms": 46687.65
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "ab7b136aaf874cb204e582a23cf61b17df91bb9083fa89d17e92a99e81da1098",
+          "first_ms": 447.27,
+          "total_ms": 47797.19
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "c5fc2f65f5bd24448de1cfea189c420e884289d9b952ead48a847b650adf2d35",
+          "first_ms": 941.83,
+          "total_ms": 44313.55
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "9cbe3542d22eb19e8c9ae1033d894c95060410d95bbf4c1af6c18b073c1d332a",
+          "first_ms": 239.64,
+          "total_ms": 46689.7
+        }
+      ]
+    },
+    {
+      "kind": "distinct",
+      "clients": 16,
+      "limit": 512,
+      "requests": [
+        {
+          "prompt": 32,
+          "cached": 0,
+          "output": 512,
+          "digest": "88db161ffb4cd9c79ea62639ef16edaca93ac1864ca69a693bc6e390885c17ed",
+          "first_ms": 264.88,
+          "total_ms": 19785.42
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "19d1774049f8081a872ec2e90f0664d3578ff02f0ccad10c2bab35944c687f6f",
+          "first_ms": 263.98,
+          "total_ms": 19383.42
+        },
+        {
+          "prompt": 27,
+          "cached": 0,
+          "output": 512,
+          "digest": "53d90ff587f639e1b8dbbd1657fb9c1c77c85d8476aa33db39fe6b498bf7a731",
+          "first_ms": 263.24,
+          "total_ms": 18438.12
+        },
+        {
+          "prompt": 30,
+          "cached": 0,
+          "output": 512,
+          "digest": "a7a53970d3ed321189f8b05f55825e550fdc1c42734db6eaef5db617fc6ec8d4",
+          "first_ms": 264.7,
+          "total_ms": 18150.83
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "86f20c275242137e1916437759a4f7535573f8c7fe2510dd7a2c0ce26831fb00",
+          "first_ms": 264.01,
+          "total_ms": 19473.68
+        },
+        {
+          "prompt": 30,
+          "cached": 0,
+          "output": 512,
+          "digest": "378858e7b73ef869b6ebcd282ba2421490b851444c3a3c7b58dfdda112ef7f6d",
+          "first_ms": 265.11,
+          "total_ms": 19641.8
+        },
+        {
+          "prompt": 33,
+          "cached": 0,
+          "output": 512,
+          "digest": "d4a0b179cd33b541f77b678eb7b15296120f6d0e2160e129f287f5c6370dc6fd",
+          "first_ms": 264.48,
+          "total_ms": 19949.89
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "8ac2c39c56ff6e0c9249278f7db65b6128aaa7e6dce6ce0e96f895244845f8e2",
+          "first_ms": 263.06,
+          "total_ms": 18942.89
+        },
+        {
+          "prompt": 32,
+          "cached": 0,
+          "output": 512,
+          "digest": "427ccacf9134fac41636719afec3d2a2a4d4a64e63a75585caf2ef31698b8a88",
+          "first_ms": 263.43,
+          "total_ms": 20418.64
+        },
+        {
+          "prompt": 31,
+          "cached": 0,
+          "output": 512,
+          "digest": "328fda735f8123c6818a71573fdb9c392c8903eea4d3f60413abbd77e35c2742",
+          "first_ms": 263.92,
+          "total_ms": 19473.12
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "c3bd150f1dea4dfaece5047aa6e6d5b4eab413f2181c55eb8295fde2a71650da",
+          "first_ms": 264.99,
+          "total_ms": 19472.81
+        },
+        {
+          "prompt": 29,
+          "cached": 0,
+          "output": 512,
+          "digest": "732d30f5b72c91ef55b49aaef43edfc6ff8db565ae82293369d69cf3a1216039",
+          "first_ms": 263.6,
+          "total_ms": 20124.34
+        },
+        {
+          "prompt": 27,
+          "cached": 0,
+          "output": 512,
+          "digest": "5e144f82d8d17b1fa2aa80b11765a6a4f44a344cbdb04a4483e607dde3f80e10",
+          "first_ms": 263.27,
+          "total_ms": 19064.7
+        },
+        {
+          "prompt": 38,
+          "cached": 0,
+          "output": 512,
+          "digest": "52ff60ff9360b9bc749862dec0b91d44f27cd1d0b651a75903ec30dc35947a16",
+          "first_ms": 263.39,
+          "total_ms": 19288.11
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "1793208d3c93a03d36aea015ac9b511749a88682b61ebf93fdff9aaeeff18781",
+          "first_ms": 263.86,
+          "total_ms": 19718.37
+        },
+        {
+          "prompt": 28,
+          "cached": 0,
+          "output": 512,
+          "digest": "bf0ceeb6802ea1ed42782f321b52fa97c23b0df4eee2db35e0e7108095d28a26",
+          "first_ms": 263.97,
+          "total_ms": 20693.27
+        }
+      ]
+    },
+    {
+      "kind": "edit32",
+      "clients": 2,
+      "limit": 850,
+      "requests": [
+        {
+          "prompt": 408,
+          "cached": 0,
+          "output": 375,
+          "digest": "10be71ed801de4dcbd9e6025cb31804db65d110ad6984ebf05082a03fc8ed5cf",
+          "first_ms": 226.33,
+          "total_ms": 2599.43
+        },
+        {
+          "prompt": 408,
+          "cached": 0,
+          "output": 375,
+          "digest": "b2fb2c1137d516b7c6fd9b6546ba63290c6fa8cc6f0d65eec0ae12b1fa83079b",
+          "first_ms": 226.42,
+          "total_ms": 2599.57
+        }
+      ]
+    },
+    {
+      "kind": "edit32",
+      "clients": 2,
+      "limit": 850,
+      "requests": [
+        {
+          "prompt": 408,
+          "cached": 0,
+          "output": 375,
+          "digest": "821ea0a7e0b1c9ac5e6445c95f7182c66b1711f194c6f031a65fde80f4a1e892",
+          "first_ms": 241.66,
+          "total_ms": 2628.35
+        },
+        {
+          "prompt": 408,
+          "cached": 0,
+          "output": 375,
+          "digest": "1f068806d0daf8093799d1644f5db4155209315aa84854053a5ec0569f76fe97",
+          "first_ms": 241.73,
+          "total_ms": 2628.33
+        }
+      ]
+    },
+    {
+      "kind": "edit32",
+      "clients": 2,
+      "limit": 850,
+      "requests": [
+        {
+          "prompt": 408,
+          "cached": 0,
+          "output": 375,
+          "digest": "1e41340e1443044b8d1d2bff6c7f1b0bbfe86d2408ba63b83d881309886c4b06",
+          "first_ms": 238.85,
+          "total_ms": 2645.46
+        },
+        {
+          "prompt": 408,
+          "cached": 0,
+          "output": 375,
+          "digest": "d7dc6aa1e14d13ef45031fc143f1abf0ec0adb929d7d615e5d3bb3737e160367",
+          "first_ms": 238.89,
+          "total_ms": 2741.4
+        }
+      ]
+    },
+    {
+      "kind": "edit64",
+      "clients": 2,
+      "limit": 850,
+      "requests": [
+        {
+          "prompt": 760,
+          "cached": 0,
+          "output": 727,
+          "digest": "d664bcee03e4971661e7e894ef61682efbca7d2afd444ed6f93de7f3ad64565f",
+          "first_ms": 403.43,
+          "total_ms": 4980.63
+        },
+        {
+          "prompt": 760,
+          "cached": 0,
+          "output": 727,
+          "digest": "f8887c5cba251d2b829e2f02f61996b9423af9c14f60c87a646b09121adf29f4",
+          "first_ms": 201.28,
+          "total_ms": 4980.62
+        }
+      ]
+    },
+    {
+      "kind": "edit64",
+      "clients": 2,
+      "limit": 850,
+      "requests": [
+        {
+          "prompt": 760,
+          "cached": 0,
+          "output": 727,
+          "digest": "1dd42c7b0d1bd70044c09bc1b101b7a7c22c2edc76ae48b03aff6eaf37eeee29",
+          "first_ms": 420.28,
+          "total_ms": 4835.9
+        },
+        {
+          "prompt": 760,
+          "cached": 0,
+          "output": 727,
+          "digest": "32804d2e6907ff4f56ac3c4e5410cab3ed47d503bd1780d378a837a3ebbb562b",
+          "first_ms": 219.29,
+          "total_ms": 4978.97
+        }
+      ]
+    },
+    {
+      "kind": "edit64",
+      "clients": 2,
+      "limit": 850,
+      "requests": [
+        {
+          "prompt": 760,
+          "cached": 0,
+          "output": 727,
+          "digest": "857172c6a14f3cb769061a827ea29790c40a27b6f285a4236b822d0c75c46865",
+          "first_ms": 399.43,
+          "total_ms": 4977.82
+        },
+        {
+          "prompt": 760,
+          "cached": 0,
+          "output": 727,
+          "digest": "0e2c5a9efb54261df50ea339e0a85502fd7392d03d31495e8e73637beb0c183e",
+          "first_ms": 201.72,
+          "total_ms": 4864.09
+        }
+      ]
+    },
+    {
+      "kind": "cold",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 16408,
+          "cached": 0,
+          "output": 2,
+          "digest": "88d36833158a94683832edc20ff1aff2f564427363c17cff55a7ea64eabd3924",
+          "first_ms": 1533.89,
+          "total_ms": 1574.19
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 16408,
+          "cached": 16216,
+          "output": 2,
+          "digest": "ec7eff51ba82a9c793291ed753380510879363187414f3552a3c65ffca010d62",
+          "first_ms": 117.92,
+          "total_ms": 157.99
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 16408,
+          "cached": 16216,
+          "output": 2,
+          "digest": "c2d87661f77a1bd4a16e6a8fdf2916d07c99c7b6e606c2e3048eaa0beacd5657",
+          "first_ms": 120.06,
+          "total_ms": 158.97
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 16408,
+          "cached": 16216,
+          "output": 2,
+          "digest": "f73bb8b9d3747cc4398affa3503baa8d5679f8f612d70132b6bedbebef9ce370",
+          "first_ms": 118.58,
+          "total_ms": 158.37
+        }
+      ]
+    },
+    {
+      "kind": "cold",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 32788,
+          "cached": 0,
+          "output": 2,
+          "digest": "88d36833158a94683832edc20ff1aff2f564427363c17cff55a7ea64eabd3924",
+          "first_ms": 2261.72,
+          "total_ms": 2301.92
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 32788,
+          "cached": 32596,
+          "output": 2,
+          "digest": "ec7eff51ba82a9c793291ed753380510879363187414f3552a3c65ffca010d62",
+          "first_ms": 119.78,
+          "total_ms": 158.87
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 32788,
+          "cached": 32596,
+          "output": 2,
+          "digest": "c2d87661f77a1bd4a16e6a8fdf2916d07c99c7b6e606c2e3048eaa0beacd5657",
+          "first_ms": 131.15,
+          "total_ms": 173.32
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 32788,
+          "cached": 32596,
+          "output": 2,
+          "digest": "f73bb8b9d3747cc4398affa3503baa8d5679f8f612d70132b6bedbebef9ce370",
+          "first_ms": 128.83,
+          "total_ms": 167.62
+        }
+      ]
+    },
+    {
+      "kind": "cold",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 65562,
+          "cached": 0,
+          "output": 2,
+          "digest": "88d36833158a94683832edc20ff1aff2f564427363c17cff55a7ea64eabd3924",
+          "first_ms": 4431.21,
+          "total_ms": 4470.88
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 65562,
+          "cached": 65370,
+          "output": 2,
+          "digest": "ec7eff51ba82a9c793291ed753380510879363187414f3552a3c65ffca010d62",
+          "first_ms": 125.15,
+          "total_ms": 164.87
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 65562,
+          "cached": 65370,
+          "output": 2,
+          "digest": "c2d87661f77a1bd4a16e6a8fdf2916d07c99c7b6e606c2e3048eaa0beacd5657",
+          "first_ms": 124.38,
+          "total_ms": 165.04
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 65562,
+          "cached": 65370,
+          "output": 2,
+          "digest": "f73bb8b9d3747cc4398affa3503baa8d5679f8f612d70132b6bedbebef9ce370",
+          "first_ms": 125.55,
+          "total_ms": 165.11
+        }
+      ]
+    },
+    {
+      "kind": "cold",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 131096,
+          "cached": 0,
+          "output": 2,
+          "digest": "88d36833158a94683832edc20ff1aff2f564427363c17cff55a7ea64eabd3924",
+          "first_ms": 8831.85,
+          "total_ms": 8879.12
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 131096,
+          "cached": 130904,
+          "output": 2,
+          "digest": "ec7eff51ba82a9c793291ed753380510879363187414f3552a3c65ffca010d62",
+          "first_ms": 132.37,
+          "total_ms": 172.42
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 131096,
+          "cached": 130904,
+          "output": 2,
+          "digest": "c2d87661f77a1bd4a16e6a8fdf2916d07c99c7b6e606c2e3048eaa0beacd5657",
+          "first_ms": 134.05,
+          "total_ms": 174.11
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 131096,
+          "cached": 130904,
+          "output": 2,
+          "digest": "f73bb8b9d3747cc4398affa3503baa8d5679f8f612d70132b6bedbebef9ce370",
+          "first_ms": 132.13,
+          "total_ms": 172.16
+        }
+      ]
+    },
+    {
+      "kind": "cold",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 262164,
+          "cached": 0,
+          "output": 2,
+          "digest": "88d36833158a94683832edc20ff1aff2f564427363c17cff55a7ea64eabd3924",
+          "first_ms": 17795.52,
+          "total_ms": 17836.94
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 262164,
+          "cached": 261972,
+          "output": 2,
+          "digest": "ec7eff51ba82a9c793291ed753380510879363187414f3552a3c65ffca010d62",
+          "first_ms": 145.13,
+          "total_ms": 186.37
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 262164,
+          "cached": 261972,
+          "output": 2,
+          "digest": "c2d87661f77a1bd4a16e6a8fdf2916d07c99c7b6e606c2e3048eaa0beacd5657",
+          "first_ms": 144.75,
+          "total_ms": 185.54
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 262164,
+          "cached": 261972,
+          "output": 2,
+          "digest": "f73bb8b9d3747cc4398affa3503baa8d5679f8f612d70132b6bedbebef9ce370",
+          "first_ms": 142.35,
+          "total_ms": 184.09
+        }
+      ]
+    },
+    {
+      "kind": "cold",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 524314,
+          "cached": 0,
+          "output": 2,
+          "digest": "88d36833158a94683832edc20ff1aff2f564427363c17cff55a7ea64eabd3924",
+          "first_ms": 36737.54,
+          "total_ms": 36780.1
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 524314,
+          "cached": 524122,
+          "output": 2,
+          "digest": "ec7eff51ba82a9c793291ed753380510879363187414f3552a3c65ffca010d62",
+          "first_ms": 169.02,
+          "total_ms": 212.63
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 524314,
+          "cached": 524122,
+          "output": 2,
+          "digest": "c2d87661f77a1bd4a16e6a8fdf2916d07c99c7b6e606c2e3048eaa0beacd5657",
+          "first_ms": 162.22,
+          "total_ms": 203.08
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 524314,
+          "cached": 524122,
+          "output": 2,
+          "digest": "f73bb8b9d3747cc4398affa3503baa8d5679f8f612d70132b6bedbebef9ce370",
+          "first_ms": 155.76,
+          "total_ms": 196.39
+        }
+      ]
+    },
+    {
+      "kind": "cold",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 752668,
+          "cached": 0,
+          "output": 2,
+          "digest": "88d36833158a94683832edc20ff1aff2f564427363c17cff55a7ea64eabd3924",
+          "first_ms": 54119.9,
+          "total_ms": 54165.85
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 752668,
+          "cached": 752476,
+          "output": 2,
+          "digest": "ec7eff51ba82a9c793291ed753380510879363187414f3552a3c65ffca010d62",
+          "first_ms": 180.33,
+          "total_ms": 230.6
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 752668,
+          "cached": 752476,
+          "output": 2,
+          "digest": "c2d87661f77a1bd4a16e6a8fdf2916d07c99c7b6e606c2e3048eaa0beacd5657",
+          "first_ms": 181.51,
+          "total_ms": 222.17
+        }
+      ]
+    },
+    {
+      "kind": "warm",
+      "clients": 1,
+      "limit": 2,
+      "requests": [
+        {
+          "prompt": 752668,
+          "cached": 752476,
+          "output": 2,
+          "digest": "f73bb8b9d3747cc4398affa3503baa8d5679f8f612d70132b6bedbebef9ce370",
+          "first_ms": 182.09,
+          "total_ms": 232.27
+        }
+      ]
+    }
+  ],
+  "finish_utc": "2026-12-31T15:46:52.254222+00:00"
+}

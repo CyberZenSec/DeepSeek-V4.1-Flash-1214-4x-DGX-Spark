@@ -1,0 +1,23 @@
+{
+  "profile": "balanced",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "utc": "2026-12-31T15:39:46.023755+00:00",
+  "concurrency": 16,
+  "temperature": 0,
+  "thinking": false,
+  "max_tokens": 512,
+  "passed": 158,
+  "total": 164,
+  "pass_at_1_pct": 96.34,
+  "total_completion_tokens": 30057,
+  "total_wall_s": 63.418,
+  "aggregate_tok_s": 474.0,
+  "failed_tasks": [
+    "HumanEval/32",
+    "HumanEval/106",
+    "HumanEval/130",
+    "HumanEval/132",
+    "HumanEval/140",
+    "HumanEval/145"
+  ]
+}

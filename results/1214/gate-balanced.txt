@@ -1,0 +1,8 @@
+  [PASS] models_endpoint (models=['DeepSeek-V4.1-Flash-1214', 'DeepSeek-V4.1-Flash-1214-a4.0'])
+  [PASS] gumbel_t1_p1_zero_cjk_5x (cjk=0 chars=3609)
+  [PASS] cert2_t1_p1_seed_determinism (len=569 match=True)
+  [PASS] thinking_reserve_non_empty (reas=177c content='137 × 249  \n= 137 × (250 − 1)  \n= (137 ×')
+  [PASS] parallel_tool_zero_dsml_leak (n_calls=2 leak=False)
+  [PASS] strict_json_schema (raw='{"primes":[2,3,5,7,11]}')
+
+WAVE 12 GATE: ALL CHECKS PASSED!

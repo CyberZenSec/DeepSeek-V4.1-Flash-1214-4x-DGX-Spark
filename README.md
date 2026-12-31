@@ -1,15 +1,13 @@
 # DeepSeek-V4.1-Flash-1214 on 4× NVIDIA DGX Spark
 
-<p align="center">
-  <img src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1214-0f172a?style=flat-square&labelColor=000000" alt="Model">
-  <img src="https://img.shields.io/badge/hardware-4x%20NVIDIA%20DGX%20Spark%20(GB10)-76b900?style=flat-square&labelColor=000000" alt="Hardware">
-  <img src="https://img.shields.io/badge/decode%20@%20c=64-1,361%20tok/s%20(exact%20FP8)-16a34a?style=flat-square&labelColor=000000" alt="Decode">
-  <img src="https://img.shields.io/badge/prefill-21.0K%20raw%20cold%20%7C%200.164s%20warm%20@%20128K-2563eb?style=flat-square&labelColor=000000" alt="Prefill">
-  <img src="https://img.shields.io/badge/vision-129ms%20cold%20(58.8x)%20%7C%209.6ms%20warm-0891b2?style=flat-square&labelColor=000000" alt="Vision">
-  <img src="https://img.shields.io/badge/KV%20pool-9.44M%20GPU%20tok%20(144u%20%7C%2064%20slots)-7c3aed?style=flat-square&labelColor=000000" alt="KV Pool">
-  <img src="https://img.shields.io/badge/quality-AIME%20100%25%20%7C%20GPQA%2091.9%25%20%7C%20MATH--500%20L5%2099.3%25-10b981?style=flat-square&labelColor=000000" alt="Quality">
-  <img src="https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square&labelColor=000000" alt="License">
-</p>
+![Four Spark ring topology](assets/banner.png)
+
+<!-- balanced badges start -->
+![Balanced 64 clients](https://img.shields.io/badge/Balanced%2064%20clients-1%2C266.5%20tok%2Fs-16a34a?style=flat-square)
+![Balanced 128K cold](https://img.shields.io/badge/Balanced%20128K%20cold-22%2C058%20tok%2Fs-2563eb?style=flat-square)
+![Balanced 128K warm](https://img.shields.io/badge/Balanced%20128K%20warm-131.2%20ms%20TTFT-0891b2?style=flat-square)
+![Balanced HumanEval](https://img.shields.io/badge/Balanced%20HumanEval-158%20of%20164-7c3aed?style=flat-square)
+<!-- balanced badges end -->
 
 Production recipe for running **[`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)** locally on **4× NVIDIA DGX Spark** (GB10 `sm_121a`, 512 GiB unified memory, TP=4 over a switchless 2×200G ConnectX-7 hairpin ring).
 
@@ -19,9 +17,43 @@ Start with **`PROFILE=balanced`** for everyday coding and concurrent requests. C
 
 The engine builds on Patrick Moorhead’s [Pico v2](https://github.com/Picom-code/pico-dgx-ds4), forked from Andy Shu’s [dsgx10](https://github.com/blaesus/dsgx10). See [acknowledgments](#acknowledgments--who-built-what) for the kernel, networking and frontend contributions.
 
-![DeepSeek-V4.1-Flash-1214 Architecture & Specs](docs/assets/01-overview-specs.png)
-
 ---
+
+## Balanced and Lossless benchmarks
+
+<!-- measurements start -->
+Measured on **2026-12-31** with thinking off and temperature zero. Solo decode excludes the first token. Concurrent rates include prefill.
+
+| Workload | Balanced | Lossless |
+| --- | ---: | ---: |
+| Solo chat | 89.9 tok/s | 88.8 tok/s |
+| Solo code | 160.3 tok/s | 156.7 tok/s |
+| 16 distinct tasks | 526.6 tok/s | 395.9 tok/s |
+| 64 clients | 1,266.5 tok/s | 671.7 tok/s |
+| Two simultaneous edits, 64 rows | 520.5 tok/s | 292.0 tok/s |
+| 128K cold prefill | 22,058 tok/s | 14,844 tok/s |
+| 128K warm first token | 131.2 ms | 132.4 ms |
+| First token with a new image | 348.4 ms | 348.6 ms |
+| HumanEval pass@1 | 158/164 | 159/164 |
+<!-- measurements end -->
+
+[Full measurements, methods and raw data](results/1214/README.md) · [Single-client chart](assets/c1.png) · [16-client chart](assets/c16.png)
+
+![Profile overview and hardware configuration](docs/assets/01-overview-specs.png)
+
+### Concurrent coding and long documents
+
+The concurrency sweep cycles through three coding prompts with a unique prefix per client. The separate 16-task run tests a different prompt for every client. The document test measures cold prefill and three follow-ups for each length.
+
+![Aggregate throughput for 2 to 64 clients](docs/assets/02-decode-c1-to-c32.png)
+
+![Cold prefill and warm first-token latency up to 752,668 tokens](docs/assets/03-prefill-256k-kv-cache.png)
+
+### Evaluation scores
+
+Both profiles ran 164 HumanEval tasks with thinking off, [35 recall checks and 40 JSON and tool prompts](results/1214/README.md#recall-and-structured-output). AIME, GPQA Diamond, MATH and IFEval come from [earlier high-effort evaluations](results/1214/README.md#archived-reasoning-evaluations). The chart uses strict MATH grading and prompt-level loose IFEval accuracy.
+
+![HumanEval and four archived reasoning evaluations](docs/assets/04-quality-effort-ab.png)
 
 ## Long-document follow-ups
 
@@ -46,66 +78,12 @@ These earlier tests measured separate changes to batching and speculative decodi
 - Enabling **paired OpenAI `prediction` requests** increased lossless rewrite throughput by 22–25%. In a separate test of 32 cold requests at eight clients, balanced reduced mean time to first token from 1,106 to 794 ms. [Burst results](results/1214/prefill-and-edit-bursts.json) · [Test setup](docs/RECIPE-1214.md#concurrent-prompts-and-edits-2026-12-31)
 - For **long-context speculative decoding**, the recipe keeps the existing `--spec-row-ms` table. A refit based on 8,668 verification steps predicted GPU time more accurately but did not improve solo decode throughput. [Controlled comparison](docs/RECIPE-1214.md#balanced-speculative-verification-cost-test-2026-12-31)
 
-## Measured Results (`PROFILE=balanced`)
+## Earlier acceptance and parity checks
 
-The following benchmarks come from earlier four-Spark runs. The linked artifacts record the build and workload for each result. See the [evaluation summary for `37b342b`](results/1214/eval-and-perf-37b342b.json) and the [current production settings](docs/RECIPE-1214.md#selected-production-configuration).
+<details>
+<summary>Build verification, vision tests and lossless parity</summary>
 
-### 1. Quality — AIME 25+26, GPQA-Diamond, MATH-500 L5, HumanEval-164 & IFEval
-
-![Verified Quality Benchmarks](docs/assets/04-quality-effort-ab.png)
-
-The five suites ran on `PROFILE=balanced` with FP8 decode and wide steps, `NON_BOS_GUARD=1` and `WIDE_CERT=1`. The long-document update was checked separately against the previous build using the matched responses and token scores above.
-
-| Benchmark | Setup | Score | Throughput & Notes |
-| :--- | :--- | :---: | :--- |
-| **AIME 2025 + AIME 2026** *(`60` problems)* | `c=16`, `T=0.0`, `effort=high`, `32K` max | **`60 / 60` (`100.00%`)** | **`30/30` AIME 2025 + `30/30` AIME 2026** (`204.7 tok/s`, `0` misses, `0` cuts) · [`aime-2025-2026-0d00e7b-c16.json`](results/1214/aime-2025-2026-0d00e7b-c16.json) |
-| **GPQA-Diamond** *(`198` PhD MCQs)* | `c=16`, `T=0.0`, `effort=high`, `16K` max | **`182 / 198` (`91.92%`)** | **`330.5 tok/s`** (`0/198` length cuts, `875.6K` tok) · [`gpqa-diamond-0d00e7b-c16.json`](results/1214/gpqa-diamond-0d00e7b-c16.json) |
-| **MATH-500 Level 5** *(`134` problems)* | `c=16`, `T=0.0`, `effort=high`, `8K` max | **`130 / 134` (`97.01%`) strict** · **`133 / 134` (`99.25%`) exact** | **`360.0 tok/s`** (`0/134` length cuts; `NON_BOS_GUARD=1`; 3 formatting-only LaTeX wrappers, 1 genuine miss) · [`math500-l5-0d00e7b-c16.json`](results/1214/math500-l5-0d00e7b-c16.json) |
-| **HumanEval-164** *(`164` Python tasks)* | `c=16`, `T=0.0`, Think ON (`effort=high`) & OFF | **`160 / 164` (`97.56%`)** | Think ON `292.7 tok/s` · Think OFF **`403.0 tok/s`** (`36.15 s` wall on CUDA 13.5 tuned build, up from `337.2 tok/s`, `+19.5%`) · [`humaneval-164-thinkon-0d00e7b-c16.json`](results/1214/humaneval-164-thinkon-0d00e7b-c16.json) · [`humaneval-164-balanced-refreshed-c16.json`](results/1214/humaneval-164-balanced-refreshed-c16.json) |
-| **IFEval** *(`541` prompts, official Google verifier)* | `c=16`, `T=0.0`, `effort=high`, `4K` max | **`90.39%` p-loose · `89.09%` p-strict** *(`91.01%` i-loose)* | **`305.6 tok/s`** (`0/541` cuts; first `64` prompts: `96.88%` p-strict / `98.02%` i-strict) · [`ifeval-541-0d00e7b-c16.json`](results/1214/ifeval-541-0d00e7b-c16.json) |
-
-> **Methodology note:** All standardized suites above ran greedy **`T=0.0` `pass@1`** (`c=16`, `effort=high`, `NON_BOS_GUARD=1`), whereas official model cards typically report sampled `avg@k`.
-
-### 2. Decode Concurrency Scaling (`c=1` → `c=64`)
-
-![Decode Scaling c=1 to c=64](docs/assets/02-decode-c1-to-c32.png)
-
-This earlier sweep used 64 dynamic buddy slots (`SLOTS=64`, `KV_UNITS=144`, CUDA 13.5 `V13.5.79` with `GATE_SEP=1`, `AR_FUSE_RS=187`/`MINR=4`, `MOE_REDASYNC=4`, `CERT_G16_MAXR=64`, `TOP8=1`, `DRAFT_FP4=79`, `BATCH_PREFILL=1024,2`, `MINTOK=8`, `WAIT_MS=4,3,12`, `--ring-cap 16777216`):
-
-| Concurrency | Aggregate Decode | Per-User | Mean / Med TTFT | Notes |
-| :---: | :---: | :---: | :---: | :---: |
-| **`c=1`** | `94–119 tok/s` *(Think ON prose pk **`114.9`**)* | `94–125 /u` *(Claude Code: `110–169`, `265` on `COPY=1`)* | `0.15 s` | `T=1.0` prose & `T=0.6` coding |
-| **`c=2`** | **`140–155 tok/s`** *(`144.5` pk `T=1.0` prose)* | `72–81 /u` | **`0.158 s`** | Packed `BATCH_PREFILL=1024,2` (`-28%` TTFT) |
-| **`c=4`** | **`204–217 tok/s`** *(`206.2` pk `T=1.0` prose)* | `53–60 /u` | **`0.192 s`** | **`2.23×` lower TTFT** vs unpacked (`0.429 s`) |
-| **`c=8`** | **`296–342 tok/s`** | `38–50 /u` | **`0.222 s`** | `T=1.0` prose (`296.4`) → `T=0.6` coding (`342`) |
-| **`c=16`** | **`426–555 tok/s`** *(`432.1` pk `T=1.0` prose)* | `28–40 /u` | **`0.319 s`** | **`403.0 tok/s`** on `HumanEval-164 OFF` (`36.2s`) |
-| **`c=32`** | **`601–691 tok/s`** | `20–28 /u` | **`0.468 s`** | `600.8` `T=1.0` prose → `691` `T=0.6` coding |
-| **`c=64` (Think ON, `T=1.0` / `T=0.6`)** | **`855.5–870 tok/s`** | `14.1–15.7 /u` | **`0.660 s`** *(down from `0.98 s`)* | `64/64` succeeded (`25,536` tok at `T=1.0`, **`-33%` TTFT**) |
-| **`c=64` (Think OFF, `T=0.0`, `copies 64`)** | **`1,361.0 tok/s`** *(prev `37b342b`: `1,223.1` / `fba3dc1`: `1,062.9`)* | **`21.3 /u`** | **`24.1 s` wall** (`32,768` tok) | **`+28.0%`** over `fba3dc1` (`+11.3%` over `37b342b`) |
-
-- **`tools/bench/bench.py` (refreshed CUDA 13.5 `PROFILE=balanced`, idle, `T=0.0`, thinking OFF, 512 output tokens):** **`163.2–164.3 tok/s`** `c=1` code median (new peak **`174.3`**), **`90.1 tok/s`** `c=1` chat median (peak **`107.1`**), **`537.5–543.3 tok/s`** `distinct 16`, **`960.6–976.1 tok/s`** `copies 32`, **`1,361.0 tok/s`** `copies 64` (new record, `24.1 s` wall), and **`491.2 tok/s`** solo 64-row CopySam (`41.75` accepted/step on `k_moe_down_rg_compact64`).
-- **Live Claude Code agentic decode (`rank.0.log`, `200K+` steps, `prompt ≥ 10K`):** **`61.7 tok/s`** sustained at `n=3` concurrent (`48.0 ms/step`, `70.0%` draft acceptance, **`+8.2%`** over `1017` `--spec-row-ms` + `--top-p 1.0`).
-
-### 3. Long-Context Prefill, Multimodal Vision & Dynamic Buddy KV Pool (`16K` → `735K`)
-
-![Prefill & Dynamic Buddy KV Pool](docs/assets/03-prefill-256k-kv-cache.png)
-
-| Context / Workload | Mode | TTFT / Latency | Effective Speed |
-| :---: | :---: | :---: | :---: |
-| **`16K` (`17,267` tok)** | Cold (`0%` cache) | **`0.972–1.002 s`** | **`17,231–17,759` raw / `19,714–20,192` adj tok/s** |
-| **`64K` (`71,456` tok)** | Cold (`0%` cache) | **`3.400–3.426 s`** | **`20,857–21,013` raw / `21,595–21,824` adj tok/s** |
-| **`64K + 2 images` (multimodal)** | Cold (`0%` cache, paired prefill) | **`~3.5 s`** | **`19,374 tok/s`** L0–19 / **`18,955`** eng (`+14.3%` / `+11.8%`) |
-| **`128K` (`143,885` tok)** | Cold (`0%` cache) | **`6.853–6.913 s`** | **`20,815–20,997` raw / `21,202–21,362` adj tok/s** (`21,365` L0–19) |
-| **`128K` (`143,887` tok)** | Warm (`99.91%` live reuse) | **`0.164 s`** (`0.147s` engine) | **`877K eff tok/s` (`42.1×` faster)** |
-| **`256K` (`288,764` tok)** | Cold (`0%` cache) | **`14.021–14.045 s`** | **`20,560–20,595` raw / `20,733–20,782` adj tok/s** (`20,807` L0–19) |
-| **`390K` (`389,922` tok)** | Cold / Warm (`99.9997%`) | `23.17 s` / **`0.055 s`** | **`16,829` / `7.06M eff tok/s` (`421×`)** |
-| **`735K` (`735,076` tok + `32` images)** | Cold (`0%` cache, live multimodal) | `47.32 s` (`47.24s` engine) | **`15,561+ tok/s`** |
-| **Cold Vision `1× / 10× / 30× 1024×768`** | Cold (compiled `_FastViTBody`, 0 recompiles) | **`129.3 ms` / `130.4 ms/img` / `132.8 ms/img`** | **`58.8×`** first-req / **`+80.7–88.9%`** cold |
-| **Warm Vision `1× / 30×` cached** | Sparse prefix / LRU span cache | **`9.6 ms`** (`1×`) / **`142.4 ms`** (`30×`, `0 ms` ViT) | **`25.4×`** warm speedup |
-
-- **KV capacity & memory headroom:** `144` × `64K` dynamic buddy KV units = **`9.44M` active GPU KV tokens** (up to **9 concurrent 1M-context sessions**) shared across **`64` logical slots** (`1,048,576` max context per session) + **`14.00 GiB/rank` (`56.0 GiB` cluster, `13.12 GiB/rank` kept between requests) warm GPU session store** (including **`+2.00 GiB/rank` / `+8.0 GiB` cluster** via `spark-attic v0.1.9` VMM) + **`32 GiB/rank` (`128 GiB` cluster) persistent NVMe spill** — unlocked by `ScaleCode::raw` + 5-group arena reclamation (`+4.5+ GiB/rank` freed) while still preserving **`11.6–13.5 GiB/rank` idle `MemAvailable`** (`14.6–17.1 GiB/rank` at `KV_UNITS=144` / `SESSION_GIB=12`).
-
-### 4. Live Acceptance Verification
+The figures below describe earlier builds and workloads. See the [current profile comparison](#balanced-and-lossless-benchmarks) for the latest sweep.
 
 Full log in [`results/1214/acceptance-and-perf-v14-pr24.md`](results/1214/acceptance-and-perf-v14-pr24.md):
 
@@ -129,22 +107,15 @@ Full log in [`results/1214/acceptance-and-perf-v14-pr24.md`](results/1214/accept
   - **Security, Frontend Hardening & `v1.10` Pure-Lossless Engine Port (Pure MIT):** Bumped `dsfront` `serde_json` to `1.0.157` (`RUSTSEC-2026-0650` single-request stack-overflow DoS fix), added `BigBody` `>1 MiB` parse semaphore (`<=2` concurrent + `malloc_trim(0)`), ported `LoopGuard` `</think>` reasoning-loop recovery (eliminates empty-content loop stops, lifting `PROFILE=lossless` AIME 2025 to **`30/30` `100%`** and AIME 25+26 to **`59/60` `98.33%`**), raised TCP accept backlog `128 → 1024`, added idle-ring TCP keep-alive (`10s` idle / `4×5s`), SSH stop keep-alive timeout, API-key-off-CLI in `smoke.sh`, CUDA 13.0+ **`D2DBatch` (`cudaMemcpyBatchAsync`)** across all 7 KV-state save/load/snap/restore paths, `DSGB10_UNFUSED_R5=1` (`R=5..8` exact unfused RMSNorm + GEMV), `e2m1x8_expand` + 16-bit combined scale loads in MoE decode/prefill, `score_kernel_r1` / `hc_partial_kernel` / `k_moe_up_96x192` (`32/160`) occupancy tuning, `BM<=64` stage unrolling, `GemvCfg{1,1,8}`/`{1,2,8}` draft/cert heads, **`kGumbelMlpP95V20`** (`DSGB10_GUMBEL_V20=1`) refitted Gumbel confidence MLP for `T>=0.8, top_p<1`, `DSGB10_PF_NO_DOUT=1` (`+1 GiB/rank` free RAM) + `DSGB10_PF_DOWN16_GCB=5` + `DSGB10_DRAFT_DYN=4` + `DSGB10_PF_IDX_HIST=1`, **strictly `0-ULP` packed short-prompt prefill** (`DSGB10_BATCH_PREFILL_PACKED_ONLY=1` refusing `kCmdBatchTf` fallback, `DSGB10_PF_WOB_RS` extended to `M <= 512` across both `attention_p` & `attention_p_batch`, `q_rows_small(M)` 2-aligned small-M RDMA + contiguous `spec_prefill_accept` coalescing, and per-request `bos_rows` `NON_BOS_GUARD` fix in `ffn_p`), and verified **CUDA 13.5 (`V13.5.79`, `sm_121a` PTX ISA 9.5)** auto-detection & builds + optional `DSGB10_GREEN_CTX`.
 - **Anthropic bridge (`93eddc6`):** `anthropiccheck.py` + chunked POST **7/7 PASS**, adaptive `budget_tokens` effort mapping keeping Claude Code `--effort high` (`budget_tokens=31999`) at `reasoning_effort="high"` (`xhigh` reserved for `> 32768` or explicit `xhigh`), and zero bridge errors across 14+ hours of live agentic sessions.
 
-### 5. `PROFILE=lossless` — Strictly `0-ULP` Batch-Invariant (`DSGB10_BATCH_EXACT=1`)
+### `PROFILE=lossless` — Strictly `0-ULP` Batch-Invariant (`DSGB10_BATCH_EXACT=1`)
 
 For strict deterministic reproducibility where every concurrent batch (`c=1..32+`) matches solo `c=1` **bit-for-bit (`0-ULP`)** with pure BF16/FP8 prefill and zero expert pruning (`OEA` off, `NON_BOS_GUARD=0` default for unmodified official weights, `BATCH_PREFILL=512,2` packed-only), **`PROFILE=lossless`** unlocks our full pure-lossless (`0-ULP`) engine stack: **`DSGB10_TOP8=1`** (`pick_top8` across all 4 ranks' top-2 = 8 candidates inside fused `k_ring_argmax2_cf` with `0` extra RDMA bytes), **unified 1-pass `Draft::accept_wide` for all `R>=2`** + 4 batch L2 prefetch sites, **0-ULP batch direct certified `lmhead_g16` (`R=1..64`) + `ops::sample_cert_direct`** (zero logits DRAM write/read, graph-conditional fallback for `top_p<1`/`top_k`/logprobs), refitted smooth convex `kBatchCostUsV7[1..16]`, single-weight-read `G=5..8` exact-wide kernels (`M=65..128`), `DSGB10_WIDE=128` + `WIDE_RG_PIPE=2` exact-FP32 RS, `AR_FUSE_RS=187` (`MINR=4`), `MOE_REDASYNC=4`, `DRAFT_FP4=79`, `PF_WOA_FP8=1`, `SOLO_LAMBDA_SCALE=0.88`, and `--prefill-rows 8192` paired prefill:
 
 | Workload (`PROFILE=lossless`, `DSGB10_BATCH_EXACT=1`) | Measured Result | Notes / Comparison |
 | :--- | :---: | :--- |
 | **Strict `0-ULP` Parity (All 4 Branches) & `D2DBatch` KV** | **`unique=1/N PASS`** (`c=2/32` `T=0` direct `g16`; `c=16` `T=1,p=1` `TOP8`; `c=16` `T=1,p=.95` fallback) | CUDA 13.5 (`V13.5.79`); `D2DBatch` KV hit `4023/4038`; `compute-sanitizer` **0 errors** & **`0 / 624,640` bit diffs** on `G=5..8`; `wave12_gate.py` **6/6 PASS**; `smoke.sh` **3/3 PASS** (`134.3` eff tok/s) |
-| **Decode (`T=0.0`, Think OFF, `bench.py`)** | **`151.5–161.7`** `c=1` code (**`166.2`** pk) · **`89.1`** `c=1` chat (`99.9–104.3` pk)<br>**`389.8–409.1`** `distinct 16`<br>**`629.7`** `copies 32` · **`679.6`** `copies 64` | New `0-ULP` records: **`+43–50%`** `distinct 16` vs prior (`272.2`); **`+47.7%`** `copies 32` (`426.3`); **`+58.0%`** `copies 64` (`430.1`) |
-| **Decode (`T=1.0, top_p=1.0`, Think ON, `400` max prose)** | **`×1: 102.7`** (`103.4` pk, `50ms` TTFT) · **`×2: 140.7–147.7`** (`144ms`)<br>**`×4: 197.8–207.1`** (`168ms`) · **`×8: 266.7–269.9`** (`216ms`)<br>**`×16: 361.5`** (**`366.3`** pk, `24.3/str`, **`335 ms` TTFT**) | `DSGB10_TOP8=1` + 1-pass `accept_wide(R>=2)` + batch direct `lmhead_g16` (`R<=64`) + refitted `kBatchCostUsV7` + packed `0-ULP` prefill (`5.6×` lower `×16` burst TTFT) |
-| **Cold Prefill (Pure BF16/FP8 + `PF_WOA_FP8=1`, `0%` KV)** | **`4K:` `14.87K`** (`352ms`) · **`8K:` `14.50–15.47K`** (`609–641ms`) · **`16K:` `15.98K`** (`1.10s`, `14.88K` raw)<br>**`32K:` `15.31K`** (`2.22s`) · **`64K:` `15.41K`** (`4.33s`, `15.14K` raw)<br>**`128K:` `15.15K`** (`8.73s`, `15.02K` raw) · **`256K:` `14.88K`** (`17.69s`, `14.81K` raw) | Warm GPU clock overhead-subtracted tok/s & raw TTFT (`--prefill-rows 8192`, `PF_PAIRED=1`, `PF_W1W3_PIPE=1`, `PF_IDX_HIST=1`, `PF_NO_DOUT=1` `+1 GiB` free VRAM → `9–12 GiB` idle free) |
-| **AIME 2025 + AIME 2026 (`60`, `c=16`, `T=0.0`, `effort=high`)** | **`59 / 60` (`98.33%`) @ `287.1 tok/s`** *(`30/30` AIME 2025 · `29/30` AIME 2026)* | `0` cuts, `0` empty stops (`LoopGuard` `</think>` recovery recovered `AIME25 #29` → **`100%` AIME 2025**) · [`aime-2025-2026-lossless-c16.json`](results/1214/aime-2025-2026-lossless-c16.json) |
-| **IFEval (`541`, official Google verifier, `c=16`, `T=0.0`, `effort=high`)** | **`91.50%` p-loose · `90.39%` p-strict** *(`91.85%` i-strict · `92.69%` i-loose)* @ **`307.4 tok/s`** | Beats `balanced` across all 4 metrics (`+1.47 pts` 4-avg: `91.60%` vs `90.13%`), `0` cuts · [`ifeval-541-lossless-c16.json`](results/1214/ifeval-541-lossless-c16.json) |
-| **GPQA-Diamond (`198` PhD MCQs, `c=16`, `T=0.0`, `effort=high`)** | **`176 / 198` (`88.89%`) @ `310.9 tok/s`** | `0` cuts, `0` `pred=None` empty stops (`307ea72`) · [`gpqa-diamond-lossless-c16.json`](results/1214/gpqa-diamond-lossless-c16.json) |
-| **HumanEval-164 (Think ON, `c=16`, `T=0.0`, `effort=high`)** | **`161 / 164` (`98.17%`) @ `292.8 tok/s`** | Highest HumanEval pass@1 (`0` cuts; matches `balanced` `292.7 tok/s`) · [`humaneval-164-lossless-thinkon-c16.json`](results/1214/humaneval-164-lossless-thinkon-c16.json) |
-| **HumanEval-164 (Think OFF, `c=16`, `T=0.0`, `512` max)** | **`159 / 164` (`96.95%`) @ `336.8 tok/s`** | Bit-identical re-verification on final CUDA 13.5 build (`83.6%` of refreshed `balanced`'s `403.0 tok/s`) · [`humaneval-164-lossless-thinkoff-c16.json`](results/1214/humaneval-164-lossless-thinkoff-c16.json) |
-| **MATH-500 Level 5 (`134`, `c=16`, `T=0.0`, `effort=high`)** | **`129 / 134` (`96.27%`) strict** · **`132 / 134` (`98.51%`) exact** @ **`332.2 tok/s`** | `0` cuts (`307ea72`; only 1 genuine math error `precalculus/768`) · [`math500-l5-lossless-c16.json`](results/1214/math500-l5-lossless-c16.json) |
+
+</details>
 
 ---
 
@@ -274,7 +245,7 @@ claude --effort high
 | `build.sh`, `prepare-weights.sh` | Build engine/frontend/hairpin; download, convert (`--official` / `--abliterated`), and distribute shards |
 | `start.sh`, `stop.sh`, `status.sh`, `smoke.sh` | Cluster lifecycle, health/RAM/hairpin status, and live smoke test |
 | `vision-enc.sh`, `vision.Dockerfile` | Multimodal image & video encoder sidecar (`dsgx10-vision:v2`, startup warm-up, 200 images / 80K rows) |
-| `tools/anthropic_bridge.py`, `tools/bench/` | Claude Code bridge and benchmarks for [long follow-ups](tools/bench/warm_suffix.py), [concurrent requests](tools/bench/prefill_burst.py) and [speculative decoding](tools/bench/spec_row_ab.py) |
+| `tools/anthropic_bridge.py`, `tools/bench/` | Claude Code bridge, [profile sweep](tools/bench/refresh.py), [HumanEval](tools/bench/humaneval.py), [vision](tools/bench/vision_refresh.py), [long follow-ups](tools/bench/warm_suffix.py), [concurrent requests](tools/bench/prefill_burst.py) and [speculative decoding](tools/bench/spec_row_ab.py) |
 | `networking/` | ConnectX-7 hardware ASIC hairpin kit (`cx7_tx_tag.c`, `generate-hairpin-conf.sh`, `setup-nic-hairpin.sh`) |
 | `ds41f-4xgx10-switchless/` | C++/CUDA/Rust inference engine (`dsgb10_rank`, `dsfront`, `wave12_gate.py`, vision encoder) |
 | `docs/`, `results/1214/` | [`RECIPE-1214.md`](docs/RECIPE-1214.md), [`HAIRPIN.md`](docs/HAIRPIN.md), [`TUNING.md`](docs/TUNING.md), graphics (`docs/assets/`), and raw `1214` benchmark/acceptance artifacts |
@@ -295,4 +266,4 @@ First and foremost, huge thanks to **Patrick Moorhead (`@Picom-code`)** for **[`
 | **[`knapcio` — `knapcio/ds41-fast`](https://github.com/knapcio/ds41-fast)** | **Pure-lossless GB10 (`sm_121a`) systems & kernels (MIT):** Boot-wide 2 MiB physical page-kind sorting (`250+ GB/s` across all 4 ranks), certified 4-bit two-plane LM head (`lmhead_g16`, `0-ULP`), in-place `DSGB10_DRAFT_VOCAB=1` pruning (`0 MB` extra weight RAM, dynamic full-vocab fallback), persistent 48-CTA 4-stage `k_moe_up_96x192_pipe`, per-expert `red.async` W1/W3→W2 MoE overlap, and `RouterSort4`. |
 | **[Blackfrost AI — `Blackfrost-AI/Ablagent`](https://github.com/Blackfrost-AI/Ablagent/tree/main/recipes/deepseek-v4.1-flash-1214-a4.0)** | **Optional abliterated overlay:** `deepseek-v4.1-flash-1214-a4.0` native FP8 DWM `wo_b` L14–39 sparse overlay (`0` extra VRAM in dual-model mode). |
 | **Community PR & Tooling Authors** | **`@reopenpilot`** (PR #24 `index_dense_kernel` PDL deadlock fix), **`@bertholomus`** ([`spark-attic`](https://github.com/bertholomus/spark-attic) `+2 GiB/rank` CUDA VMM lender), **`@Muwahhidun`** (PR #21 cached-image continuation interleaving), **`@cawilliamson`** (PR #37 `io-wq` affinity), **`@njs-io`** (`537b29f` spin-wait fix), **`@habituallyidle`** (PR #18/#19), **`@imadcat`**, **`@thkempka`**, **`@grisetio`**, **`@ajclark`**, **`@meanaverage`**, **`@piresbruno`**, **`@nickharris808`** (`certhead`), and **`drowzeys`** ("Keys"). |
-| **This Repo (`@CyberZenSec`)** | **Integration, `PROFILE=balanced`/`lossless` tuning & pure-lossless (`0-ULP`) Wave C/D/E engineering:** `PROFILE=balanced` default (`DEC_FP4=0` + `WIDE_FP4=0` + `OEA=4,12,9` / `FQ_RENORM=0` / `THINK_OEA=4,12` + `NON_BOS_GUARD=1` + Bonelli W1E–W4, Mia `v1.7`–`v1.10` & `knapcio/ds41-fast` lossless integration + `ScratchArena` + `spark-attic v0.1.9`), **`PROFILE=lossless` (`DSGB10_BATCH_EXACT=1`) `0-ULP` acceleration** (`DSGB10_TOP8=1` inside fused `k_ring_argmax2_cf` with `0` extra wire bytes, unified 1-pass `Draft::accept_wide(R>=2)` + 4 batch L2PF sites, graph-conditional 0-ULP batch direct certified `lmhead_g16` `R=1..64` + `ops::sample_cert_direct`, refitted smooth convex `kBatchCostUsV7[1..16]`, opt-in `%globaltimer` phase profiler, single-weight-read `G=5..8` exact-wide kernels for `M=65..128`, 2-pass `0-ULP` `lmhead_g16` for `R=65..128`, `WIDE=128` + `WIDE_RG_PIPE=2`, `AR_FUSE_RS=187` `MINR=4`, `MOE_REDASYNC=4`, `DRAFT_FP4=79`, `PF_WOA_FP8=1`, `--prefill-rows 8192` paired BF16/FP8 prefill; `102.7` `×1` → **`361.5` (`366.3` pk) `×16`** Think ON prose, **`629.7`** `c32`, **`679.6`** `c64`, **`15.98K`** `16K` / **`15.15K`** `128K` / **`14.88K`** `256K` cold, **`161/164` `98.17%`** HumanEval ON & **`159/164` @ `336.8 tok/s`** HumanEval OFF), compiled cold Vision (`+81–88%`, `129–133 ms/img`, `58.8×` first-req, 0 recompiles), native multimodal paired prefill + async Engram Half 1 prefetch (`64K+2img` `19.37K tok/s`), `lmhead_g16_finish_direct` (`32–80 B` inline RoCE), DSpark PDL `all_gather`/`argmax2` fusion, `kBF16X` 12-bit router gate, persistent `wq_b+ix`, 2-strip `moe_rows128` FFN AR overlap + `wide_moe_bm` cliff fix, `BM=192` `gemm_fp8_p`, SWA boundary-only + local FP4 compressor AG (`agA 0.2 ms`), simultaneous dual-model `1214` + `a4.0` serving, 16 KB CUDA CJK logit mask, `1214` `_Prompt` protection, standalone [`tools/anthropic_bridge.py`](tools/anthropic_bridge.py), and full live verification (**AIME 25+26 `60/60`**, **GPQA-Diamond `182/198`**, **MATH-500 L5 `133/134`**, **HumanEval-164 `161/164` lossless / `160/164` balanced @ `403.0 tok/s`**, **IFEval `541`**, `c=64` **`1,361.0 tok/s`**, `128K` cold **`21.0K` raw / `21.4K` adj** & `256K` **`20.6K` raw**, `compute-sanitizer` **0 errors**, **`94/94` Rust**, **`40/40` Vision**). |
+| **This Repo (`@CyberZenSec`)** | **Integration, `PROFILE=balanced`/`lossless` tuning & pure-lossless (`0-ULP`) Wave C/D/E engineering:** `PROFILE=balanced` default (`DEC_FP4=0` + `WIDE_FP4=0` + `OEA=4,12,9` / `FQ_RENORM=0` / `THINK_OEA=4,12` + `NON_BOS_GUARD=1` + Bonelli W1E–W4, Mia `v1.7`–`v1.10` & `knapcio/ds41-fast` lossless integration + `ScratchArena` + `spark-attic v0.1.9`), **`PROFILE=lossless` (`DSGB10_BATCH_EXACT=1`) `0-ULP` acceleration** (`DSGB10_TOP8=1` inside fused `k_ring_argmax2_cf` with `0` extra wire bytes, unified 1-pass `Draft::accept_wide(R>=2)` + 4 batch L2PF sites, graph-conditional 0-ULP batch direct certified `lmhead_g16` `R=1..64` + `ops::sample_cert_direct`, refitted smooth convex `kBatchCostUsV7[1..16]`, opt-in `%globaltimer` phase profiler, single-weight-read `G=5..8` exact-wide kernels for `M=65..128`, 2-pass `0-ULP` `lmhead_g16` for `R=65..128`, `WIDE=128` + `WIDE_RG_PIPE=2`, `AR_FUSE_RS=187` `MINR=4`, `MOE_REDASYNC=4`, `DRAFT_FP4=79`, `PF_WOA_FP8=1`, `--prefill-rows 8192` paired BF16/FP8 prefill; `102.7` `×1` → **`361.5` (`366.3` pk) `×16`** Think ON prose, **`629.7`** `c32`, **`679.6`** `c64`, **`15.98K`** `16K` / **`15.15K`** `128K` / **`14.88K`** `256K` cold, **`161/164` `98.17%`** HumanEval ON & **`159/164` @ `336.8 tok/s`** HumanEval OFF), compiled cold Vision (`+81–88%`, `129–133 ms/img`, `58.8×` first-req, 0 recompiles), native multimodal paired prefill + async Engram Half 1 prefetch (`64K+2img` `19.37K tok/s`), `lmhead_g16_finish_direct` (`32–80 B` inline RoCE), DSpark PDL `all_gather`/`argmax2` fusion, `kBF16X` 12-bit router gate, persistent `wq_b+ix`, 2-strip `moe_rows128` FFN AR overlap + `wide_moe_bm` cliff fix, `BM=192` `gemm_fp8_p`, SWA boundary-only + local FP4 compressor AG (`agA 0.2 ms`), simultaneous dual-model `1214` + `a4.0` serving, 16 KB CUDA CJK logit mask, `1214` `_Prompt` protection, standalone [`tools/anthropic_bridge.py`](tools/anthropic_bridge.py), and [benchmarking both profiles](results/1214/README.md). |

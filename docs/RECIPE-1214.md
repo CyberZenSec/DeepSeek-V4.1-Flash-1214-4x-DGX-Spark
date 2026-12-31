@@ -20,7 +20,7 @@ PICO_FRONT_EXTRA="--thinking --effort 25 --max-image-rows 80000 --max-image-rows
 MS_SET="HOST_WFE=7"
 ```
 
-> **Why `PROFILE=balanced` is the default:** Combines exact FP8 low-concurrency decode (`DEC_FP4=0`, `DEC_GATE=0`) and exact FP8 wide (`WIDE_FP4=0`) with gentle **`OEA=4,12,9`** (keeps top-4 experts exact, `THINK_OEA=4,12`, `FQ_RENORM=0`), CUDA 13.5 **`21.0K` raw (`21.8K` adj) tok/s** cold prefill, fused `TOP8=1` + 1-pass `accept_wide` + batch direct `lmhead_g16 (R<=64)` + `AR_FUSE_RS=187`/`MINR=4` + `MOE_REDASYNC=4` + `GATE_SEP=1` + `DRAFT_FP4=79` + packed `BATCH_PREFILL=2048,2` (`MAXLEN=2048`, `MINTOK=8`), exact-FP8 `--spec-row-ms` + `cfmlp_1214_w1g.bin` confidence gate, `--top-p 0.95` default sampling, and **PR #37 Engram `iowq_affinity`** (which cut `c=8..32` TTFT by **3.6–4.4×**). Delivers **`60/60` (`100.0%`) AIME 25+26**, **`182/198` (`91.92%`) GPQA-Diamond**, **`160/164` (`97.56%`) HumanEval-164 at `c=16`** (**`403.0 tok/s`** refreshed), **`130/134` (`97.01%` strict / `133/134` `99.25%` exact) MATH-500 Level 5 at `c=16` (`360.0 tok/s`, `0/134` length cuts)**, and **`90.39%` IFEval (`541`)** while scaling to **`1,361.0 tok/s` at `c=64`**. Set `PROFILE=lossless` for strict `0-ULP` batch-invariant (`c=1 == c=32`) reproducibility (`OEA=off`), or `PROFILE=max-speed` for maximum raw synthetic throughput.
+Balanced keeps FP8 decode and wide verification (`DEC_FP4=0`, `WIDE_FP4=0`) with adaptive expert routing (`OEA=4,12,9`, `THINK_OEA=4,12`, `FQ_RENORM=0`). Lossless disables expert pruning and enables exact batch verification for reproducibility. Both profiles keep the existing speculative cost table after the [long-context experiment](#balanced-speculative-verification-cost-test-2026-12-31).
 
 ### Model, Quantization & Memory Footprint
 - **Checkpoint:** `deepseek-ai/DeepSeek-V4.1-Flash-1214` (40 layers, 384 routed MoE experts + 1 shared, top-6 active, 64 attention heads, 4 KV-source layers `[2, 8, 14, 20]` with 2× compression + 128-tok SWA + TopK-512 sparse indexer, 2 Engram layers `[1, 14]`, 3-layer DSpark MTP block drafter, 32-layer Vision encoder).
@@ -176,46 +176,33 @@ The initial pass reused different prefix lengths and gave different output on tw
 
 To repeat, run `python3 tools/bench/spec_row_ab.py > A1.jsonl` on idle rank 0. Restart balanced with `PICO_EXTRA="--spec-row-ms 18.05,21.39,24.44,27.3,29.99,32.28,34.71,36.88"` for the two candidate passes, saving B1.jsonl and B2.jsonl. Restore the original launch flags for A2.jsonl. Use `python3 tools/bench/spec_row_ab.py --compare A1.jsonl B1.jsonl B2.jsonl A2.jsonl` to compare. The [recorded results](../results/1214/spec-row-ms-balanced.json) include the per-request hashes, timings and cache counts in pass order. The intervals reflect variation across sampled prompts and exclude restart effects.
 
-## Live Concurrency Decode Scaling (`c=1` → `c=64`)
+## Balanced and Lossless measurements
 
-![Decode Scaling c=1 to c=64](assets/02-decode-c1-to-c32.png)
+<!-- measurements start -->
+Measured on **2026-12-31** with thinking off and temperature zero. Solo decode excludes the first token. Concurrent rates include prefill.
 
-Measured live on the refreshed CUDA 13.5 **`PROFILE=balanced`** stack (`DEC_FP4=0`, `WIDE_FP4=0`, `OEA=4,12,9`, `FQ_RENORM=0`, `TOP8=1`, `CERT_G16_MAXR=64`, `AR_FUSE_RS=187`/`MINR=4`, `MOE_REDASYNC=4`, `GATE_SEP=1`, `DRAFT_FP4=79`, `BATCH_PREFILL=1024,2` `MINTOK=8`, `--ring-cap 16777216`, PR #37 Engram `iowq_affinity`):
+| Workload | Balanced | Lossless |
+| --- | ---: | ---: |
+| Solo chat | 89.9 tok/s | 88.8 tok/s |
+| Solo code | 160.3 tok/s | 156.7 tok/s |
+| 16 distinct tasks | 526.6 tok/s | 395.9 tok/s |
+| 64 clients | 1,266.5 tok/s | 671.7 tok/s |
+| Two simultaneous edits, 64 rows | 520.5 tok/s | 292.0 tok/s |
+| 128K cold prefill | 22,058 tok/s | 14,844 tok/s |
+| 128K warm first token | 131.2 ms | 132.4 ms |
+| First token with a new image | 348.4 ms | 348.6 ms |
+| HumanEval pass@1 | 158/164 | 159/164 |
+<!-- measurements end -->
 
-| Concurrency | Aggregate (`PROFILE=balanced`) | Per User | Mean / Med TTFT | Notes |
-|---:|---:|---:|---:|---:|
-| **`c=1`** | `94–119 tok/s` *(pk **`114.9`** `T=1.0` prose)* | `94–125 /u` *(Claude Code: `110–169`, `265` on `COPY=1`)* | `0.146–0.159 s` | `T=1.0` prose & `T=0.6` coding |
-| **`c=2`** | **`140–155 tok/s`** *(`144.5` pk `T=1.0` prose)* | `72–81 /u` | **`0.158 s`** | Packed `1024,2` (`-28%` TTFT) |
-| **`c=4`** | **`204–217 tok/s`** *(`206.2` pk `T=1.0` prose)* | `53–60 /u` | **`0.192 s`** | **`2.23×` lower TTFT** vs unpacked |
-| **`c=8`** | **`296–342 tok/s`** | `38–50 /u` | **`0.222 s`** | `T=1.0` prose (`296.4`) → `T=0.6` coding (`342`) |
-| **`c=16`** | **`426–555 tok/s`** *(`432.1` pk `T=1.0` prose)* | `28–40 /u` | **`0.319 s`** | **`403.0 tok/s`** on `HumanEval-164 OFF` (`36.2s`) |
-| **`c=32`** | **`601–691 tok/s`** | `20–28 /u` | **`0.468 s`** | `600.8` `T=1.0` prose → `691` `T=0.6` coding |
-| **`c=64`** | **`855.5–870 tok/s`** *(Think OFF `copies 64`: **`1,361.0 tok/s`**)* | **`14.1–21.3 /u`** | **`0.660 s`** *(OFF: **`24.1 s` / `32.8K` tok**)* | **`64/64 ok` (`+28.0%` vs `fba3dc1`, `-33%` TTFT)** |
+See the [benchmark report](../results/1214/README.md) for exact prompt lengths, timings, failed HumanEval task IDs, raw JSON and reproduction commands. The cold sweep used generated prose. Each warm follow-up replaced the final ticket. The image test measured client time to first token for a single 1024 × 768 PNG.
 
-Single-user & idle `bench.py` (refreshed CUDA 13.5 `PROFILE=balanced`, `0-ULP` decode/draft upgrades): **`163.2–164.3 tok/s`** `c=1` code median (new peak **`174.3`**), **`90.1 tok/s`** `c=1` chat median (peak **`107.1`**), **`537.5–543.3 tok/s`** `distinct 16`, **`960.6–976.1 tok/s`** `copies 32`, **`1,361.0 tok/s`** `copies 64` (new record, `24.1 s` wall), **`491.2 tok/s`** solo 64-row CopySam (`M=64`, `41.75` accepted/step on `k_moe_down_rg_compact64`).
+![Concurrent coding rates for both profiles](assets/02-decode-c1-to-c32.png)
 
-## Long-Context Prefill (`16K` → `735K`), Cold/Warm Vision & Dynamic Buddy KV Pool
+![Cold throughput and warm latency by prompt size](assets/03-prefill-256k-kv-cache.png)
 
-![Long-Context Prefill 16K to 735K & KV Cache](assets/03-prefill-256k-kv-cache.png)
+![HumanEval and archived reasoning scores](assets/04-quality-effort-ab.png)
 
-Measured live on refreshed CUDA 13.5 `PROFILE=balanced` (0% cache hit on cold runs):
-
-| Target Context / Workload | Cold / Warm Mode | Latency / TTFT | Verified Speed |
-|---:|---|---:|---:|
-| **`~16K` (`17,267` tok)** | Cold (`0%` cache) | **`0.972–1.002 s`** | **`17,231–17,759` raw / `19,714–20,192` adj tok/s** |
-| **`~64K` (`71,456` tok)** | Cold (`0%` cache) | **`3.400–3.426 s`** | **`20,857–21,013` raw / `21,595–21,824` adj tok/s** |
-| **`~64K + 2 images` (multimodal)** | Cold (`0%` cache, native paired prefill) | **`~3.5 s`** | **`19,374 tok/s`** L0–19 / **`18,955`** eng (`+14.3%` / `+11.8%`) |
-| **`~128K` (`143,885` tok)** | Cold (`0%` cache) | **`6.853–6.913 s`** | **`20,815–20,997` raw / `21,202–21,362` adj tok/s** (`21,365` L0–19) |
-| **`~128K` Warm (`99.91%` hit)** | Warm (`143,758` cached) | **`0.164 s`** (`0.147s` eng) | **`42.1× faster` (`877K eff`)** |
-| **`~256K` (`288,764` tok)** | Cold (`0%` cache) | **`14.021–14.045 s`** | **`20,560–20,595` raw / `20,733–20,782` adj tok/s** (`20,807` L0–19) |
-| **`~390K` Cold / Warm (`99.9997%`)** | Cold / Warm | **`23.170 s` / `0.055 s`** | **`16,829` / `7.06M eff` (`421×`)** |
-| **`~735K` + `32` Images** | Cold (`0%` cache, live) | **`47.32 s`** (`47.24s` eng) | **`15,561+ tok/s`** |
-| **Cold Vision `1× / 10× / 30× 1024×768`** | Cold (compiled `_FastViTBody`, `0` recompiles) | **`129.3 ms` / `130.4 ms/img` / `132.8 ms/img`** | **`58.8×` first / `+80.7–88.9%` cold** |
-| **Warm Vision `1× / 30×` cached** | Sparse prefix / LRU span cache | **`9.6 ms`** (`1×`) / **`142.4 ms`** (`30×`, `0 ms` ViT) | **`25.4×` warm** |
-
-## Quality, Standardized Benchmarks & Calibration A/B Results
-
-![Quality & Standardized Benchmarks](assets/04-quality-effort-ab.png)
+## Earlier reasoning and calibration runs
 
 Summary of our verified quality & calibration passes on **`37b342b` + `93eddc6`** (raw artifacts in [`results/1214/`](../results/1214/) and [`results/1214/eval-and-perf-37b342b.json`](../results/1214/eval-and-perf-37b342b.json)):
 - **Full 5-Suite Reasoning & Coding Verification (`0d00e7b`, `c=16`, `T=0`, `effort=high`, `0` restarts):**
@@ -239,7 +226,9 @@ When strict `c=1 == c=N` bit-for-bit reproducibility and pure BF16/FP8 prefill a
 - **Single-weight-read `G=5..8` (`M=65..128`) exact-wide kernels** (`gemv_fp8_rows`, `gemv_bf16_rows`, `gemv_woa_rows`, single-buffered `KU=1` for `G>=5`, zero-spill `kBF16` / `STACK: 0..16`, `LOCAL: 0`; verified `0 / 624,640` bit diffs vs `M=1` and **0 `compute-sanitizer` errors** across `M=65, 80, 96, 112, 128`) + **2-pass `0-ULP` `lmhead_g16` for `R=65..128`**.
 - **Exact-FP32 wide overlap, `v1.10` lossless kernels, `kGumbelMlpP95V20`, `0-ULP` packed short-prompt prefill & CUDA 13.5 `D2DBatch`:** `DSGB10_WIDE=128`, `WIDE_RG_PIPE=2` (exact FP32 RS), `AR_FUSE_RS=187` (`MINR=4`), `MOE_REDASYNC=4`, `DRAFT_FP4=79` (FP8 `main_proj` + MXFP4 solo/batch dense & `head4_l3`), `GATE_SEP=1`, `SOLO_LAMBDA_SCALE=0.88`, `PF_WOA_FP8=1`, `DSGB10_UNFUSED_R5=1` (`R=5..8` exact unfused RMSNorm + GEMV), `cudaMemcpyBatchAsync` (`D2DBatch`) across all 7 KV-state paths, `e2m1x8_expand` + 16-bit combined scale loads, `kGumbelMlpP95V20` (`DSGB10_GUMBEL_V20=1`), `DSGB10_PF_NO_DOUT=1` (`+1 GiB/rank` free RAM), `DSGB10_PF_DOWN16_GCB=5`, `DSGB10_PF_IDX_HIST=1`, **strictly `0-ULP` packed short-prompt prefill** (`DSGB10_BATCH_PREFILL_PACKED_ONLY=1`, `DSGB10_PF_WOB_RS <= 512`, `q_rows_small(M)` 2-aligned RDMA + contiguous `spec_prefill_accept` coalescing, per-request `bos_rows` `NON_BOS_GUARD` fix in `ffn_p`), verified **CUDA 13.5 (`V13.5.79`, `sm_121a`)** builds + `dsfront` hardening (`serde_json 1.0.157` `RUSTSEC-2026-0650`, `BigBody` parse semaphore, `LoopGuard` `</think>` recovery, TCP listen backlog `1024`, idle-ring TCP keep-alive, SSH stop keep-alive).
 
-| Metric (`PROFILE=lossless`, `DSGB10_BATCH_EXACT=1`) | Verified Live Result | Notes / Artifacts |
+The following table records earlier lossless builds. The [profile comparison](#balanced-and-lossless-measurements) above uses the current serving configuration.
+
+| Metric (`PROFILE=lossless`, `DSGB10_BATCH_EXACT=1`) | Earlier result | Notes / Artifacts |
 | :--- | :---: | :--- |
 | **Strict `0-ULP` Parity (All 4 Branches) & `D2DBatch` KV** | **`unique=1/N PASS`** (`c=2/32` `T=0` direct `g16`; `c=16` `T=1,p=1` `TOP8`; `c=16` `T=1,p=.95` fallback) | CUDA 13.5 (`V13.5.79`) build; `D2DBatch` KV hit `4023/4038`, `wave12_gate.py` **6/6 PASS**, `smoke.sh` **3/3 PASS** (`134.3` eff tok/s), `compute-sanitizer` **0 errors** |
 | **Decode (`T=0.0`, Think OFF, `bench.py`)** | `c=1` code **`151.5–161.7`** (**`166.2`** pk) · `c=1` chat **`89.1`** (`99.9–104.3` pk)<br>`distinct 16` **`389.8–409.1 tok/s`**<br>`copies 32` **`629.7`** · `copies 64` **`679.6 tok/s`** | New `0-ULP` records: **`+43–50%`** `d16` vs prior (`272.2`); **`+47.7%` / `+58.0%`** on `c32/c64` (`426.3` / `430.1`) |
@@ -297,6 +286,8 @@ Instead of choosing only one checkpoint, this repo supports serving **both** off
   - **Setup:** Bake the overlay into `$DATA_DIR/ckpt-ablit-overlay-1214-a4.0` and sync it to the same path on all 4 ranks; `start.sh` auto-detects `overlay.index.json` and exposes both models via `/v1/models`.
 
 ## Quick Start & Reproducing the Benchmark
+
+After the verification checks, follow the [benchmark commands](../results/1214/README.md#reproduce) for each profile.
 
 ```bash
 cp .env.example .env

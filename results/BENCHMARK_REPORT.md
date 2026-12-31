@@ -1,3 +1,32 @@
+# DeepSeek V4.1 Flash 1214 benchmark report
+
+[Per-workload data and methodology](1214/README.md) · [Recipe](../docs/RECIPE-1214.md) · [Chart data](../assets/numbers.json)
+
+<!-- measurements start -->
+Measured on **2026-12-31** with thinking off and temperature zero. Solo decode excludes the first token. Concurrent rates include prefill.
+
+| Workload | Balanced | Lossless |
+| --- | ---: | ---: |
+| Solo chat | 89.9 tok/s | 88.8 tok/s |
+| Solo code | 160.3 tok/s | 156.7 tok/s |
+| 16 distinct tasks | 526.6 tok/s | 395.9 tok/s |
+| 64 clients | 1,266.5 tok/s | 671.7 tok/s |
+| Two simultaneous edits, 64 rows | 520.5 tok/s | 292.0 tok/s |
+| 128K cold prefill | 22,058 tok/s | 14,844 tok/s |
+| 128K warm first token | 131.2 ms | 132.4 ms |
+| First token with a new image | 348.4 ms | 348.6 ms |
+| HumanEval pass@1 | 158/164 | 159/164 |
+<!-- measurements end -->
+
+![Four-Spark profile comparison](../docs/assets/01-overview-specs.png)
+
+[Concurrent coding](../docs/assets/02-decode-c1-to-c32.png) · [Long documents](../docs/assets/03-prefill-256k-kv-cache.png) · [Evaluation scores](../docs/assets/04-quality-effort-ab.png)
+
+---
+
+<details>
+<summary>Archived 1017 report from December 5, 2026</summary>
+
 # 4× NVIDIA DGX Spark — Wave 12 Final Full Benchmark, `c=1` Workloads & OpenLLMs IQ v1 Report
 
 **Date:** 2026-12-05  
@@ -116,3 +145,5 @@ Peak GPU VRAM per rank across all depths up to `1M` (`846,432` tok): **`116.12 G
 | **Structured JSON & Tools (Suite)** | **`12/12` JSON + `8/8` Tools (`100%`)** | `off/on × short/long` |
 | **Spot Checks & Long-Out** | **`12/12` Spot (`6/6` OFF + `6/6` ON) · `4K/8K` PASS** | OFF `152.5 tok/s` (`rep16=0.0`), ON `152.4 tok/s` (`8,216 tok`, `rep16=0.0064`) |
 | **Formal CUDA & Rust Proofs** | **100% PASS** | `wave12_invariants_test`, `spec_batch_test` (`39.9M` checks), `dsfront cargo test` (`53/53`), `wave12_gate.py` (`7/7`) |
+
+</details>
