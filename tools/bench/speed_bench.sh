@@ -14,15 +14,15 @@
 #                run directories.
 # environment:
 #   AIPERF     path of the aiperf executable (0.14.0 or later: SPEED-Bench support)   [aiperf]
-#   URL        endpoint base URL                                                      [http://127.0.0.1:8000]
-#   MODEL      served model name                                                      [deepseek-v4.1-flash]
+#   URL        endpoint base URL                                                      [http://127.0.0.1:8888]
+#   MODEL      served model name                                                      [DeepSeek-V4.1-Flash-1214]
 #   KEY_FILE   file holding the Bearer key (read at run time, never stored)           [none]
 #   LOG_DIR    directory of the engine's rank.0.log and front.log                     [none: no acceptance]
 #   MEM_MAX    memory cap of the AIPerf processes (systemd scope, no swap)            [3G]
 #   OSL        output token cap                                                       [8192]
 set -u
 NAME=$1; CONC=$2; IN=$3; shift 3
-AIPERF=${AIPERF:-aiperf}; URL=${URL:-http://127.0.0.1:8000}; MODEL=${MODEL:-deepseek-v4.1-flash}
+AIPERF=${AIPERF:-aiperf}; URL=${URL:-http://127.0.0.1:8888}; MODEL=${MODEL:-DeepSeek-V4.1-Flash-1214}
 MEM_MAX=${MEM_MAX:-3G}; OSL=${OSL:-8192}
 D=runs/$NAME; mkdir -p "$D/logs"
 ts() { while IFS= read -r l; do printf '%s %s\n' "$(date +%s.%3N)" "$l"; done; }
@@ -53,7 +53,8 @@ systemd-run --user --scope -q -p MemoryMax="$MEM_MAX" -p MemorySwapMax=0 \
     --workers-max 2 --record-processors 1 \
     --ui none \
     --output-artifact-dir "$D/artifacts" "$@" > "$D/logs/$NAME.log" 2>&1
-echo "EXIT $?" >> "$D/logs/$NAME.time"
+status=$?
+echo "EXIT $status" >> "$D/logs/$NAME.time"
 date -u +"END %FT%TZ" >> "$D/logs/$NAME.time"
 pkill -P $$ 2>/dev/null
-exit 0
+exit "$status"

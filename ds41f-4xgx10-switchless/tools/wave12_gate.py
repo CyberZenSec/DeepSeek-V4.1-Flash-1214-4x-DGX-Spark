@@ -36,7 +36,7 @@ def req_json(url: str, key: str, path: str, payload: dict | None = None, timeout
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8888")
-    ap.add_argument("--model", default="DeepSeek-V4.1-Flash-1017")
+    ap.add_argument("--model", default="DeepSeek-V4.1-Flash-1214")
     ap.add_argument("--api-key", default="")
     args = ap.parse_args()
     key = args.api_key or open(os.path.expanduser(os.environ.get("DSGB10_KEY_FILE", "~/api-key"))).read().strip()

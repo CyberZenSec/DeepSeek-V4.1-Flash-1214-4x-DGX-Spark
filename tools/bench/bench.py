@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The bench behind the README numbers. Streams an OpenAI-compatible /v1/chat/completions.
+"""Quick checks using the same prompts as refresh.py. Streams an OpenAI-compatible /v1/chat/completions.
 
   bench.py URL c1 [RUNS]        one user: RUNS chat + RUNS code requests (default 9), medians
   bench.py URL distinct N       N users at once, a different coding prompt each (N <= 16)
@@ -10,13 +10,16 @@ the prefix cache cannot help. The API key is read from $DSGB10_KEY, or from the 
 $DSGB10_KEY_FILE. Run it with no other traffic on the endpoint. Chat medians of one build
 swing by about +-3 tok/s between runs, so compare builds with many runs.
 """
-import json, os, random, statistics, sys, threading, time, urllib.request
-
-URL, MODE = sys.argv[1], sys.argv[2]
-ARG = int(sys.argv[3]) if len(sys.argv) > 3 else 9
-MODEL = os.environ.get("DSGB10_MODEL", "deepseek-v4.1-flash")
-KEY = os.environ.get("DSGB10_KEY") or (
-    open(os.path.expanduser(os.environ["DSGB10_KEY_FILE"])).read().strip() if os.environ.get("DSGB10_KEY_FILE") else "")
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from pathlib import Path
+import argparse
+import json
+import os
+import random
+import statistics
+import time
+import urllib.request
 
 CHAT = ["Explain how a refrigerator works, in plain language, with a few paragraphs.",
         "Write a short story about a lighthouse keeper who finds a message in a bottle.",
@@ -39,15 +42,16 @@ CODE = ["Write a Python LRU cache class with get/put, type hints, docstrings and
         "Write a Haskell function for run-length encoding and decoding of strings with QuickCheck properties."]
 
 
-def req(prompt, max_tokens=512):
-    body = {"model": MODEL, "messages": [{"role": "user", "content": f"[{random.random():.8f}] " + prompt}],
+def request(prompt, max_tokens=512, *, url, model, key):
+    body = {"model": model, "messages": [{"role": "user", "content": f"[{random.random():.8f}] " + prompt}],
             "max_tokens": max_tokens, "temperature": 0.0, "stream": True,
             "stream_options": {"include_usage": True}, "chat_template_kwargs": {"thinking": False}}
     head = {"Content-Type": "application/json"}
-    if KEY:
-        head["Authorization"] = "Bearer " + KEY
-    r = urllib.request.Request(URL, json.dumps(body).encode(), head)
-    t0 = time.time(); first = None; n = 0; usage = None
+    if key:
+        head["Authorization"] = "Bearer " + key
+    r = urllib.request.Request(url, json.dumps(body).encode(), head)
+    t0 = time.monotonic()
+    first = usage = None
     with urllib.request.urlopen(r, timeout=900) as resp:
         for line in resp:
             line = line.strip()
@@ -57,21 +61,36 @@ def req(prompt, max_tokens=512):
             usage = d.get("usage") or usage
             for c in d.get("choices", []):
                 if c.get("delta", {}).get("content") or c.get("delta", {}).get("reasoning_content"):
-                    first = first or time.time(); n += 1
-    t1 = time.time()
-    toks = (usage or {}).get("completion_tokens", n)
-    return toks, (toks - 1) / max(1e-6, t1 - (first or t0))
+                    first = first or time.monotonic()
+    t1 = time.monotonic()
+    if first is None or not usage:
+        raise RuntimeError("Incomplete stream or missing token usage")
+    toks = usage["completion_tokens"]
+    return toks, (toks - 1) / max(1e-6, t1 - first)
 
 
-req("hi", 8)  # warm
-if MODE == "c1":
-    for kind, P in (("chat", CHAT), ("code", CODE[:3])):
-        v = [round(req(P[i % 3])[1], 1) for i in range(ARG)]
-        print(f"{kind} 1 user: median {statistics.median(v):.1f} tok/s  {v}", flush=True)
-else:
-    P = CODE if MODE == "distinct" else CODE[:3]
-    res = [0] * ARG
-    def w(i): res[i] = req(P[i % len(P)])[0]
-    th = [threading.Thread(target=w, args=(i,)) for i in range(ARG)]
-    t0 = time.time(); [t.start() for t in th]; [t.join() for t in th]; wall = time.time() - t0
-    print(f"{MODE} {ARG} users: {sum(res) / wall:.1f} tok/s total  ({sum(res)} tokens in {wall:.1f} s)", flush=True)
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("url")
+    parser.add_argument("mode", choices=["c1", "copies", "distinct"])
+    parser.add_argument("count", nargs="?", default=9, type=int)
+    args = parser.parse_args()
+    if args.count < 1 or (args.mode == "distinct" and args.count > len(CODE)):
+        parser.error("Use a positive count and at most 16 distinct clients")
+    key_file = os.environ.get("DSGB10_KEY_FILE")
+    key = os.environ.get("DSGB10_KEY") or (Path(key_file).expanduser().read_text().strip() if key_file else "")
+    model = os.environ.get("DSGB10_MODEL", "DeepSeek-V4.1-Flash-1214")
+    req = partial(request, url=args.url, model=model, key=key)
+    req("hi", 8)
+    if args.mode == "c1":
+        for kind, prompts in (("chat", CHAT), ("code", CODE[:3])):
+            v = [round(req(prompts[i % 3])[1], 1) for i in range(args.count)]
+            print(f"{kind} 1 user: median {statistics.median(v):.1f} tok/s  {v}", flush=True)
+    else:
+        prompts = CODE if args.mode == "distinct" else CODE[:3]
+        with ThreadPoolExecutor(args.count) as pool:
+            t0 = time.monotonic()
+            res = list(pool.map(req, (prompts[i % len(prompts)] for i in range(args.count))))
+            wall = time.monotonic() - t0
+        tokens = sum(n for n, _ in res)
+        print(f"{args.mode} {args.count} users: {tokens / wall:.1f} tok/s total  ({tokens} tokens in {wall:.1f} s)", flush=True)

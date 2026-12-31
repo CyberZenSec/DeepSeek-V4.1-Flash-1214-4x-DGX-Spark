@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Comprehensive 5-section local benchmark harness for 4x NVIDIA DGX Spark (Pico v2).
+"""Comprehensive 8-section local benchmark harness for 4x NVIDIA DGX Spark (Pico v2).
 
 Sections:
-  1. config      - Engine version/commit, model & KV quantization, flags, sampling, prefix cache
+  1. config      - Recipe revision, model, selected numeric configuration and available node memory
   2. concurrency - Concurrency sweep (1..24 streams), per-stream & aggregate tok/s, TTFT/ITL p50/p95/p99,
                    Goodput SLO (TTFT < 2s AND per-stream decode > 15 tok/s), Thinking OFF & ON, 4-node memory
   3. context     - Prefill (cold & prefix-cached) & Decode speed at 0K, 16K, 32K, 64K, 128K, 256K, 512K, ~1M
@@ -13,8 +13,8 @@ Sections:
                    across 16K, 32K, 64K, 128K, 256K
   6. structured  - Structured JSON schema & tool-calling adherence at Short (~1K) vs Long (~64K) context,
                    Thinking OFF vs Thinking ON
-  7. spot_long   - Fixed real-world coding/reasoning spot check + 4K-8K+ long output repetition/degeneration check
-  8. logprobs    - Logprob / Perplexity dump on fixed 16-prompt eval set (compare live vs lossless baseline for KL)
+  7. long_degen   - Fixed real-world coding/reasoning spot check + 4K-8K+ long output repetition/degeneration check
+  8. logprobs    - Logprob / Perplexity dump on fixed eval set (compare live vs lossless baseline for KL)
 
 Usage:
   python3 full_bench.py --out ~/dsgb10/bench/full-bench.json --sections all
@@ -25,6 +25,8 @@ import concurrent.futures
 import json
 import math
 import os
+from functools import lru_cache
+from pathlib import Path
 import random
 import re
 import statistics
@@ -35,8 +37,13 @@ import time
 import urllib.request
 
 URL = os.environ.get("DSGB10_URL", "http://127.0.0.1:8888/v1/chat/completions")
-MODEL = os.environ.get("DSGB10_MODEL", "DeepSeek-V4.1-Flash-1017")
-KEY = open(os.path.expanduser(os.environ.get("DSGB10_KEY_FILE", "~/api-key"))).read().strip()
+MODEL = os.environ.get("DSGB10_MODEL", "DeepSeek-V4.1-Flash-1214")
+
+
+@lru_cache(maxsize=1)
+def api_key():
+    return os.environ.get("DSGB10_KEY") or Path(os.environ.get("DSGB10_KEY_FILE", "~/api-key")).expanduser().read_text().strip()
+
 
 def _load_nodes():
     """Load rank 0..3 SSH targets from FLEET (fleet.conf) or BENCH_NODES env var."""
@@ -62,7 +69,7 @@ def _load_nodes():
                     names[i] = v
                 elif k == f"RANK{i}_SSH" and v:
                     targets[i] = v
-    return list(zip(names, targets))
+    return [(name, host) for i, (name, host) in enumerate(zip(names, targets)) if i == 0 or host]
 
 
 NODES = _load_nodes()
@@ -213,7 +220,7 @@ def stream_chat(messages, max_tokens=512, temperature=0.0, top_p=1.0, top_k=0, t
     req = urllib.request.Request(
         URL,
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {KEY}"},
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key()}"},
     )
     t0 = time.perf_counter()
     t_first = None
@@ -327,31 +334,21 @@ def make_unique_filler(n_words, seed):
 # SECTION 1: RUN CONFIGURATION
 # ==============================================================================
 def run_config():
-    commit = sh_cmd("cd ~/pico-v2/ds41f-4xgx10-switchless && git rev-parse --short HEAD && git log -1 --format=%s")
-    start_sh = open(os.path.expanduser("~/dsgb10/start-v2.sh")).read()
-    rank0_hdr = sh_cmd("grep -E 'comm:|moe:|sample:|session store|serve:|drafter|DSGB10_|spec:' ~/dsgb10/service/logs/rank.0.log | head -n 40")
+    # A profile override can differ from .env. Preserve the run label separately.
+    settings = {}
+    env = Path(".env")
+    if env.is_file():
+        for line in env.read_text().splitlines():
+            key, _, value = line.partition("=")
+            if key in {"SLOTS", "BIG_SLOTS", "KV_UNITS", "WIDE_ROWS", "SESSION_GIB", "ENABLE_VISION"}:
+                value = value.split("#")[0].strip()
+                if value.isdecimal():
+                    settings[key] = int(value)
     cfg = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
-        "hardware": "4x NVIDIA DGX Spark (GB10 sm_121a, 128 GiB unified LPDDR5X @ 273 GB/s each, 200G RoCEv2 ConnectX-7 switchless ring w/ hardware ASIC hairpin)",
-        "engine": "Pico v2 (dsgb10_rank + dsfront) branch spark-max",
-        "engine_commit": commit,
-        "model": MODEL + " (Keys-abliterated wo_b layers 10-35)",
-        "model_quantization": "FP8 E4M3 (32x32 ue8m0 block) dense weights; MXFP4 E2M1 (1x32 ue8m0) routed MoE experts; BF16 embed & LM head; MXFP4 drafter head + FP8 Markov head",
-        "kv_cache_quantization": "FP8 E4M3 sliding-window ring (128 slots/layer) + MXFP4 compressed KV cache + FP4 indexer keys",
-        "attention_and_spec_flags": {
-            "prefill_attention": "DP=4 row-sharded 32-head sparse attention (DSGB10_PF_DP=1, ATTN32=3 Blackwell NVFP4 488-TFLOPS sparse QK + exact FP8 window QK + FP16 PV, WOA_FP8=1 fused MXFP8 out + 244-TFLOPS FP8 wo_a, MHC_PARTS=1, AT=10 bf16 L2-resident MoE strip)",
-            "speculative_decoding": "DSpark 3-block MTP (--draft-weights dspark-ablit-rank{rank}.mtp.dsw) + --draft-head4 --draft-markov8 --setenv DSGB10_HEAD4_C1=1 + CF_MLP (cfmlp_wave3.bin) + CERT=1 + RELAX_P=0.005/THRESH=0.05/MAXT=0.25/TGAP=1.8/NOREP=2048 + DRAFT_MAX=7/DYN=3 + MOE_PRUNE=0.14,4,1.0,1,0",
-            "multi_user": "DSGB10_WIDE=64, WIDE_SH=1, WIDE_AR=2, OEA=1,24,9, MOE_PRUNE_WIDE=0.0,2,1, COPY=1, RING_DIRECT=3, RING_RSBAL=1",
-        },
-        "sampling_support": {
-            "temperature": "0.0 (greedy/deterministic) and 0.2 (low-temp agentic)",
-            "top_p": "1.0 (default in bench; 0.95 server default if omitted)",
-            "top_k": "0 (disabled; supported via top_k)",
-            "min_p": "not supported in dsfront protocol (N/A)",
-        },
-        "prefix_caching": "ON (DSGB10_REUSE_EXACT=1, 12.00 GiB RAM session store/rank + 32.0 GiB NVMe spill tier/rank); tested both uncached (unique prefix) and cached (shared prefix)",
-        "start_v2_args": [ln.strip() for ln in start_sh.splitlines() if ln.strip().startswith("--") or "DSGB10_ENGINE_ARGS" in ln],
-        "rank0_startup_lines": rank0_hdr.splitlines(),
+        "recipe_commit": sh_cmd("git rev-parse --verify HEAD"),
+        "model": MODEL,
+        "recipe_env": settings,
         "baseline_memory": sample_cluster_memory(),
     }
     print("=== [1] RUN CONFIG COLLECTED ===", flush=True)
@@ -645,11 +642,11 @@ def run_thinking_comparison():
 # ==============================================================================
 # SECTION 5A: RULER-STYLE LONG-CONTEXT RECALL (16K, 32K, 64K, 128K, 256K)
 # ==============================================================================
-def run_ruler(depths=(16000, 32000, 64000, 128000, 256000)):
+def run_ruler(depths=(16000, 32000, 64000, 128000, 256000), base_seed=910000):
     print("\n=== [5A] RULER LONG-CONTEXT RECALL (16K..256K: NIAH-4, VarTrack/Agg, Multi-Hop QA) ===", flush=True)
     results = []
     for idx, d in enumerate(depths):
-        seed = 910000 + idx * 97 + int(time.time()) % 500
+        seed = base_seed + idx * 97
         rng = random.Random(seed)
         n_words = int(d * 0.96)
         words = [FILLER_WORDS[rng.randrange(len(FILLER_WORDS))] for _ in range(n_words)]
@@ -699,12 +696,13 @@ def run_ruler(depths=(16000, 32000, 64000, 128000, 256000)):
         # Query 1: Multi-needle NIAH-4
         q_niah = doc + "\n\nExtract the 4 secret passkeys from the document above. Reply ONLY as JSON: {\"EMERALD\": \"...\", \"COBALT\": \"...\", \"AMBER\": \"...\", \"QUARTZ\": \"...\"}."
         r_niah = stream_chat([{"role": "user", "content": q_niah}], max_tokens=128, temperature=0.0, thinking=False, timeout=600)
-        niah_hits = sum(1 for _, kv in keys if kv in r_niah["content"])
+        answer, _ = parse_json_loose(r_niah["content"])
+        niah_hits = sum(isinstance(answer, dict) and str(answer.get(k)) == v for k, v in keys)
 
         # Query 2: Variable tracking + aggregation (reuses prefix cache!)
         q_vt = doc + "\n\nFrom the [LOG-VAR] and [BEACON] entries above: (1) What is the numeric value of DELTA_VAL? (2) Exactly how many times does the beacon tag 'ZEPHYR-9' appear? Reply as 'DELTA=<num>, COUNT=<num>'."
         r_vt = stream_chat([{"role": "user", "content": q_vt}], max_tokens=128, temperature=0.0, thinking=False, timeout=600)
-        vt_ok = str(vt_val) in r_vt["content"]
+        vt_ok = bool(re.search(rf"\bdelta\s*=\s*{vt_val}\b", r_vt["content"], re.I))
         agg_ok = bool(re.search(r"count\s*=\s*5\b|\b5\s*times\b", r_vt["content"].lower()))
 
         # Query 3: Multi-hop QA (reuses prefix cache!)
@@ -715,6 +713,7 @@ def run_ruler(depths=(16000, 32000, 64000, 128000, 256000)):
         row = {
             "depth": f"{d//1000}K",
             "ptok": r_niah["ptok"],
+            "seed": seed,
             "niah4": f"{niah_hits}/4",
             "niah4_pct": round(100.0 * niah_hits / 4.0, 1),
             "var_track": vt_ok,
@@ -1034,6 +1033,8 @@ def compare_kl(ref_lp, cand_lp):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
+    ap.add_argument("--ruler-seed", type=int, default=910000, help="Fixed document seed for repeatable recall checks")
+    ap.add_argument("--profile", choices=["balanced", "lossless"], help="Label the running server profile")
     ap.add_argument("--sections", default="all", help="Comma list: config,concurrency,context,thinking,ruler,structured,long_degen,logprobs or all")
     ap.add_argument("--compare-kl-ref", default="", help="Path to lossless baseline JSON to compute KL divergence against")
     a = ap.parse_args()
@@ -1047,6 +1048,11 @@ def main():
             report = json.load(open(a.out))
         except Exception:
             pass
+
+    if a.profile:
+        if report and (report.get("profile") != a.profile or report.get("model") != MODEL):
+            ap.error("Choose a fresh output path for a different model or profile")
+        report.update(profile=a.profile, model=MODEL, utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
 
     def save():
         os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
@@ -1063,7 +1069,7 @@ def main():
     if "thinking" in secs:
         report["thinking_overhead"] = run_thinking_comparison(); save()
     if "ruler" in secs:
-        report["ruler"] = run_ruler((16000, 32000, 64000, 128000, 256000)); save()
+        report["ruler"] = run_ruler(base_seed=a.ruler_seed); save()
     if "structured" in secs:
         report["structured"] = run_structured_suite(); save()
     if "long_degen" in secs:

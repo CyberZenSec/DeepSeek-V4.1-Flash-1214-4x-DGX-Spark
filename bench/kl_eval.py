@@ -28,7 +28,7 @@ KL_PROMPTS = [
 
 def collect(url, out_json):
     key = open(os.path.expanduser(os.environ.get("DSGB10_KEY_FILE", "~/api-key"))).read().strip()
-    model = os.environ.get("DSGB10_MODEL", "DeepSeek-V4.1-Flash-1017")
+    model = os.environ.get("DSGB10_MODEL", "DeepSeek-V4.1-Flash-1214")
     res = []
     for i, p in enumerate(KL_PROMPTS):
         body = {
