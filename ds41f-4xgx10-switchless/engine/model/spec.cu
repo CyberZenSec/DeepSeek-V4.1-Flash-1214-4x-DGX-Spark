@@ -191,12 +191,14 @@ __device__ __forceinline__ bool better_c2(float va, int ia, float vb, int ib) {
   return va > vb || (va == vb && ia < ib);
 }
 
-__device__ __forceinline__ dspark::Cand2 reduce_cand2_ranks(const comm::DevChannel& ch, uint64_t s, int r) {
+__device__ __forceinline__ dspark::Cand2 reduce_cand2_ranks(const comm::DevChannel& ch, uint64_t s, int r,
+                                                            dspark::Cand2* raw4_r = nullptr) {
   dspark::Cand2 best{-__int_as_float(0x7f800000), -__int_as_float(0x7f800000), 0x7fffffff, 0x7fffffff};
 #pragma unroll
   for (int k = 0; k < kRanks; ++k) {
     const uint4 w = comm::ld_cv16(comm::src(ch, s, k) + (size_t)r * 16);
     const dspark::Cand2 a{__uint_as_float(w.x), __uint_as_float(w.y), (int)w.z, (int)w.w};
+    if (raw4_r) raw4_r[k] = a;
     if (better_c2(a.v1, a.id1, best.v1, best.id1)) {
       const float pv1 = best.v1;
       const int pi1 = best.id1;
@@ -219,9 +221,9 @@ __device__ __forceinline__ dspark::Cand2 reduce_cand2_ranks(const comm::DevChann
   return best;
 }
 
-// PDL-enabled argmax2 collective (16 B/row; bit-exact to comm::argmax2_rows).
+// PDL-enabled argmax2 collective (16 B/row; bit-exact to comm::argmax2_rows; optional raw4 for DSGB10_TOP8).
 __global__ void __launch_bounds__(256) k_ring_argmax2(comm::DevChannel ch, const dspark::Cand2* src,
-                                                      dspark::Cand2* dst, int rows) {
+                                                      dspark::Cand2* dst, int rows, dspark::Cand2* raw4) {
   asm volatile("griddepcontrol.wait;" ::: "memory");
   const uint64_t s = comm::next_seq(ch);
   uint4* sb = reinterpret_cast<uint4*>(comm::send_buf(ch, s));
@@ -230,7 +232,8 @@ __global__ void __launch_bounds__(256) k_ring_argmax2(comm::DevChannel ch, const
   comm::post_grid(ch, s, (uint32_t)rows * 16u);
   comm::wait_all(ch, s);
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-  for (int r = threadIdx.x; r < rows; r += blockDim.x) dst[r] = reduce_cand2_ranks(ch, s, r);
+  for (int r = threadIdx.x; r < rows; r += blockDim.x)
+    dst[r] = reduce_cand2_ranks(ch, s, r, raw4 ? raw4 + (size_t)r * kRanks : nullptr);
   comm::finish_grid(ch, s);
 }
 
@@ -239,7 +242,8 @@ __global__ void __launch_bounds__(256) k_ring_argmax2(comm::DevChannel ch, const
 __global__ void __launch_bounds__(256) k_ring_argmax2_cf(comm::DevChannel ch, const dspark::Cand2* src,
                                                          dspark::Cand2* dst, int rows, const float* cf_src,
                                                          size_t cf_src_stride_bytes, float* cf_dst,
-                                                         size_t cf_dst_row_stride_bytes, size_t cf_rank_stride_bytes) {
+                                                         size_t cf_dst_row_stride_bytes, size_t cf_rank_stride_bytes,
+                                                         dspark::Cand2* raw4) {
   asm volatile("griddepcontrol.wait;" ::: "memory");
   const uint64_t s = comm::next_seq(ch);
   uint4* sb = reinterpret_cast<uint4*>(comm::send_buf(ch, s));
@@ -253,7 +257,7 @@ __global__ void __launch_bounds__(256) k_ring_argmax2_cf(comm::DevChannel ch, co
   comm::wait_all(ch, s);
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   for (int r = threadIdx.x; r < rows; r += blockDim.x) {
-    dst[r] = reduce_cand2_ranks(ch, s, r);
+    dst[r] = reduce_cand2_ranks(ch, s, r, raw4 ? raw4 + (size_t)r * kRanks : nullptr);
     uint4 cfv[kRanks];
 #pragma unroll
     for (int k = 0; k < kRanks; ++k) cfv[k] = comm::ld_cv16(comm::src(ch, s, k) + (size_t)(rows + r) * 16);
@@ -568,6 +572,50 @@ __device__ __forceinline__ int dev_spec_batch_layout(ops::StepIn& d, const ops::
   return R;
 }
 
+__global__ void __launch_bounds__(32) k_prof_ts(uint64_t* ts, int idx, const ops::StepIn* d) {
+  if (threadIdx.x != 0) return;
+  uint64_t ns = 0;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ns));
+  ts[idx] = ns;
+  if (d) {
+    ts[5] = (uint64_t)(d->rows > 0 ? d->rows : 0);
+    int s = 0;
+    const int nsess = d->nsess < 1 ? 1 : d->nsess > ops::kMaxSess ? ops::kMaxSess : d->nsess;
+    for (int k = 0; k < nsess; ++k) s += d->sess_on[k] ? 1 : 0;
+    ts[6] = (uint64_t)s;
+  }
+}
+
+static uint64_t* prof_ts_buf(int rank) {
+  static uint64_t* p = nullptr;
+  static bool init = false;
+  if (!init) {
+    init = true;
+    const char* e = getenv("DSGB10_PHASE_PROF");
+    if (rank == 0 && e && atoi(e) != 0) CUDA_CHECK(cudaHostAlloc(&p, 16 * sizeof(uint64_t), cudaHostAllocMapped));
+  }
+  return p;
+}
+
+__global__ void __launch_bounds__(32) k_batch_cert_direct_cond(const ops::StepIn* d,
+                                                               cudaGraphConditionalHandle h_cd, int cert_sampled) {
+  if (threadIdx.x != 0) return;
+  const int ns = d->nsess < 1 ? 1 : d->nsess > ops::kMaxSess ? ops::kMaxSess : d->nsess;
+  bool all_direct = true;
+  for (int k = 0; k < ns; ++k) {
+    if (!d->sess_on[k]) continue;
+    const ops::StepSamp& sp = d->samp[k];
+    const bool greedy = !(sp.temperature > 0.f);
+    const int top_k = sp.top_k > 0 ? (sp.top_k & (ops::kSampNoCjk - 1)) : 0;
+    const bool trunc = !greedy && (top_k > 0 || sp.top_p < 1.f);
+    if (trunc || sp.n_top > 0 || (!greedy && !cert_sampled)) {
+      all_direct = false;
+      break;
+    }
+  }
+  cudaGraphSetConditional(h_cd, all_direct ? 0u : 1u);
+}
+
 __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
                                 int* row0, int* stab, int* bent, int* pstab, cudaGraphConditionalHandle hsw,
                                 const __grid_constant__ IfHandles hif, cudaGraphConditionalHandle hpass,
@@ -652,7 +700,7 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
       body = xbase + j;
     }
     cudaGraphSetConditional(hsw, (unsigned)body);
-    const bool skip_if = wide_acc && !cgm && d->rows > kDecodeRows && body < xbase;
+    const bool skip_if = wide_acc && !cgm && d->rows >= 2 && body < xbase;
     for (int k = 0; k < hif.n; ++k) cudaGraphSetConditional(hif.h[k], (!skip_if && d->sess_on[k]) ? 1u : 0u);
     bool need_draft = !skip_zero;
     if (skip_zero) {
@@ -962,7 +1010,7 @@ __device__ __forceinline__ bool copy_chunk(const ops::StepIn* in, const ops::Spe
 __global__ void k_copy_acc(const ops::StepIn* in, const ops::SpecState* ss, const int* row0, int* acc, int* lp,
                            cudaGraphConditionalHandle hw, int wide_acc) {
   if (threadIdx.x != 0) return;
-  if (wide_acc && in->rows > kDecodeRows) {
+  if (wide_acc && in->rows >= 2) {
     cudaGraphSetConditional(hw, 0u);  // accept_wide already accepted all final rows (even > kMaxAcc)
     return;
   }
@@ -1263,8 +1311,15 @@ class RingComm final : public dspark::Comm {
   bool all_reduce_hc(const void* src, bool f32, int rows, const uint16_t* res, const float* post,
                      const float* comb, uint16_t* dst, uint16_t* sub, cudaStream_t s) override {
     if (rows < 1 || rows > model::kMaxRows) return false;
-    if (use_draft_ar_bulk(rows, f32)) return false;
+    static const bool draft_ar_rs =
+        getenv("DSGB10_DRAFT_AR_FUSE_RS") && atoi(getenv("DSGB10_DRAFT_AR_FUSE_RS")) != 0;
     const size_t bytes = (size_t)rows * dspark::kDim * (f32 ? 4u : 2u);
+    if (draft_ar_rs && rows >= 3 && bytes <= (size_t)(ch_.cap & ~(32u * comm::kRanks - 1))) {
+      ops::allreduce_hc_rs(ch_, src, f32, rows, reinterpret_cast<const bf16*>(res), post, comb, nullptr,
+                           reinterpret_cast<bf16*>(dst), nullptr, reinterpret_cast<bf16*>(sub), false, s);
+      return true;
+    }
+    if (use_draft_ar_bulk(rows, f32)) return false;
     if (bytes > ch_.cap) return false;
     ops::allreduce_hc(ch_, src, f32, rows, reinterpret_cast<const bf16*>(res), post, comb, nullptr,
                       reinterpret_cast<bf16*>(dst), nullptr, reinterpret_cast<bf16*>(sub), s);
@@ -1281,30 +1336,31 @@ class RingComm final : public dspark::Comm {
     if (rows < 1 || rows % 2) die("spec: argmax_rows of %d candidates", rows);
     comm::argmax_rows(ch_, reinterpret_cast<const comm::ArgMax*>(src), reinterpret_cast<comm::ArgMax*>(dst), rows, s);
   }
-  void argmax2(const dspark::Cand2* src, dspark::Cand2* dst, cudaStream_t s) override {
+  void argmax2(const dspark::Cand2* src, dspark::Cand2* dst, cudaStream_t s, dspark::Cand2* raw4 = nullptr) override {
     static_assert(sizeof(dspark::Cand2) == sizeof(comm::ArgMax2), "Cand2");
     if (sizeof(dspark::Cand2) <= ch_.cap)
-      attn::launch(k_ring_argmax2, dim3(1), dim3(32), 0, s, true, ch_, src, dst, 1);
+      attn::launch(k_ring_argmax2, dim3(1), dim3(32), 0, s, true, ch_, src, dst, 1, raw4);
     else
       comm::argmax2_rows(ch_, reinterpret_cast<const comm::ArgMax2*>(src), reinterpret_cast<comm::ArgMax2*>(dst), 1, s);
   }
-  void argmax2_rows(const dspark::Cand2* src, dspark::Cand2* dst, int rows, cudaStream_t s) override {
+  void argmax2_rows(const dspark::Cand2* src, dspark::Cand2* dst, int rows, cudaStream_t s,
+                    dspark::Cand2* raw4 = nullptr) override {
     if (rows < 1) die("spec: argmax2_rows of %d candidates", rows);
     if ((size_t)rows * sizeof(dspark::Cand2) <= ch_.cap)
-      attn::launch(k_ring_argmax2, dim3(1), dim3(rows <= 32 ? 32 : 256), 0, s, true, ch_, src, dst, rows);
+      attn::launch(k_ring_argmax2, dim3(1), dim3(rows <= 32 ? 32 : 256), 0, s, true, ch_, src, dst, rows, raw4);
     else
       comm::argmax2_rows(ch_, reinterpret_cast<const comm::ArgMax2*>(src), reinterpret_cast<comm::ArgMax2*>(dst), rows, s);
   }
   bool argmax2_cf_rows(const dspark::Cand2* src, dspark::Cand2* dst, int rows, const float* cf_src,
                        size_t cf_src_stride_bytes, float* cf_dst, size_t cf_dst_row_stride_bytes,
-                       size_t cf_rank_stride_bytes, cudaStream_t s) override {
+                       size_t cf_rank_stride_bytes, cudaStream_t s, dspark::Cand2* raw4 = nullptr) override {
     if (rows < 1 || (size_t)rows * 32u > ch_.cap) return false;
     if ((cf_src_stride_bytes | cf_dst_row_stride_bytes | cf_rank_stride_bytes | reinterpret_cast<uintptr_t>(cf_src) |
          reinterpret_cast<uintptr_t>(cf_dst)) &
         15u)
       return false;
     attn::launch(k_ring_argmax2_cf, dim3(1), dim3(rows <= 32 ? 32 : 256), 0, s, true, ch_, src, dst, rows, cf_src,
-                 cf_src_stride_bytes, cf_dst, cf_dst_row_stride_bytes, cf_rank_stride_bytes);
+                 cf_src_stride_bytes, cf_dst, cf_dst_row_stride_bytes, cf_rank_stride_bytes, raw4);
     return true;
   }
   // the draft pass's prefetch on the model's L2-prefetch stream (set_pf; without it, nothing)
@@ -1867,13 +1923,14 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   const bool noif = opt.bgraph_noif, check = opt.bgraph_check;
   const bool wide_acc = !cg && !noif && !check && (!getenv("DSGB10_WIDE_ACCEPT") || atoi(getenv("DSGB10_WIDE_ACCEPT")) != 0);
   if (wide_acc && rank == 0 && gmap.empty())
-    std::printf("spec: DSGB10_WIDE_ACCEPT=1 (one-pass wide DSpark accept for R > %d)\n", kDecodeRows);
+    std::printf("spec: DSGB10_WIDE_ACCEPT=1 (one-pass wide DSpark accept for R >= 2)\n");
   const int nbents = cg ? 1 : sp.bents;  // copy step graph (DSGB10_EXACT_SOLO) runs S==1 solo steps only
   IfHandles hif{}, hchk{};
   hif.n = noif ? 0 : nbents;  // a handle per if node, no more: a handle no node uses is an error at instantiate
   for (int k = 0; k < hif.n; ++k) CUDA_CHECK(cudaGraphConditionalHandleCreate(&hif.h[k], g, 0, 0));
   hchk.n = check ? nbents : 0;
   for (int k = 0; k < hchk.n; ++k) CUDA_CHECK(cudaGraphConditionalHandleCreate(&hchk.h[k], g, 0, 0));
+  uint64_t* const prof_ts = (!cg && !check) ? prof_ts_buf(rank) : nullptr;
   // the step's rows, the switch's value, the ifs' and the passes' switch's
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
   const WideNd wn = parse_wide_nd(dspark::draft_rows_batch());
@@ -1885,9 +1942,15 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   static const bool skip_zero_env =
       !getenv("DSGB10_DSPARK_SKIP_ZERO") || atoi(getenv("DSGB10_DSPARK_SKIP_ZERO")) != 0;
   const bool skip_zero = skip_zero_env && !check;
+  static const bool cert_direct_env = !getenv("DSGB10_CERT_DIRECT") || atoi(getenv("DSGB10_CERT_DIRECT")) != 0;
+  const bool batch_cert_direct =
+      cert_direct_env && !cg && cert.on && cert.wide && cert.use_g16 && head_coded && !cert.check && !cert.relax_ok;
+  if (batch_cert_direct && rank == 0 && gmap.empty())
+    std::printf("spec: batch direct certified LM head on (lmhead_g16 R=1..%d, 0-ULP)\n", cert.g16_max_r);
   k_spec_in_batch<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, sp.row0, sp.stab, sp.bent, sp.pstab, hsw, hif, hpass,
                                      hchk, dspark::draft_rows_batch(), wn, xmask, pb, cg ? 1 : 0, wide_acc ? 1 : 0,
                                      skip_zero ? 1 : 0, nbents, skip_ix_d);
+  if (prof_ts) k_prof_ts<<<1, 1, 0, st>>>(prof_ts, 0, in_d);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -1911,15 +1974,51 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, cp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
     g_xbody = b >= pb;  // copy drafts: the exact kernels (DSGB10_NORM_EXACT, DSGB10_WIDE_EXACT) in these bodies only
     g_ctail = copyt;
-    forward_rows(R, ctx, 0, nullptr, 0);
-    g_xbody = false, g_ctail = false;
-    // the verdicts, per entry: the sampler's grid by the body's rows (16 rows: the launch of before wide64)
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
-                R > kDecodeRows ? R : kDecodeRows, dsml_state);
-    if (wide_acc && b < pb && R > kDecodeRows) {
+    if (batch_cert_direct && b < pb && R <= cert.g16_max_r) {
+      forward_rows(R, ctx, kFlagNoHead, nullptr, 0);
+      if (prof_ts) k_prof_ts<<<1, 1, 0, st>>>(prof_ts, 1, nullptr);
+      g_xbody = false, g_ctail = false;
+      cudaGraph_t bg = cp.conditional.phGraph_out[b];
+      cudaGraphConditionalHandle h_cd{};
+      CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_cd, bg, 0, 0));
+      k_batch_cert_direct_cond<<<1, 32, 0, st>>>(in_d, h_cd, cert.sampled ? 1 : 0);
+      CUDA_CHECK(cudaGetLastError());
+      CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
+      const std::vector<cudaGraphNode_t> btail(deps, deps + nd);
+      CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+      cudaGraphNodeParams hdp{};
+      hdp.type = cudaGraphNodeTypeConditional;
+      hdp.conditional.handle = h_cd;
+      hdp.conditional.type = cudaGraphCondTypeSwitch;
+      hdp.conditional.size = 2;
+      cudaGraphNode_t hsw_cd = nullptr;
+      CUDA_CHECK(cudaGraphAddNode(&hsw_cd, bg, btail.empty() ? nullptr : btail.data(), nullptr, btail.size(), &hdp));
+      // Branch 0: 0-ULP direct certified lmhead_g16 + sample_cert_direct (no logits DRAM write/read!)
+      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, hdp.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
+      cert_head_wide(R, true);
+      ops::sample_cert_direct(ch, cert.cand, cert.gcand, R, (R + 1) & ~1, out_h, in_d, st, ctl_h, fb, sp.ss, dsml_state);
+      CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+      // Branch 1: fallback for top_p < 1 / top_k / logprobs
+      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, hdp.conditional.phGraph_out[1], nullptr, nullptr, 0, mode));
+      forward_head_only(R);
+      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
+                  R > kDecodeRows ? R : kDecodeRows, dsml_state);
+      CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, bg, &hsw_cd, nullptr, 1, mode));
+      if (prof_ts) k_prof_ts<<<1, 1, 0, st>>>(prof_ts, 2, nullptr);
+    } else {
+      forward_rows(R, ctx, 0, nullptr, 0);
+      g_xbody = false, g_ctail = false;
+      // the verdicts, per entry: the sampler's grid by the body's rows (16 rows: the launch of before wide64)
+      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
+                  R > kDecodeRows ? R : kDecodeRows, dsml_state);
+      if (prof_ts) k_prof_ts<<<1, 1, 0, st>>>(prof_ts, 2, nullptr);
+    }
+    if (wide_acc && b < pb && R >= 2) {
       k_accept_wide_prep<<<1, 256, 0, st>>>(in_d, sp.ss, sp.acc_pos, sp.draft->batch_start(), R, ver_seq);
       CUDA_CHECK(cudaGetLastError());
       sp.draft->accept_wide(sp.mh, R, sp.acc_pos, in_d->slot, st);
+      if (prof_ts) k_prof_ts<<<1, 1, 0, st>>>(prof_ts, 3, nullptr);
     } else if (ver_seq) {
       k_spec_publish_ver<<<1, 32, 0, st>>>(in_d, ver_seq);
       CUDA_CHECK(cudaGetLastError());
@@ -2051,6 +2150,13 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
       nodes += kn;
     }
     tail.assign(1, psw);
+  }
+  if (prof_ts) {
+    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
+    k_prof_ts<<<1, 1, 0, st>>>(prof_ts, 4, nullptr);
+    CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
+    tail.assign(deps, deps + nd);
+    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   }
   // DIAGNOSTICS (--bgraph-check): every entry's one-session draft after the pass, under its own if (its
   // accept once more, so that its anchor is in draft()'s buffer; the windows get the same values again),
@@ -2424,6 +2530,15 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
     in.e_wait[0] = seq[0], in.e_wait[1] = seq[1];
     late.on = true, late.any = true, late.batch = true;
     late.pos0 = -1, late.R = 0, late.seq[0] = seq[0], late.seq[1] = seq[1];
+  }
+  if (uint64_t* pt = prof_ts_buf(rank); pt && n >= 2 && (n % 20 == 0)) {
+    const uint64_t t0 = pt[0], t1 = pt[1], t2 = pt[2], t3 = pt[3], t4 = pt[4];
+    if (t4 > t0 && t4 - t0 < 500000000ull) {
+      std::fprintf(stderr, "prof: S=%llu R=%llu | main40=%.2f head=%.2f acc=%.2f draft=%.2f total=%.2f ms\n",
+                   (unsigned long long)pt[6], (unsigned long long)pt[5],
+                   t1 > t0 ? (t1 - t0) * 1e-6 : 0.0, t2 > t1 ? (t2 - t1) * 1e-6 : 0.0,
+                   t3 > t2 ? (t3 - t2) * 1e-6 : 0.0, t4 > t3 ? (t4 - t3) * 1e-6 : 0.0, (t4 - t0) * 1e-6);
+    }
   }
   const cudaGraphExec_t e = spec_batch_graph(scan_ctx(std::min(b.pos_bound, opt.max_ctx - 1)), (in.copy_on >> 8) != 0);
   const int slot = (int)(n % ops::kOutSlots);

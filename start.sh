@@ -15,12 +15,14 @@ SRC="$ROOT/ds41f-4xgx10-switchless"
 # A profile or PICO_EXTRA named in the environment (PROFILE=lossless ./start.sh) wins over .env.
 ENV_PROFILE="${PROFILE:-}"
 ENV_PICO_EXTRA="${PICO_EXTRA:-}"
+ENV_MS_SET="${MS_SET:-}"
 ENV_CF_MLP_FILE="${CF_MLP_FILE:-}"
 ENV_MAX_TOKENS="${MAX_TOKENS:-}"
 ENV_NON_BOS_GUARD="${NON_BOS_GUARD:-}"
 [ -f "$ROOT/.env" ] && source "$ROOT/.env"
 [ -n "$ENV_PROFILE" ] && PROFILE="$ENV_PROFILE"
 [ -n "$ENV_PICO_EXTRA" ] && PICO_EXTRA="$ENV_PICO_EXTRA"
+[ -n "$ENV_MS_SET" ] && MS_SET="$ENV_MS_SET"
 [ -n "$ENV_CF_MLP_FILE" ] && CF_MLP_FILE="$ENV_CF_MLP_FILE"
 [ -n "$ENV_MAX_TOKENS" ] && MAX_TOKENS="$ENV_MAX_TOKENS"
 [ -n "$ENV_NON_BOS_GUARD" ] && NON_BOS_GUARD="$ENV_NON_BOS_GUARD"
@@ -57,7 +59,11 @@ fi
 ATTIC="${ATTIC:-auto}"
 SPARK_ATTIC_SOCK="${SPARK_ATTIC_SOCK:-/run/spark-attic/attic.sock}"
 SPARK_ATTIC_KEY_FILE="${SPARK_ATTIC_KEY_FILE:-/etc/spark-attic/key}"
-NON_BOS_GUARD="${NON_BOS_GUARD:-1}"
+if [ -z "$ENV_NON_BOS_GUARD" ] && [ "$PROFILE" = "lossless" ]; then
+  NON_BOS_GUARD=0
+else
+  NON_BOS_GUARD="${NON_BOS_GUARD:-1}"
+fi
 PF_SCRATCH="${PF_SCRATCH:-1}"
 ENGRAM_PREFAULT="${ENGRAM_PREFAULT:-0}"
 # Local additions (.env): the chat encoding (1017, or v41 for the first DeepSeek-V4.1-Flash release),
@@ -317,24 +323,29 @@ case "$PROFILE" in
     # 0-ULP lmhead_g16 up to R=64, AR_FUSE_RS=26 (exact FP32), MOE_REDASYNC=6, DRAFT_MAXB=7 + CF_MLP_BATCH=1,
     # and calibrated wide draft allocation (WIDE_THRESH=0.12, BATCH_ALLOC_V7=0).
     LOS_CF_MLP="$CF_MLP_LOSSLESS_FILE"
-    if [ -z "$ENV_CF_MLP_FILE" ] && [ -f "$DATA_DIR/cfmlp_1214_w1g.bin" ]; then
-      LOS_CF_MLP="$DATA_DIR/cfmlp_1214_w1g.bin"
+    if [ -z "$ENV_CF_MLP_FILE" ]; then
+      if [ -f "$HOME/cfmlp_cml.bin" ]; then
+        LOS_CF_MLP="$HOME/cfmlp_cml.bin"
+      elif [ -f "$DATA_DIR/cfmlp_cml.bin" ]; then
+        LOS_CF_MLP="$DATA_DIR/cfmlp_cml.bin"
+      elif [ -f "$DATA_DIR/cfmlp_1214_w1g.bin" ]; then
+        LOS_CF_MLP="$DATA_DIR/cfmlp_1214_w1g.bin"
+      fi
     fi
     test -f "$LOS_CF_MLP" || { echo "ERROR: Missing $LOS_CF_MLP"; exit 1; }
     ARGS+=(
       "--setenv" "DSGB10_CF_MLP=$LOS_CF_MLP"
+      "--setenv" "DSGB10_GATE_SEP=1"
       "--setenv" "DSGB10_WIDE=128"
       "--setenv" "DSGB10_WIDE_RG_PIPE=2"
       "--setenv" "DSGB10_WIDE_ATTN_PIPE_MIN=128"
-      "--setenv" "DSGB10_AR_FUSE_RS=26"
-      "--setenv" "DSGB10_AR_FUSE_RS_MINR=5"
-      "--setenv" "DSGB10_MOE_REDASYNC=6"
+      "--setenv" "DSGB10_AR_FUSE_RS=187"
+      "--setenv" "DSGB10_AR_FUSE_RS_MINR=4"
+      "--setenv" "DSGB10_MOE_REDASYNC=4"
       "--setenv" "DSGB10_CERT_G16_MAXR=64"
-      "--setenv" "DSGB10_WIDE_THRESH=0.12"
-      "--setenv" "DSGB10_WIDE_COST=25,1.8,60,0.48"
-      "--setenv" "DSGB10_BATCH_ALLOC_V7=0"
-      "--setenv" "DSGB10_BATCH_GLOBAL=0"
-      "--setenv" "DSGB10_BATCH_GATE=0"
+      "--setenv" "DSGB10_WIDE_COST=24,2.2,57,1.1"
+      "--setenv" "DSGB10_BATCH_ALLOC_V7=1"
+      "--setenv" "DSGB10_BATCH_MAX_STEP_US=0"
       "--setenv" "DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32"
       "--setenv" "DSGB10_PF_ATTN32=1"
       "--setenv" "DSGB10_PF_ATTN64=1"
@@ -356,23 +367,28 @@ case "$PROFILE" in
       "--prefill-rows" "8192"
       "--setenv" "DSGB10_PF_RSB=16,8,8"
       "--setenv" "DSGB10_PF_AG_SLICES=2"
-      "--setenv" "DSGB10_PF_WOA_FP8=0"
+      "--setenv" "DSGB10_PF_WOA_FP8=1"
       "--setenv" "DSGB10_BATCH_PREFILL=512,2"
       "--setenv" "DSGB10_BATCH_PREFILL_PACKED_ONLY=1"
       "--setenv" "DSGB10_BATCH_PREFILL_MAXLEN=512"
       "--setenv" "DSGB10_BATCH_PREFILL_MINTOK=8"
       "--setenv" "DSGB10_BATCH_PREFILL_WAIT_MS=2,2,8"
-      "--setenv" "DSGB10_DRAFT1=4"
-      "--setenv" "DSGB10_DRAFT_MAXB=7"
-      "--setenv" "DSGB10_DRAFT_WIDE_ND=48:5"
+      "--setenv" "DSGB10_DRAFT1=5"
+      "--setenv" "DSGB10_DRAFT_MAX=5"
+      "--setenv" "DSGB10_DRAFT_DYN=0"
+      "--setenv" "DSGB10_DRAFT_MAXB=4"
+      "--setenv" "DSGB10_DRAFT_WIDE_ND=6:3,48:3"
+      "--setenv" "DSGB10_DRAFT_HEAD4_BATCH=16"
+      "--setenv" "DSGB10_DRAFT_FP4=79"
       "--setenv" "DSGB10_DRAFT_AR_BULK=32,48"
-      "--setenv" "DSGB10_DRAFT_DYN=4"
       "--setenv" "DSGB10_CF_TAIL=1,0"
       "--spec-gate" "net"
-      "--spec-row-ms" "16.5,19.5,22.4,24.8,27.2,29.5,32.0,35.2"
+      "--spec-row-ms" "17.0,20.1,22.8,25.0,28.0,29.8,32.5,35.0"
+      "--setenv" "DSGB10_SOLO_LAMBDA_SCALE=0.88"
       "--setenv" "DSGB10_GSAMPLE=2"
       "--setenv" "DSGB10_GCOUPLE=0"
       "--setenv" "DSGB10_TOP2=1.5,0.2,1.3,1.1,0.05,3.5"
+      "--setenv" "DSGB10_TOP8=1"
       "--setenv" "DSGB10_CF_GUMBEL_MLP=1"
       "--setenv" "DSGB10_CF_MLP_BATCH=1"
       "--setenv" "DSGB10_WIDE_BF16RS=0"

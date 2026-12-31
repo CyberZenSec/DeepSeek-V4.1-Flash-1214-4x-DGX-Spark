@@ -321,7 +321,8 @@ struct Model::Impl {
   bool cert_cap = false;  // capturing a certified body
   void cert_setup(const uint8_t* head_raw, const uint8_t* q, const uint8_t* s);
   void cert_head(int R);
-  void cert_head_wide(int R);
+  void cert_head_wide(int R, bool direct = false);
+  void forward_head_only(int R);
 
   Impl(int r, const Options& op);
   ~Impl();

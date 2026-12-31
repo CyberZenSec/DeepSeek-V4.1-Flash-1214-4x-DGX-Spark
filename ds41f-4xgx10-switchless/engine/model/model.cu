@@ -3652,9 +3652,22 @@ void Model::Impl::cert_head(int R) {
   }
 }
 
-void Model::Impl::cert_head_wide(int R) {
+void Model::Impl::cert_head_wide(int R, bool direct) {
   if (R < 1 || R > kMaxRows) die("model: wide certified head of %d rows", R);
   const bool exact_wide_head = detail::g_xbody || (batch_exact() && wide_exact() != 0);
+  if (direct && cert.use_g16 && R <= cert.g16_max_r && !cert.check) {
+    const int R_pad = (R + 1) & ~1;
+    dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 256);
+    k_cert_g16_rows<<<1, 64, 0, st>>>((const ops::StepIn*)in_d, R, kVocabPart * rank, cert.sampled, cert.relax_ok,
+                                      cert.force, cert.stats, cert.g16.rows_d, 0);
+    CUDA_CHECK(cudaGetLastError());
+    dsk::lmhead_g16_stage1(cert.g16, hfin, R, R_pad, head, head_coded, kVocabPart * rank, cert.g16.rows_d,
+                           cert.cand, st, cert.bscale);
+    comm::argmax_rows(ch, cert.cand, cert.gcand, R_pad, st);
+    dsk::lmhead_g16_finish_direct(cert.g16, hfin, R, R_pad, head, head_coded, kVocabPart * rank, cert.g16.rows_d,
+                                  cert.gcand, cert.cand, st);
+    return;
+  }
   const int g16_lim = exact_wide_head ? 2 * cert.g16_max_r : cert.g16_max_r;
   if (cert.use_g16 && R <= g16_lim) {
     dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 256);
@@ -3822,6 +3835,51 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
   std::fprintf(stderr, "cert: rank %d: certified head on (%s; sampled %d; wide %d; bound mean %.4f max %.4f; check %d force %d bscale %g relax_ok %d)\n",
                rank, cert.use_g16 ? "4-bit g16 two-plane (0-ULP)" : "FP8 coarse read",
                (int)cert.sampled, (int)cert.wide, sum / kVocabPart, mx, (int)cert.check, cert.force, cert.bscale, (int)cert.relax_ok);
+}
+
+void Model::Impl::forward_head_only(int R) {
+  static const bool headg = !getenv("DSGB10_HEADG") || atoi(getenv("DSGB10_HEADG")) != 0;
+  const bool exact_wide_head = detail::g_xbody || (batch_exact() && wide_exact() != 0);
+  if (R > kDecodeRows && R <= kMaxRows && cert.on && cert.wide && head_coded &&
+      (!exact_wide_head || (cert.use_g16 && R <= 2 * cert.g16_max_r))) {
+    cert_head_wide(R, false);
+  } else if (R > kDecodeRows && headg) {
+    static const bool head_gemm = !getenv("DSGB10_HEAD_GEMM") || atoi(getenv("DSGB10_HEAD_GEMM")) != 0;
+    if (head_gemm && head_coded && !exact_wide_head && R >= 32 && R <= kMaxRows) {
+      if (R >= 192) {
+        dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 0);
+        k_cert_bf16x_dense64<<<dim3((R + 127) / 128, kVocabPart / 64), 256, 0, st>>>(
+            hfin, R, head, kVocabPart, kDim, nullptr, nullptr, nullptr, logits);
+        CUDA_CHECK(cudaGetLastError());
+      } else {
+        dsk::gemm_bf16x_head(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, logits, hfin, st);
+      }
+    } else {
+      static const bool headpre = getenv("DSGB10_HEADG") && atoi(getenv("DSGB10_HEADG")) >= 2;
+      const int hchunk = headpre ? 256 : 64;
+      for (int r0 = 0; r0 < R; r0 += hchunk) {
+        const int m = std::min(hchunk, R - r0);
+        const bf16* hin = yraw + (size_t)r0 * kDim;
+        float* lo = logits + (size_t)r0 * kVocabPart;
+        bf16* hp = headpre ? hfin + (size_t)r0 * kDim : nullptr;
+        if (m > kDecodeRows)
+          dsk::gemv_bf16_norm_rows(hin, norm_w, kNormEps, m, head, head_coded, kVocabPart, kDim, lo, chead, st, hp);
+        else if (head_coded)
+          dsk::gemv_bf16x_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, st);
+        else
+          dsk::gemv_bf16_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, st);
+      }
+    }
+  } else {
+    for (int r0 = 0, hg = R > dsk::kLowRows && R <= kDecodeRows && (r16_exact() & 32) ? dsk::kLowRows : kDecodeRows;
+         r0 < R; r0 += hg) {
+      const int m = std::min(hg, R - r0);
+      const bf16* hin = yraw + (size_t)r0 * kDim;
+      float* lo = logits + (size_t)r0 * kVocabPart;
+      if (head_coded) dsk::gemv_bf16x_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, st);
+      else dsk::gemv_bf16_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, st);
+    }
+  }
 }
 
 void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int pos0) {

@@ -204,21 +204,22 @@ class Comm {
   virtual void argmax_rows(const Cand* src, Cand* dst, int rows, cudaStream_t s) {
     for (int r = 0; r < rows; ++r) argmax(src + r, dst + r, s);
   }
-  virtual void argmax2(const Cand2* src, Cand2* dst, cudaStream_t s) = 0;
-  virtual void argmax2_rows(const Cand2* src, Cand2* dst, int rows, cudaStream_t s) {
-    for (int r = 0; r < rows; ++r) argmax2(src + r, dst + r, s);
+  virtual void argmax2(const Cand2* src, Cand2* dst, cudaStream_t s, Cand2* raw4 = nullptr) = 0;
+  virtual void argmax2_rows(const Cand2* src, Cand2* dst, int rows, cudaStream_t s, Cand2* raw4 = nullptr) {
+    for (int r = 0; r < rows; ++r) argmax2(src + r, dst + r, s, raw4 ? raw4 + (size_t)r * kRanks : nullptr);
   }
   // Optional fused argmax2_rows + 16-byte/row cf_rec all-gather (eliminates a separate cf_rec collective).
   // Rank r's row q cf_rec (16 B from cf_src + q * cf_src_stride_bytes) lands at
   // cf_dst + r * cf_rank_stride_bytes + q * cf_dst_row_stride_bytes. Returns true if executed.
+  // When raw4 != nullptr, also stores all kRanks per-rank Cand2 structs at raw4[row * kRanks + rank] (DSGB10_TOP8).
   virtual bool argmax2_cf_rows(const Cand2* src, Cand2* dst, int rows, const float* cf_src,
                                size_t cf_src_stride_bytes, float* cf_dst, size_t cf_dst_row_stride_bytes,
-                               size_t cf_rank_stride_bytes, cudaStream_t s) {
+                               size_t cf_rank_stride_bytes, cudaStream_t s, Cand2* raw4 = nullptr) {
     return false;
   }
   bool argmax2_cf(const Cand2* src, Cand2* dst, const float* cf_src, float* cf_dst,
-                  size_t cf_rank_stride_bytes, cudaStream_t s) {
-    return argmax2_cf_rows(src, dst, 1, cf_src, 0, cf_dst, 0, cf_rank_stride_bytes, s);
+                  size_t cf_rank_stride_bytes, cudaStream_t s, Cand2* raw4 = nullptr) {
+    return argmax2_cf_rows(src, dst, 1, cf_src, 0, cf_dst, 0, cf_rank_stride_bytes, s, raw4);
   }
   // the one-session draft pass's L2 prefetch (dsk::l2pf_draft; DSGB10_L2PF "d:" budgets). At `site`
   // the pass names the weights it reads next; the runner may prefetch them on a side stream that starts when the
