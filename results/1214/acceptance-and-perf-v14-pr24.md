@@ -38,9 +38,9 @@
 
 ---
 
-## 3. Performance, HumanEval-164 & Terminal-Bench 4.1 (`PROFILE=balanced`)
+## 3. Performance & HumanEval-164 (`PROFILE=balanced`)
 
-Raw artifacts: [`perf-sweep-v14-pr24.json`](perf-sweep-v14-pr24.json) · [`humaneval-164-v14-pr24-c16.json`](humaneval-164-v14-pr24-c16.json) · [`tb4-claude-balanced-v14-pr24.json`](tb4-claude-balanced-v14-pr24.json)
+Raw artifacts: [`perf-sweep-v14-pr24.json`](perf-sweep-v14-pr24.json) · [`humaneval-164-v14-pr24-c16.json`](humaneval-164-v14-pr24-c16.json)
 
 | Benchmark | Pre-Upgrade | Post-Upgrade (`v1.4 + PR #24 + PR #21`) | Delta |
 | :--- | :---: | :---: | :--- |
@@ -55,14 +55,13 @@ Raw artifacts: [`perf-sweep-v14-pr24.json`](perf-sweep-v14-pr24.json) · [`human
 | **Cold `256K` Prefill (`252,133` tok)** | `13,742 tok/s` | **`15,915 tok/s`** (`15.84s`) | **`+2,173 tok/s`** |
 | **Warm `256K` Prefill (`99.95%` hit)** | `0.186 s` | **`0.169 s`** (`1.49M eff tok/s`) | **`93.7×` faster than cold** |
 | **HumanEval-164 (`c=16`, `T=0`, Think OFF)** | `157 / 164` (`95.73%`) | **`159 / 164` (`96.95%`)** @ `343.4 tok/s` | **`+2` tasks (`+1.22 pts`)** |
-| **Terminal-Bench 4.1 (`10`-task slice, `T=1.0`, Claude Code `e75`)** | `5/10` (`83.2%` macro, `287/300` `95.7%` micro) | **`3/10` (`76.3%` macro, `281/300` `93.7%` micro)** | `98.96%` KV hit (`92.1M` in / `1.30M` out, `0` engine errors; `vf2` `59/60` & `kv-live-surgery` `5/6` at `120m` timeout); best-of-runs union remains **`6/10` (`60.0%`)** |
 | **Rank 0 `MemAvailable` (idle post-test)** | `4.4 GiB` | **`9.5 GiB`** | **`+5.1 GiB` headroom** |
 
 ---
 
 ## 4. Exact-FP8 `--spec-row-ms` Calibration (`#1b`) + `--top-p 0.95` (`#2`) A/B
 
-Raw artifacts: [`perf-sweep-opt1b-opt2.json`](perf-sweep-opt1b-opt2.json) · [`humaneval-164-opt1b-c16.json`](humaneval-164-opt1b-c16.json) · [`tb4-claude-balanced-opt1b-opt2-4task.json`](tb4-claude-balanced-opt1b-opt2-4task.json)
+Raw artifacts: [`perf-sweep-opt1b-opt2.json`](perf-sweep-opt1b-opt2.json) · [`humaneval-164-opt1b-c16.json`](humaneval-164-opt1b-c16.json)
 
 - **What kept:**
   - `#1b`: `--spec-row-ms 19.94,22.97,26.20,29.49,34.34,37.73,42.51,44.84` (fitted to `250K+` live `DEC_FP4=0` GPU steps; scoped strictly to `PROFILE=balanced`).
@@ -76,7 +75,6 @@ Raw artifacts: [`perf-sweep-opt1b-opt2.json`](perf-sweep-opt1b-opt2.json) · [`h
 | **`c=64` Think ON / Think OFF** | `856.0` (`1.01s`) / `921.4` (`0.93s`) | **`856.3` (`0.982s`) / `916.0` (`16.4/u`, `0.880s`)** | Sub-1s TTFT at `c=64` both modes |
 | **Live Claude Code agentic decode (`rank.0.log`, `prompt ≥ 10K`)** | `57.0 tok/s` (`50.6 ms/step`, `1.88` acc) | **`61.7 tok/s`** (`48.0 ms/step`, `1.96` acc, `70.0%`) | **`+8.2%` real agentic decode** |
 | **HumanEval-164 (`c=16`, `T=0`, Think OFF)** | `159/164` @ `343.4 tok/s` | **`159/164`** (`#1b`) · `158/164` @ **`358.6 tok/s`** (`+15.2 tok/s`) | Zero regression (`±1` `c=16` OEA order variance) |
-| **4-Task TB4.1 Swing A/B** (`kv-live-surgery`, `vf2`, `foodstuff`, `nextjs`) | `0/4` pass · `75.4%` macro | **`1/4` pass (`kv-live-surgery` 6/6!) · `88.2%` macro** | **`+12.8 pts` macro** (`nextjs` `3/7 → 6/7`, `99.22%` KV hit) |
 
 ---
 

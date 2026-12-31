@@ -92,34 +92,5 @@
       "first_64_prompt_strict": 96.88,
       "first_64_inst_strict": 98.02
     }
-  },
-  "tb4_1_10task_direct": {
-    "xhigh_full_10task": {
-      "binary": "4/10 (40.0%)",
-      "macro_pct": 74.42,
-      "micro": "280/300 (93.33%)",
-      "passed": [
-        "biped-contact-dynamics",
-        "formal-crypto",
-        "react-lead-form",
-        "vf2-speedup-networkx"
-      ],
-      "note": "nextjs-performance aborted at 14.6m on container ENETUNREACH"
-    },
-    "high_4task_swing_after_93eddc6": {
-      "binary": "1/4 (25.0%)",
-      "macro_pct": 67.45,
-      "passed": [
-        "kv-live-surgery (6/6, 12.42x speedup, 1.37M req/s, 82.0m)"
-      ],
-      "foodstuff_dur_m": 13.2
-    },
-    "reproduced_pass_set": [
-      "biped-contact-dynamics",
-      "formal-crypto",
-      "kv-live-surgery",
-      "react-lead-form",
-      "vf2-speedup-networkx"
-    ]
   }
 }

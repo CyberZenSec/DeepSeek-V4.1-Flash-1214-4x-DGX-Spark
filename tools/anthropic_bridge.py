@@ -57,8 +57,7 @@ BRIDGE_HOST = os.getenv("BRIDGE_HOST", "127.0.0.1")
 BRIDGE_PORT = int(os.getenv("BRIDGE_PORT", "18899"))
 LOG_REQUESTS = os.getenv("BRIDGE_LOG", "1") == "1"
 
-# Optional thinking-mode temperature clamp (off by default; A/B showed clamping T=1.0->0.6 + verify prompt
-# did not beat native Claude Code defaults on TB4.1). Set BRIDGE_THINK_TEMP=0.6 to opt in.
+# Set BRIDGE_THINK_TEMP to override the client temperature in thinking mode.
 _THINK_TEMP_RAW = os.getenv("BRIDGE_THINK_TEMP", "").strip().lower()
 THINK_TEMP: float | None = None if _THINK_TEMP_RAW in ("", "none", "off") else float(_THINK_TEMP_RAW)
 _THINK_TOP_P_RAW = os.getenv("BRIDGE_THINK_TOP_P", "").strip().lower()
